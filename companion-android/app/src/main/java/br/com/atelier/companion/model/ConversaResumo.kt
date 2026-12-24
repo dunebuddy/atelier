@@ -15,7 +15,39 @@ data class ConversaResumo(
     val mesaChave: String? = null,
     val documentoCodigo: String? = null,
     val documentoTitulo: String? = null,
+    val atualizadaEm: String? = null,
+    val mesaTitulo: String? = null,
+    val emAba: Boolean? = null,
+    val sessaoLigada: Boolean? = null,
 ) {
     /** Ativa = aberta no PC ou com o agente trabalhando. */
     val ativa: Boolean get() = aberta || emAndamento
 }
+
+fun MesaResumo.abaDaConversa(id: String) =
+    abas.firstOrNull { it.tipo.lowercase() in listOf("conversa", "chat") && it.referencia == id }
+
+fun List<MesaResumo>.mesaDaConversa(c: ConversaResumo) =
+    firstOrNull { it.chave == c.mesaChave && it.abaDaConversa(c.id) != null }
+        ?: firstOrNull { it.abaDaConversa(c.id) != null }
+
+val ConversaResumo.aoVivo: Boolean
+    get() = emAndamento || emAba == true || sessaoLigada == true ||
+        (sessaoLigada == null && emAba == null && aberta)
+
+fun detalheDaConversa(c: ConversaResumo, esperando: Boolean): String =
+    listOfNotNull(
+        c.agente?.let(NomeAgente::formatar),
+        when {
+            c.emAndamento -> "respondendo"
+            esperando -> "aguardando você"
+            c.aoVivo -> "ativa"
+            else -> null
+        },
+    ).joinToString(" · ")
+
+
+data class PaginaConversas(
+    val conversas: List<ConversaResumo>,
+    val proximoDeslocamento: Int? = null,
+)

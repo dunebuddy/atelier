@@ -241,6 +241,9 @@ pub enum MensagemRpc {
         /// Computadores `Par` ativos da Rede Pessoal (Multi-PC). Ausente nos servidores antigos.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pares_rede: Vec<companion_rpc::ParRedeCompanionWire>,
+        /// Nomes humanos dos Workspaces autorizados (aditivo: `workspaces_autorizados` segue só com ids).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        escopos_detalhe: Vec<companion_rpc::EscopoCompanionWire>,
     },
     /// Push do servidor ao `Companion` (sem pedido) sempre que mudam as bancadas autorizadas, o modo
     /// somente leitura, os computadores da rede (endereços/online) ou o tema ativo.
@@ -254,11 +257,16 @@ pub enum MensagemRpc {
         pares_rede: Vec<companion_rpc::ParRedeCompanionWire>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tema_ativo: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        escopos_detalhe: Vec<companion_rpc::EscopoCompanionWire>,
     },
     CompanionMesasListarReq {
         request_uuid: String,
         #[serde(rename = "bancada_id")]
         workspace_id: String,
+        /// `Some(2)` pede `mesas_v2` (bancadas e abas fiéis à tela); ausente = comportamento do APK v0.9.0.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        versao: Option<u8>,
     },
     CompanionMesasListarResp {
         request_uuid: String,
@@ -287,6 +295,11 @@ pub enum MensagemRpc {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         erro: Option<String>,
     },
+    /// Catálogo de documentos e visões do Workspace (somente leitura).
+    #[serde(rename = "companion_documentos_listar")]
+    CompanionDocumentosListarReq(CompanionDocumentosListarReq),
+    #[serde(rename = "companion_documentos_listar_resp")]
+    CompanionDocumentosListarResp(CompanionDocumentosListarResp),
     CompanionTerminalListarReq {
         request_uuid: String,
         #[serde(rename = "bancada_id")]
@@ -374,6 +387,12 @@ pub enum MensagemRpc {
         limite: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         deslocamento: Option<u32>,
+        /// Inclui as conversas raiz não arquivadas do banco, não só as ligadas neste PC.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        incluir_historico: bool,
+        /// Filtra por título (só com `incluir_historico`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        busca: Option<String>,
     },
     ConversaListarResp {
         request_uuid: String,
@@ -593,6 +612,15 @@ pub enum MensagemRpc {
         resolvido: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         payload: Option<Value>,
+        /// Contexto rico (aditivo): chave da bancada, aba, agente e nome humano do Workspace.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mesa_chave: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        aba_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agente: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        escopo_nome: Option<String>,
     },
     SinalAtencaoAck {
         #[serde(rename = "bancada_id")]
@@ -610,6 +638,65 @@ pub enum MensagemRpc {
         device_nome: String,
         atualizado_em: String,
     },
+}
+
+// ---------- Catálogo de documentos do Companion (v0.9.2) ----------
+
+fn visao_id_tolerante<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<i64>, D::Error> {
+    use serde::de::Error;
+    match Option::<Value>::deserialize(d)? {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n
+            .as_i64()
+            .map(Some)
+            .ok_or_else(|| D::Error::custom("visao_id deve ser um inteiro")),
+        Some(Value::String(t)) => {
+            let t = t.trim();
+            if t.is_empty() {
+                Ok(None)
+            } else {
+                t.parse().map(Some).map_err(|_| D::Error::custom("visao_id deve ser numérico"))
+            }
+        }
+        Some(_) => Err(D::Error::custom("visao_id deve ser inteiro ou texto numérico")),
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct CompanionDocumentosListarReq {
+    pub request_uuid: String,
+    #[serde(rename = "bancada_id")]
+    pub workspace_id: String,
+    #[serde(default)]
+    pub busca: Option<String>,
+    /// Aceita inteiro (`12`), texto numérico (`"12"`) ou `null`: nenhum desvio de tipo derruba o fio.
+    #[serde(default, deserialize_with = "visao_id_tolerante")]
+    pub visao_id: Option<i64>,
+    #[serde(default)]
+    pub somente_favoritos: bool,
+    /// Padrão 40, teto 100.
+    #[serde(default)]
+    pub limite: Option<u32>,
+    #[serde(default)]
+    pub deslocamento: Option<u32>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
+pub struct CompanionDocumentosListarResp {
+    pub request_uuid: String,
+    #[serde(rename = "bancada_id")]
+    pub workspace_id: String,
+    /// `false` quando o Workspace não está autorizado ou o banco não abriu (`erro` explica).
+    #[serde(default = "companion_rpc::verdadeiro")]
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub erro: Option<String>,
+    #[serde(default)]
+    pub visoes: Vec<companion_rpc::VisaoResumoWire>,
+    #[serde(default)]
+    pub documentos: Vec<companion_rpc::DocumentoResumoWire>,
+    #[serde(default)]
+    pub proximo_deslocamento: Option<u32>,
 }
 
 /// Último estado de Handoff de tela recebido da rede (sem geometria, apenas UUIDs).
@@ -1420,6 +1507,28 @@ pub fn ler_anexo_conversa_seguro(
 #[cfg(test)]
 mod testes {
     use super::*;
+
+    #[test]
+    fn documentos_listar_aceita_visao_id_inteiro_texto_ou_nulo() {
+        let ler = |visao: &str| -> Result<Option<i64>, serde_json::Error> {
+            let json = format!(
+                r#"{{"tipo":"companion_documentos_listar","request_uuid":"r","bancada_id":"b"{visao}}}"#
+            );
+            match serde_json::from_str::<MensagemRpc>(&json)? {
+                MensagemRpc::CompanionDocumentosListarReq(req) => Ok(req.visao_id),
+                outro => panic!("{outro:?}"),
+            }
+        };
+        assert_eq!(ler("").unwrap(), None, "ausente");
+        assert_eq!(ler(r#","visao_id":null"#).unwrap(), None);
+        assert_eq!(ler(r#","visao_id":12"#).unwrap(), Some(12));
+        assert_eq!(ler(r#","visao_id":"12""#).unwrap(), Some(12), "texto numérico");
+        assert_eq!(ler(r#","visao_id":" 12 ""#).unwrap(), Some(12));
+        assert_eq!(ler(r##","visao_id":"""##).unwrap(), None, "texto vazio");
+        assert!(ler(r#","visao_id":"doze""#).is_err());
+        assert!(ler(r#","visao_id":1.5"#).is_err());
+        assert!(ler(r#","visao_id":true"#).is_err());
+    }
     use crate::db;
     use crate::sync::DeviceLocal;
     use serde_json::json;

@@ -5,7 +5,7 @@ import br.com.atelier.companion.data.wire.ConversaResumoWire
 import br.com.atelier.companion.data.wire.QuadroRpc
 import br.com.atelier.companion.model.CapacidadesConversa
 import br.com.atelier.companion.model.ConversaResumo
-import br.com.atelier.companion.ui.components.detalheDaConversa
+import br.com.atelier.companion.model.detalheDaConversa
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -13,7 +13,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** Gaveta: conversas ativas reais (todas as dos workspaces ligados no PC) e agente da conversa. */
+/** Catálogo de conversas ativas reais (todas as dos workspaces ligados no PC) e agente da conversa. */
 class ConversasAtivasTest {
     private fun wire(uuid: String, aberta: Boolean = true, agente: String? = null) =
         ConversaResumoWire(uuid, "T $uuid", "dev", 1, CapacidadesConversa(), aberta = aberta, agente = agente)

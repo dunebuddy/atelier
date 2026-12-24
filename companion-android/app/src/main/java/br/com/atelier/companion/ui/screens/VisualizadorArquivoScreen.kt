@@ -19,7 +19,9 @@ import br.com.atelier.companion.theme.*
 import br.com.atelier.companion.ui.components.*
 
 @Composable
-fun VisualizadorArquivoScreen(repo: CompanionRepository, caminho: String, voltar: () -> Unit) {
+fun VisualizadorArquivoScreen(
+    repo: CompanionRepository, caminho: String, atencao: () -> Unit, voltar: () -> Unit,
+) {
     BackHandler { voltar() }
     val dados by
         produceState<Pair<EntradaPastaTrabalho?, DiffUnificado?>?>(null, caminho) {
@@ -31,27 +33,15 @@ fun VisualizadorArquivoScreen(repo: CompanionRepository, caminho: String, voltar
     val diff = dados?.second
     Surface(Modifier.fillMaxSize().testTag("tela_visualizador_arquivo")) {
         Column {
-            AcoesTopo(caminho.substringAfterLast('/'), voltar) {
-                val temQuebra =
-                    diff != null ||
-                        (arquivo != null &&
-                            arquivo.imagem == null &&
-                            !caminho.endsWith(".md") &&
-                            !caminho.endsWith(".txt"))
-                if (temQuebra) {
-                    IconToggleButton(
-                        quebrar,
-                        { quebrar = it },
-                        Modifier.testTag("btn_quebrar_linhas"),
-                    ) {
-                        Icon(
-                            Icons.AutoMirrored.Outlined.WrapText,
-                            if (quebrar) "Desativar quebra de linhas"
-                            else "Ativar quebra de linhas",
-                        )
-                    }
+            val acoes = buildList<Pair<String, () -> Unit>> {
+                if (diff != null || (arquivo != null && arquivo.imagem == null &&
+                        !caminho.endsWith(".md") && !caminho.endsWith(".txt"))) {
+                    val texto = if (quebrar) "Desativar quebra de linhas" else "Ativar quebra de linhas"
+                    add(texto to { quebrar = !quebrar })
                 }
+                add("Fechar arquivo" to voltar)
             }
+            AcoesTopo(repo, caminho.substringAfterLast('/'), voltar, atencao, acoes)
             if (diff != null) ContextTabs(listOf("Alterações", "Arquivo"), aba) { aba = it }
             when {
                 dados == null -> LinearProgressIndicator(Modifier.fillMaxWidth())

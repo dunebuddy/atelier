@@ -12,7 +12,7 @@ import br.com.atelier.companion.theme.*
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun MensagemCanal(mensagem: MensagemSwarm, responder: (String) -> Unit) {
+fun MensagemCanal(mensagem: MensagemSwarm, podeResponder: Boolean, responder: (String) -> Unit) {
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -35,10 +35,10 @@ fun MensagemCanal(mensagem: MensagemSwarm, responder: (String) -> Unit) {
                     style = tipos.titleMedium,
                     color = cores.sobreAtencao,
                 )
-                TextButton({ responder("Guardem o consolidado mensal.") }) {
+                TextButton(enabled = podeResponder, onClick = { responder("Guardem o consolidado mensal.") }) {
                     Text("Consolidado mensal", color = cores.sobreAtencao)
                 }
-                TextButton({ responder("Mantenham os lançamentos diários.") }) {
+                TextButton(enabled = podeResponder, onClick = { responder("Mantenham os lançamentos diários.") }) {
                     Text("Lançamentos diários", color = cores.sobreAtencao)
                 }
             }

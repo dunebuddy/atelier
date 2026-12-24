@@ -11,4 +11,5 @@ data class ParRede(
     val online: Boolean,
     val escopos: List<String>,
     val atual: Boolean = false,
+    val escoposDetalhe: List<EscopoDetalhe> = emptyList(),
 )

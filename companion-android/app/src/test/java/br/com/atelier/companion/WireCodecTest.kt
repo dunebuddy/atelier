@@ -401,6 +401,139 @@ class WireCodecTest {
     }
 
     @Test
+    fun `sinal de pergunta aceita evento zero com opcoes e detalhe`() = runBlocking {
+        val escopo = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val ponte = PonteFake()
+        val repo = criarRepo(ponte, escopo)
+        try {
+            ponte.injetar(QuadroRpc.SinalAtencao(
+                1, "ev", "banc-1", TipoPendencia.PERGUNTA, "c", "Qual?",
+                payloadJson = """{"evento":0,"opcoes":["A","B"],"texto_livre":true,"detalhe":"contexto"}""",
+            ))
+            val cartao = withTimeout(2000) { repo.pendencias.first { it.isNotEmpty() }.single().pergunta!! }
+            assertEquals(0L, cartao.evento)
+            assertEquals(listOf("A", "B"), cartao.opcoes)
+            assertTrue(cartao.textoLivre)
+            assertEquals("contexto", cartao.detalhe)
+        } finally {
+            repo.encerrar()
+            escopo.cancel()
+        }
+    }
+
+    @Test
+    fun `leituras fora de ordem e selecao de mesa preservam ambos os documentos`() = runBlocking {
+        val escopo = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val ponte = PonteFake()
+        val repo = criarRepo(ponte, escopo)
+        val liberar = CompletableDeferred<Unit>()
+        ponte.manipuladorEnvio = { q, fake ->
+            when (q) {
+                is QuadroRpc.CompanionDocumentoLerReq -> {
+                    if (q.codigo == "a") liberar.await()
+                    fake.injetar(QuadroRpc.CompanionDocumentoLerResp(
+                        q.requestUuid, true, q.codigo, q.codigo, corpo = "Texto ${q.codigo}",
+                    ))
+                }
+                is QuadroRpc.CompanionTerminalListarReq ->
+                    fake.injetar(QuadroRpc.CompanionTerminalListarResp(q.requestUuid, true))
+                else -> Unit
+            }
+        }
+        try {
+            val primeira = launch(start = CoroutineStart.UNDISPATCHED) { repo.carregarDocumento("a") }
+            repo.carregarDocumento("b")
+            repo.selecionarMesa("geral")
+            liberar.complete(Unit)
+            primeira.join()
+            assertEquals("Texto a", repo.documentos.value["a"]?.corpo)
+            assertEquals("Texto b", repo.documentos.value["b"]?.corpo)
+            assertTrue(repo.pedidosDocumento.value.isEmpty())
+        } finally {
+            liberar.complete(Unit)
+            repo.encerrar()
+            escopo.cancel()
+        }
+    }
+
+    @Test
+    fun `pc antigo usa Geral e nao pede catalogo sem capacidade`() = runBlocking {
+        val escopo = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val ponte = PonteFake()
+        val repo = criarRepo(ponte, escopo)
+        ponte.manipuladorEnvio = { q, fake ->
+            when (q) {
+                is QuadroRpc.CompanionHello -> fake.injetar(QuadroRpc.CompanionHelloResp(
+                    true, "pc", "PC", "LAN", 1900000000L, listOf("banc-1"), capacidades = listOf("conversa_listar"),
+                ))
+                is QuadroRpc.ConversaListarReq -> fake.injetar(QuadroRpc.ConversaListarResp(
+                    q.requestUuid, true, listOf(ConversaResumoWire("c", "Chat", "pc", 1, CapacidadesConversa())),
+                ))
+                else -> Unit
+            }
+        }
+        try {
+            assertTrue(repo.conectar())
+            assertEquals(listOf("conversa_listar"), repo.capacidades.value)
+            assertNull(withTimeout(500) { repo.listarDocumentos() })
+            val geral = withTimeout(2000) { repo.mesas.first { it.isNotEmpty() }.single() }
+            assertEquals("Geral", geral.titulo)
+            assertEquals("c", geral.abas.single().conversaUuid)
+            assertFalse(ponte.enviadas.any { it is QuadroRpc.CompanionDocumentosListarReq || it is QuadroRpc.CompanionMesasListarReq })
+        } finally {
+            repo.encerrar()
+            escopo.cancel()
+        }
+    }
+
+    @Test
+    fun `catalogos preservam a bancada e a lista de conversas ao vivo`() = runBlocking {
+        val escopo = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val ponte = PonteFake()
+        val repo = criarRepo(ponte, escopo)
+        ponte.manipuladorEnvio = { q, fake ->
+            when (q) {
+                is QuadroRpc.CompanionDocumentosListarReq -> {
+                    assertEquals("banc-1", q.workspaceId)
+                    if (q.busca == "falha") {
+                        fake.injetar(QuadroRpc.CompanionDocumentosListarResp(
+                            q.requestUuid, q.workspaceId, emptyList(), emptyList(), ok = false, erro = "indisponível",
+                        ))
+                    } else {
+                        assertEquals("#42", q.busca)
+                        assertTrue(q.somenteFavoritos)
+                        assertEquals(50, q.deslocamento)
+                        fake.injetar(QuadroRpc.CompanionDocumentosListarResp(
+                            q.requestUuid, q.workspaceId, emptyList(),
+                            listOf(br.com.atelier.companion.model.DocumentoResumo("42", "Ata", "Nota")),
+                        ))
+                    }
+                }
+                is QuadroRpc.ConversaListarReq -> {
+                    assertTrue(q.incluirHistorico)
+                    assertEquals("Ata", q.busca)
+                    val antiga = ConversaResumoWire("c", "Ata", "pc", 2, CapacidadesConversa(), aberta = false)
+                    assertEquals(50, q.deslocamento)
+                    fake.injetar(QuadroRpc.ConversaListarResp(q.requestUuid, true, listOf(antiga), proximoDeslocamento = 100))
+                }
+                else -> Unit
+            }
+        }
+        try {
+            assertEquals("42", repo.listarDocumentos("#42", "12", true, 50)?.documentos?.single()?.codigo)
+            assertNull(repo.listarDocumentos("falha"))
+            val pagina = repo.listarHistorico("Ata", 50)
+            assertEquals("c", pagina?.conversas?.single()?.id)
+            assertEquals(100, pagina?.proximoDeslocamento)
+            assertTrue(repo.conversas.value.isEmpty())
+            assertTrue(repo.mesas.value.isEmpty())
+        } finally {
+            repo.encerrar()
+            escopo.cancel()
+        }
+    }
+
+    @Test
     fun `nao_eh_mandatario redireciona conversa e nao reenvia comando mutante`() = runBlocking {
         val escopo = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val ponte = PonteFake()
@@ -580,15 +713,27 @@ class WireCodecTest {
                         pendenciaTipo = TipoPendencia.PERMISSAO,
                         destino = "conv-1",
                         titulo = "Validar SQL",
+                        mesaChave = "geral",
+                        abaId = "aba-1",
+                        agente = "codex",
+                        escopoNome = "Atelier",
                         resolvido = false,
                         payloadJson =
-                            """{"evento":3,"comando":"psql -f custos.sql","sha256_comando":"$sha","expira_em":1800000300}""",
+                            """{"evento":0,"comando":"psql -f custos.sql","sha256_comando":"$sha","expira_em":1800000300}""",
                     )
                 )
                 delay(80)
                 assertEquals(11L, repo.cursorAtencao.value)
                 assertEquals(1, repo.pendencias.value.size)
-                assertEquals("Validar SQL", repo.pendencias.value.single().titulo)
+                val pendencia = repo.pendencias.value.single()
+                assertEquals("Validar SQL", pendencia.titulo)
+                assertEquals("geral", pendencia.mesaChave)
+                assertEquals("aba-1", pendencia.abaId)
+                assertEquals("codex", pendencia.agente)
+                assertEquals("Atelier", pendencia.escopoNome)
+                assertEquals(0L, pendencia.permissao?.evento)
+                assertEquals(1800000300L, pendencia.permissao?.expiraEm)
+                assertTrue(repo.permissao.value.requestUuid.isNotBlank())
                 assertEquals("psql -f custos.sql", repo.permissao.value.comando)
                 assertTrue(
                     ponte.enviadas.any { it is QuadroRpc.SinalAtencaoAck && it.cursor == 11L }

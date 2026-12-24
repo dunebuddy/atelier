@@ -1,6 +1,9 @@
 package br.com.atelier.companion.data.wire
 
 import br.com.atelier.companion.model.AbaMesa
+import br.com.atelier.companion.model.EscopoDetalhe
+import br.com.atelier.companion.model.DocumentoResumo
+import br.com.atelier.companion.model.VisaoDocumentos
 import br.com.atelier.companion.model.ArquivoAlterado
 import br.com.atelier.companion.model.CanalSwarm
 import br.com.atelier.companion.model.CapacidadesConversa
@@ -42,6 +45,7 @@ data class ParRedeWire(
     val online: Boolean = false,
     val escopos: List<String> = emptyList(),
     val local: Boolean = false,
+    val escoposDetalhe: List<EscopoDetalhe> = emptyList(),
 )
 
 /** Operação de entrega de `conversa_streaming` no delta v0.6.0. */
@@ -164,6 +168,10 @@ data class ConversaResumoWire(
     val mesaChave: String? = null,
     val documentoCodigo: String? = null,
     val documentoTitulo: String? = null,
+    val atualizadaEm: String? = null,
+    val mesaTitulo: String? = null,
+    val emAba: Boolean? = null,
+    val sessaoLigada: Boolean? = null,
 ) {
     fun paraModelo(): ConversaResumo =
         ConversaResumo(
@@ -179,6 +187,10 @@ data class ConversaResumoWire(
             mesaChave = mesaChave,
             documentoCodigo = documentoCodigo,
             documentoTitulo = documentoTitulo,
+            atualizadaEm = atualizadaEm,
+            mesaTitulo = mesaTitulo,
+            emAba = emAba,
+            sessaoLigada = sessaoLigada,
         )
 }
 
@@ -187,6 +199,13 @@ data class AbaMesaWire(
     val titulo: String,
     val refId: String = "",
     val ativa: Boolean = false,
+    val abaId: String? = null,
+    val docCodigo: String? = null,
+    val conversaUuid: String? = null,
+    val terminalId: String? = null,
+    val agente: String? = null,
+    val emAndamento: Boolean = false,
+    val pendencias: Int = 0,
 ) {
     fun paraModelo(): AbaMesa =
         AbaMesa(
@@ -194,6 +213,13 @@ data class AbaMesaWire(
             titulo = titulo,
             refId = refId.ifEmpty { null },
             ativa = ativa,
+            abaId = abaId,
+            docCodigo = docCodigo,
+            conversaUuid = conversaUuid,
+            terminalId = terminalId,
+            agente = agente,
+            emAndamento = emAndamento,
+            pendencias = pendencias,
         )
 }
 
@@ -209,6 +235,11 @@ data class MesaResumoWire(
     val pendencias: Int = 0,
     val terminaisAtivos: Int = 0,
     val abas: List<AbaMesaWire> = emptyList(),
+    val abasFonte: String? = null,
+    val abasEm: String? = null,
+    val conversasLigadas: List<String> = emptyList(),
+    val terminais: List<String> = emptyList(),
+    val arquivada: Boolean = false,
 ) {
     fun paraModelo(): MesaResumo =
         MesaResumo(
@@ -223,6 +254,11 @@ data class MesaResumoWire(
             pendencias = pendencias,
             terminaisAtivos = terminaisAtivos,
             abas = abas.map { it.paraModelo() },
+            abasFonte = abasFonte,
+            abasEm = abasEm,
+            conversasLigadas = conversasLigadas,
+            terminais = terminais,
+            arquivada = arquivada,
         )
 }
 
@@ -433,6 +469,8 @@ sealed interface QuadroRpc {
         val temaAtivo: String? = null,
         /** Computadores `Par` da Rede Pessoal (Multi-PC); ausente em servidores antigos. */
         val paresRede: List<ParRedeWire> = emptyList(),
+        val escoposDetalhe: List<EscopoDetalhe> = emptyList(),
+        val capacidades: List<String>? = null,
     ) : QuadroRpc {
         override val tipo: String = TIPO
 
@@ -451,6 +489,7 @@ sealed interface QuadroRpc {
         val somenteLeitura: Boolean,
         val paresRede: List<ParRedeWire>,
         val temaAtivo: String? = null,
+        val escoposDetalhe: List<EscopoDetalhe> = emptyList(),
     ) : QuadroRpc {
         override val tipo: String = TIPO
 
@@ -481,6 +520,32 @@ sealed interface QuadroRpc {
         companion object {
             const val TIPO = "companion_mesas_listar_resp"
         }
+    }
+
+    data class CompanionDocumentosListarReq(
+        val requestUuid: String,
+        val workspaceId: String,
+        val busca: String? = null,
+        val visaoId: String? = null,
+        val somenteFavoritos: Boolean = false,
+        val limite: Int? = null,
+        val deslocamento: Int? = null,
+    ) : QuadroRpc {
+        override val tipo = TIPO
+        companion object { const val TIPO = "companion_documentos_listar" }
+    }
+
+    data class CompanionDocumentosListarResp(
+        val requestUuid: String,
+        val workspaceId: String,
+        val visoes: List<VisaoDocumentos>,
+        val documentos: List<DocumentoResumo>,
+        val proximoDeslocamento: Int? = null,
+        val ok: Boolean = true,
+        val erro: String? = null,
+    ) : QuadroRpc {
+        override val tipo = TIPO
+        companion object { const val TIPO = "companion_documentos_listar_resp" }
     }
 
     data class CompanionDocumentoLerReq(
@@ -677,6 +742,9 @@ sealed interface QuadroRpc {
     data class ConversaListarReq(
         val requestUuid: String,
         val workspaceId: String,
+        val incluirHistorico: Boolean = false,
+        val busca: String? = null,
+        val deslocamento: Int? = null,
     ) : QuadroRpc {
         override val tipo: String = TIPO
 
@@ -690,6 +758,7 @@ sealed interface QuadroRpc {
         val ok: Boolean,
         val conversas: List<ConversaResumoWire> = emptyList(),
         val erro: String? = null,
+        val proximoDeslocamento: Int? = null,
     ) : QuadroRpc {
         override val tipo: String = TIPO
 
@@ -919,6 +988,10 @@ sealed interface QuadroRpc {
         val titulo: String,
         val resolvido: Boolean = false,
         val payloadJson: String? = null,
+        val mesaChave: String? = null,
+        val abaId: String? = null,
+        val agente: String? = null,
+        val escopoNome: String? = null,
     ) : QuadroRpc {
         override val tipo: String = TIPO
 
@@ -1030,6 +1103,7 @@ object CodecQuadrosRpc {
             QuadroRpc.CompanionHelloResp.TIPO ->
                 QuadroRpc.CompanionHelloResp(
                     ok = obj.exigirBoolean("ok"),
+                    capacidades = obj.optJSONArray("capacidades")?.let { obj.optStringList("capacidades") },
                     mandatarioDeviceId = obj.exigirString("mandatario_device_id"),
                     mandatarioNome = obj.exigirString("mandatario_nome"),
                     rota = obj.exigirString("rota"),
@@ -1039,6 +1113,7 @@ object CodecQuadrosRpc {
                     erro = obj.optStringOrNull("erro"),
                     temaAtivo = obj.optStringOrNull("tema_ativo")?.trim()?.takeIf { it.isNotEmpty() },
                     paresRede = lerParesRede(obj),
+                    escoposDetalhe = lerEscopos(obj),
                 )
             QuadroRpc.CompanionEstadoRede.TIPO ->
                 QuadroRpc.CompanionEstadoRede(
@@ -1046,6 +1121,7 @@ object CodecQuadrosRpc {
                     bancadasAutorizadas = obj.optStringList("bancadas_autorizadas"),
                     somenteLeitura = obj.optBoolean("somente_leitura", false),
                     paresRede = lerParesRede(obj),
+                    escoposDetalhe = lerEscopos(obj),
                     temaAtivo = obj.optStringOrNull("tema_ativo")?.trim()?.takeIf { it.isNotEmpty() },
                 )
             QuadroRpc.CompanionMesasListarReq.TIPO ->
@@ -1060,6 +1136,34 @@ object CodecQuadrosRpc {
                     ok = obj.exigirBoolean("ok"),
                     mesas = obj.optObjectList("mesas", ::lerMesaResumo),
                     erro = obj.optStringOrNull("erro"),
+                )
+            QuadroRpc.CompanionDocumentosListarReq.TIPO ->
+                QuadroRpc.CompanionDocumentosListarReq(
+                    obj.exigirString("request_uuid"), obj.exigirString("bancada_id"),
+                    obj.optStringOrNull("busca"), obj.optLongOrNull("visao_id")?.toString(),
+                    obj.optBoolean("somente_favoritos", false),
+                    obj.optLongOrNull("limite")?.toInt(), obj.optLongOrNull("deslocamento")?.toInt(),
+                )
+            QuadroRpc.CompanionDocumentosListarResp.TIPO ->
+                QuadroRpc.CompanionDocumentosListarResp(
+                    obj.exigirString("request_uuid"), obj.exigirString("bancada_id"),
+                    ok = obj.optBoolean("ok", true),
+                    erro = obj.optStringOrNull("erro"),
+                    visoes = obj.optObjectList("visoes") {
+                        VisaoDocumentos(
+                            it.get("id").toString(), it.exigirString("nome"),
+                            it.optStringOrNull("icone"), it.optStringOrNull("grupo"), it.optInt("contagem"),
+                        )
+                    },
+                    documentos = obj.optObjectList("documentos") {
+                        DocumentoResumo(
+                            it.exigirString("codigo"), it.exigirString("titulo"), it.exigirString("tipo_doc"),
+                            it.optStringOrNull("tipo_icone"), it.optBoolean("favorito"),
+                            it.optStringOrNull("atualizado_em"), it.optStringOrNull("mesa_chave"),
+                            it.optBoolean("tem_mesa_aberta"),
+                        )
+                    },
+                    proximoDeslocamento = obj.optLongOrNull("proximo_deslocamento")?.toInt(),
                 )
             QuadroRpc.CompanionDocumentoLerReq.TIPO ->
                 QuadroRpc.CompanionDocumentoLerReq(
@@ -1159,6 +1263,9 @@ object CodecQuadrosRpc {
                 )
             QuadroRpc.ConversaListarReq.TIPO ->
                 QuadroRpc.ConversaListarReq(
+                    deslocamento = obj.optLongOrNull("deslocamento")?.toInt(),
+                    incluirHistorico = obj.optBoolean("incluir_historico", false),
+                    busca = obj.optStringOrNull("busca"),
                     requestUuid = obj.exigirString("request_uuid"),
                     workspaceId = obj.exigirString("bancada_id"),
                 )
@@ -1167,6 +1274,7 @@ object CodecQuadrosRpc {
                     requestUuid = obj.exigirString("request_uuid"),
                     ok = obj.exigirBoolean("ok"),
                     conversas = obj.optObjectList("conversas", ::lerConversaResumo),
+                    proximoDeslocamento = obj.optLongOrNull("proximo_deslocamento")?.toInt(),
                     erro = obj.optStringOrNull("erro"),
                 )
             QuadroRpc.ConversaExplorarReq.TIPO ->
@@ -1302,6 +1410,10 @@ object CodecQuadrosRpc {
                     titulo = obj.exigirString("titulo"),
                     resolvido = obj.optBoolean("resolvido", false),
                     payloadJson = payload,
+                    mesaChave = obj.optStringOrNull("mesa_chave"),
+                    abaId = obj.optStringOrNull("aba_id"),
+                    agente = obj.optStringOrNull("agente"),
+                    escopoNome = obj.optStringOrNull("escopo_nome"),
                 )
             }
             QuadroRpc.SinalAtencaoAck.TIPO ->
@@ -1376,11 +1488,13 @@ object CodecQuadrosRpc {
                 q.ultimoCursorAtencao?.let { obj.put("ultimo_cursor_atencao", it) }
             }
             is QuadroRpc.CompanionHelloResp -> {
+                q.capacidades?.let { obj.put("capacidades", JSONArray(it)) }
                 obj.put("ok", q.ok)
                 obj.put("mandatario_device_id", q.mandatarioDeviceId)
                 obj.put("mandatario_nome", q.mandatarioNome)
                 obj.put("rota", q.rota)
                 obj.put("vigencia_ate", q.vigenciaAte)
+                escreverEscopos(obj, q.escoposDetalhe)
                 obj.put("bancadas_autorizadas", JSONArray(q.workspacesAutorizados))
                 obj.put("servidor_unix", q.servidorUnix)
                 q.erro?.let { obj.put("erro", it) }
@@ -1389,12 +1503,14 @@ object CodecQuadrosRpc {
             }
             is QuadroRpc.CompanionEstadoRede -> {
                 // contrato v1 congelado: a chave continua "bancadas_autorizadas"
+                escreverEscopos(obj, q.escoposDetalhe)
                 obj.put("bancadas_autorizadas", JSONArray(q.bancadasAutorizadas))
                 obj.put("somente_leitura", q.somenteLeitura)
                 obj.put("pares_rede", escreverParesRede(q.paresRede))
                 q.temaAtivo?.let { obj.put("tema_ativo", it) }
             }
             is QuadroRpc.CompanionMesasListarReq -> {
+                obj.put("versao", 2)
                 obj.put("request_uuid", q.requestUuid)
                 // contrato v1 congelado: "bancada_id" é o id do Workspace
                 obj.put("bancada_id", q.workspaceId)
@@ -1404,6 +1520,32 @@ object CodecQuadrosRpc {
                 obj.put("ok", q.ok)
                 obj.put("mesas", JSONArray(q.mesas.map(::escreverMesaResumo)))
                 q.erro?.let { obj.put("erro", it) }
+            }
+            is QuadroRpc.CompanionDocumentosListarReq -> {
+                obj.put("request_uuid", q.requestUuid)
+                obj.put("bancada_id", q.workspaceId)
+                obj.put("busca", q.busca)
+                q.visaoId?.toLongOrNull()?.let { obj.put("visao_id", it) }
+                obj.put("somente_favoritos", q.somenteFavoritos)
+                obj.put("limite", q.limite)
+                obj.put("deslocamento", q.deslocamento)
+            }
+            is QuadroRpc.CompanionDocumentosListarResp -> {
+                obj.put("ok", q.ok)
+                q.erro?.let { obj.put("erro", it) }
+                obj.put("request_uuid", q.requestUuid)
+                obj.put("bancada_id", q.workspaceId)
+                obj.put("visoes", JSONArray(q.visoes.map {
+                    JSONObject().put("id", it.id).put("nome", it.nome).put("icone", it.icone)
+                        .put("grupo", it.grupo).put("contagem", it.contagem)
+                }))
+                obj.put("documentos", JSONArray(q.documentos.map {
+                    JSONObject().put("codigo", it.codigo).put("titulo", it.titulo)
+                        .put("tipo_doc", it.tipoDoc).put("tipo_icone", it.tipoIcone)
+                        .put("favorito", it.favorito).put("atualizado_em", it.atualizadoEm)
+                        .put("mesa_chave", it.mesaChave).put("tem_mesa_aberta", it.temMesaAberta)
+                }))
+                obj.put("proximo_deslocamento", q.proximoDeslocamento)
             }
             is QuadroRpc.CompanionDocumentoLerReq -> {
                 obj.put("request_uuid", q.requestUuid)
@@ -1488,10 +1630,14 @@ object CodecQuadrosRpc {
                 q.erro?.let { obj.put("erro", it) }
             }
             is QuadroRpc.ConversaListarReq -> {
+                q.deslocamento?.let { obj.put("deslocamento", it) }
+                if (q.incluirHistorico) obj.put("incluir_historico", true)
+                q.busca?.let { obj.put("busca", it) }
                 obj.put("request_uuid", q.requestUuid)
                 obj.put("bancada_id", q.workspaceId)
             }
             is QuadroRpc.ConversaListarResp -> {
+                q.proximoDeslocamento?.let { obj.put("proximo_deslocamento", it) }
                 obj.put("request_uuid", q.requestUuid)
                 obj.put("ok", q.ok)
                 obj.put("conversas", JSONArray(q.conversas.map(::escreverConversaResumo)))
@@ -1609,6 +1755,10 @@ object CodecQuadrosRpc {
                 obj.put("destino", q.destino)
                 obj.put("titulo", q.titulo)
                 obj.put("resolvido", q.resolvido)
+                obj.put("mesa_chave", q.mesaChave)
+                obj.put("aba_id", q.abaId)
+                obj.put("agente", q.agente)
+                obj.put("escopo_nome", q.escopoNome)
                 q.payloadJson?.let { obj.put("payload", textoParaJsonValor(it)) }
             }
             is QuadroRpc.SinalAtencaoAck -> {
@@ -1676,6 +1826,17 @@ object CodecQuadrosRpc {
             else -> throw IllegalArgumentException("ação remota desconhecida ou proibida: $nome")
         }
 
+    private fun lerEscopos(obj: JSONObject) =
+        obj.optObjectList("escopos_detalhe") { EscopoDetalhe(it.exigirString("id"), it.exigirString("nome")) }
+
+    private fun escreverEscopos(obj: JSONObject, escopos: List<EscopoDetalhe>) {
+        if (escopos.isNotEmpty()) {
+            obj.put("escopos_detalhe", JSONArray(escopos.map {
+                JSONObject().put("id", it.id).put("nome", it.nome)
+            }))
+        }
+    }
+
     private fun lerParesRede(obj: JSONObject): List<ParRedeWire> {
         val arr = obj.optJSONArray("pares_rede") ?: return emptyList()
         return (0 until arr.length()).mapNotNull { i ->
@@ -1688,6 +1849,7 @@ object CodecQuadrosRpc {
                 online = p.optBoolean("online", false),
                 escopos = p.optStringList("escopos"),
                 local = p.optBoolean("local", false),
+                escoposDetalhe = lerEscopos(p),
             )
         }
     }
@@ -1702,12 +1864,17 @@ object CodecQuadrosRpc {
                     put("online", p.online)
                     put("escopos", JSONArray(p.escopos))
                     put("local", p.local)
+                    escreverEscopos(this, p.escoposDetalhe)
                 }
             }
         )
 
     private fun escreverConversaResumo(c: ConversaResumoWire): JSONObject =
         JSONObject()
+            .put("atualizada_em", c.atualizadaEm)
+            .put("mesa_titulo", c.mesaTitulo)
+            .put("em_aba", c.emAba)
+            .put("sessao_ligada", c.sessaoLigada)
             .put("conversa_uuid", c.conversaUuid)
             .put("titulo", c.titulo)
             .put("mandatario_device_id", c.mandatarioDeviceId)
@@ -1755,11 +1922,22 @@ object CodecQuadrosRpc {
             mesaChave = obj.optStringOrNull("mesa_chave")?.takeIf { it.isNotBlank() },
             documentoCodigo = obj.optStringOrNull("documento_codigo")?.takeIf { it.isNotBlank() },
             documentoTitulo = obj.optStringOrNull("documento_titulo")?.takeIf { it.isNotBlank() },
+            atualizadaEm = obj.optStringOrNull("atualizada_em"),
+            mesaTitulo = obj.optStringOrNull("mesa_titulo"),
+            emAba = obj.optBoolean("em_aba").takeUnless { obj.isNull("em_aba") },
+            sessaoLigada = obj.optBoolean("sessao_ligada").takeUnless { obj.isNull("sessao_ligada") },
         )
     }
 
     private fun escreverAbaMesa(a: AbaMesaWire): JSONObject =
         JSONObject()
+            .put("aba_id", a.abaId)
+            .put("doc_codigo", a.docCodigo)
+            .put("conversa_uuid", a.conversaUuid)
+            .put("terminal_id", a.terminalId)
+            .put("agente", a.agente)
+            .put("em_andamento", a.emAndamento)
+            .put("pendencias", a.pendencias)
             .put("tipo", a.tipo)
             .put("titulo", a.titulo)
             .put("ref_id", a.refId)
@@ -1771,10 +1949,22 @@ object CodecQuadrosRpc {
             titulo = obj.optString("titulo", ""),
             refId = obj.optStringOrNull("ref_id").orEmpty(),
             ativa = obj.optBoolean("ativa", false),
+            abaId = obj.optStringOrNull("aba_id"),
+            docCodigo = obj.optStringOrNull("doc_codigo"),
+            conversaUuid = obj.optStringOrNull("conversa_uuid"),
+            terminalId = obj.optStringOrNull("terminal_id"),
+            agente = obj.optStringOrNull("agente"),
+            emAndamento = obj.optBoolean("em_andamento", false),
+            pendencias = obj.optInt("pendencias", 0),
         )
 
     private fun escreverMesaResumo(m: MesaResumoWire): JSONObject =
         JSONObject()
+            .put("abas_fonte", m.abasFonte)
+            .put("abas_em", m.abasEm)
+            .put("conversas_ligadas", JSONArray(m.conversasLigadas))
+            .put("terminais", JSONArray(m.terminais))
+            .put("arquivada", m.arquivada)
             .put("chave", m.chave)
             .put("titulo", m.titulo)
             .put("documento_codigo", m.documentoCodigo ?: JSONObject.NULL)
@@ -1800,6 +1990,11 @@ object CodecQuadrosRpc {
             pendencias = obj.optInt("pendencias", 0),
             terminaisAtivos = obj.optInt("terminais_ativos", 0),
             abas = obj.optObjectList("abas", ::lerAbaMesa),
+            abasFonte = obj.optStringOrNull("abas_fonte"),
+            abasEm = obj.optStringOrNull("abas_em"),
+            conversasLigadas = obj.optStringList("conversas_ligadas"),
+            terminais = obj.optStringList("terminais"),
+            arquivada = obj.optBoolean("arquivada", false),
         )
 
     private fun formatarValorPropriedade(valor: Any?): String =

@@ -298,6 +298,23 @@ class ConversaStreamingRealTest {
     }
 
     @Test
+    fun `permissao aberta no evento zero vira cartao e sai quando respondida`() = comRepo { repo, ponte ->
+        ponte.recebidas.emit(quadro("""{"op":"tudo","eventos":[
+            {"tipo":"permissao","comando":"pwd","expira_em":1800000123}]}"""))
+        aguardar { repo.permissao.value.conversa == conv }
+        val cartao = repo.permissao.value
+        assertEquals(0L, cartao.evento)
+        assertEquals("pwd", cartao.comando)
+        assertEquals(1800000123L, cartao.expiraEm)
+        assertEquals(64, cartao.sha256Comando.length)
+        assertTrue(cartao.requestUuid.isNotBlank())
+        assertTrue(repo.eventos.value.isEmpty())
+        ponte.recebidas.emit(quadro("""{"op":"ev","i":0,"ev":{"tipo":"permissao","resposta":"reject_once"}}"""))
+        aguardar { repo.permissao.value.conversa.isEmpty() && repo.eventos.value.isNotEmpty() }
+        assertTrue(repo.eventos.value.single().texto.contains("Permissão respondida"))
+    }
+
+    @Test
     fun `snapshot real preenche mensagens, em resposta e cartao de pergunta`() = comRepo { repo, ponte ->
         ponte.recebidas.emit(quadro(snapshot))
         aguardar { repo.eventos.value.isNotEmpty() }
@@ -974,4 +991,51 @@ class ConversaStreamingRealTest {
             assertEquals(eventos, repo.eventos.value)
         }
 
+    // ---- SinalAtencao de pergunta sem opções × cartão completo do fio ----
+
+    private suspend fun sinalDePergunta(ponte: Ponte, cursor: Long, evento: Int, opcoesJson: String = "[]") {
+        val payload = """{"evento":$evento,"titulo":"Sobe a versão?","opcoes":$opcoesJson}"""
+        val q = QuadroRpc.SinalAtencao(
+            cursor, "pergunta-$cursor", "banc-1", TipoPendencia.PERGUNTA, conv, "Sobe a versão?", payloadJson = payload,
+        )
+        ponte.recebidas.emit(CodecQuadrosRpc.serializar(q))
+        aguardar { ponte.enviadas.any { it is QuadroRpc.SinalAtencaoAck && it.cursor == cursor } }
+    }
+
+    @Test
+    fun `sinal sem opcoes nao apaga as opcoes do cartao que o fio ja trouxe`() = comRepo { repo, ponte ->
+        ponte.recebidas.emit(quadro(snapshot))
+        aguardar { repo.pergunta.value.conversa == conv }
+        val doFio = repo.pergunta.value
+        assertEquals(listOf("Sim", "Não"), doFio.opcoes)
+
+        sinalDePergunta(ponte, 1L, doFio.evento.toInt())
+
+        assertEquals(listOf("Sim", "Não"), repo.pergunta.value.opcoes)
+        assertFalse(repo.pergunta.value.textoLivre)
+        assertEquals(listOf("Sim", "Não"), repo.pendencias.value.single().pergunta!!.opcoes)
+    }
+
+    @Test
+    fun `fio lido depois enriquece o cartao e a pendencia vindos do sinal sem opcoes`() = comRepo { repo, ponte ->
+        // o sinal chega antes do fio: cartão pobre (só texto livre)
+        sinalDePergunta(ponte, 1L, 9)
+        assertTrue(repo.pergunta.value.opcoes.isEmpty())
+        assertTrue(repo.pendencias.value.single().pergunta!!.opcoes.isEmpty())
+
+        ponte.recebidas.emit(quadro(snapshot))
+        aguardar { repo.pergunta.value.opcoes.isNotEmpty() }
+
+        assertEquals(listOf("Sim", "Não"), repo.pergunta.value.opcoes)
+        assertFalse(repo.pergunta.value.textoLivre)
+        aguardar { repo.pendencias.value.single().pergunta!!.opcoes.isNotEmpty() }
+        assertEquals(listOf("Sim", "Não"), repo.pendencias.value.single().pergunta!!.opcoes)
+    }
+
+    @Test
+    fun `sinal com opcoes continua valendo`() = comRepo { repo, ponte ->
+        sinalDePergunta(ponte, 1L, 3, """["A","B"]""")
+        assertEquals(listOf("A", "B"), repo.pergunta.value.opcoes)
+        assertEquals(listOf("A", "B"), repo.pendencias.value.single().pergunta!!.opcoes)
+    }
 }

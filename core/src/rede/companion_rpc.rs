@@ -41,7 +41,10 @@ use super::gerente::{
 };
 use crate::conversa::EstadoVivaResumo;
 use crate::sync::identidade::DeviceLocal;
-use super::rpc::{ContextoPoliticaRpc, MensagemRpc, OperacaoPoliticaRpc, validar_politica_rpc};
+use super::rpc::{
+    CompanionDocumentosListarReq, CompanionDocumentosListarResp, ContextoPoliticaRpc, MensagemRpc, OperacaoPoliticaRpc,
+    validar_politica_rpc,
+};
 
 
 // ---------- Constantes do protocolo ----------
@@ -50,7 +53,7 @@ use super::rpc::{ContextoPoliticaRpc, MensagemRpc, OperacaoPoliticaRpc, validar_
 pub const VERSAO_PROTOCOLO_COMPANION: u32 = 1;
 
 /// Capacidades que este servidor anuncia em `companion_hello_resp`.
-pub const CAPACIDADES_SERVIDOR: [&str; 7] = [
+pub const CAPACIDADES_SERVIDOR: [&str; 11] = [
     "conversa_listar",
     "conversa_explorar",
     "conversa_arquivo_p0",
@@ -58,6 +61,10 @@ pub const CAPACIDADES_SERVIDOR: [&str; 7] = [
     "swarm_leitura",
     "sinal_atencao",
     "permissao_p256_v2",
+    "escopos_detalhe",
+    "mesas_v2",
+    "documento_listar",
+    "conversa_historico",
 ];
 
 pub use super::{MAX_BYTES_ARQUIVO_COMPANION, TAMANHO_CHUNK_COMPANION};
@@ -108,6 +115,14 @@ fn agora_unix() -> i64 {
 
 // ---------- Tipos de fio (nomes JSON idênticos ao `QuadrosRpc.kt`) ----------
 
+/// Workspace autorizado com o nome humano (`escopos_detalhe`). Campo novo: o nome do fio não leva
+/// "bancada"/"workspace" de propósito, fora do vocabulário congelado da v0.7.5.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
+pub struct EscopoCompanionWire {
+    pub id: String,
+    pub nome: String,
+}
+
 /// Computador `Par` da Rede Pessoal visto pelo Companion (Multi-PC). Campos opcionais para que apps antigos
 /// ignorem; `escopos` são os ids de Workspace autorizados a este celular que o computador tem disponíveis
 /// (nome sem "bancada"/"workspace" de propósito: é um campo novo, fora do vocabulário congelado da v0.7.5).
@@ -124,6 +139,9 @@ pub struct ParRedeCompanionWire {
     /// `true` no computador que está respondendo esta sessão.
     #[serde(default)]
     pub local: bool,
+    /// Nomes humanos de `escopos` (os que o catálogo/configuração deste PC conhece).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub escopos_detalhe: Vec<EscopoCompanionWire>,
 }
 
 /// Capacidades efetivas por conversa. As cinco primeiras são as do app (`CapacidadesConversa`);
@@ -183,6 +201,18 @@ pub struct ConversaResumoWire {
     /// Pendências abertas (permissão + pergunta + ajuda); as conversas com mais pendências vêm primeiro.
     #[serde(default)]
     pub pendencias: u32,
+    /// Só com `incluir_historico`: última atividade (RFC 3339 / texto do banco).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub atualizada_em: Option<String>,
+    /// Só com `incluir_historico`: nome da bancada da conversa ("Geral" ou o título do documento).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesa_titulo: Option<String>,
+    /// A conversa está numa aba da tela do Desktop agora.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub em_aba: bool,
+    /// A sessão do agente está ligada (ou trabalhando) neste PC.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sessao_ligada: bool,
 }
 
 pub type AbaMesaWire = crate::api::AbaAbertaTela;
@@ -200,7 +230,52 @@ pub struct MesaResumoWire {
     pub pendencias: u32,
     pub terminais_ativos: u32,
     pub abas: Vec<AbaMesaWire>,
+    /// `mesas_v2`: de onde vêm `abas` (`"ao_vivo" | "ultima_foto" | "indisponivel"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abas_fonte: Option<String>,
+    /// `mesas_v2`: quando a foto das abas foi tirada (RFC 3339).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abas_em: Option<String>,
+    /// `mesas_v2`: UUIDs das conversas ligadas da bancada que não estão em `abas`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conversas_ligadas: Vec<String>,
+    /// `mesas_v2`: ids dos terminais vivos da bancada que não estão em `abas`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub terminais: Vec<String>,
 }
+
+/// Visão do workspace com a contagem de documentos (`companion_documentos_listar`).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
+pub struct VisaoResumoWire {
+    pub id: i64,
+    pub nome: String,
+    #[serde(default)]
+    pub icone: Option<String>,
+    #[serde(default)]
+    pub grupo: Option<String>,
+    #[serde(default)]
+    pub contagem: u32,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
+pub struct DocumentoResumoWire {
+    pub codigo: String,
+    pub titulo: String,
+    pub tipo_doc: String,
+    #[serde(default)]
+    pub tipo_icone: Option<String>,
+    #[serde(default)]
+    pub favorito: bool,
+    #[serde(default)]
+    pub atualizado_em: Option<String>,
+    /// Chave da bancada do documento quando ela existe (`item:<id>`).
+    #[serde(default)]
+    pub mesa_chave: Option<String>,
+    /// A bancada do documento está aberta na tela do Desktop agora.
+    #[serde(default)]
+    pub tem_mesa_aberta: bool,
+}
+
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct PropriedadeDocWire {
@@ -1015,6 +1090,16 @@ pub struct SinalAtencaoItem {
     pub titulo: String,
     pub resolvido: bool,
     pub payload: Option<Value>,
+    pub contexto: ContextoSinal,
+}
+
+/// Contexto rico (aditivo) de um sinal de atenção, quando o servidor o conhece ao emitir.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct ContextoSinal {
+    pub mesa_chave: Option<String>,
+    pub aba_id: Option<String>,
+    pub agente: Option<String>,
+    pub escopo_nome: Option<String>,
 }
 
 #[derive(Default)]
@@ -1489,6 +1574,31 @@ impl EstadoCompanion {
         resolvido: bool,
         payload: Option<Value>,
     ) -> Option<SinalAtencaoItem> {
+        self.publicar_sinal_com_contexto(
+            workspace_id,
+            pendencia_tipo,
+            destino,
+            titulo,
+            evento_id,
+            resolvido,
+            payload,
+            ContextoSinal::default(),
+        )
+    }
+
+    /// Como [`publicar_sinal`](Self::publicar_sinal), com o contexto rico (bancada, aba, agente, nome do Workspace).
+    #[allow(clippy::too_many_arguments)]
+    pub fn publicar_sinal_com_contexto(
+        &self,
+        workspace_id: &str,
+        pendencia_tipo: &str,
+        destino: &str,
+        titulo: &str,
+        evento_id: &str,
+        resolvido: bool,
+        payload: Option<Value>,
+        contexto: ContextoSinal,
+    ) -> Option<SinalAtencaoItem> {
         let item = {
             let mut f = self.fila.lock().unwrap_or_else(|e| e.into_inner());
             match f.abertos.get(evento_id) {
@@ -1506,6 +1616,7 @@ impl EstadoCompanion {
                 titulo: titulo.to_string(),
                 resolvido,
                 payload,
+                contexto,
             };
             f.abertos.insert(evento_id.to_string(), item.clone());
             f.itens.push(item.clone());
@@ -1829,6 +1940,10 @@ pub struct ConversaParaListar {
     pub pendencias: u32,
     pub atualizada_em: String,
     pub companion_permitido: bool,
+    /// Listagem com `incluir_historico`: preenche os campos aditivos (`atualizada_em`, `em_aba`, `sessao_ligada`).
+    pub historico: bool,
+    pub em_aba: bool,
+    pub sessao_ligada: bool,
 }
 
 /// Capacidades efetivas de uma conversa para o Companion (`companion_permitido` vale por celular: liberado por padrão
@@ -1862,6 +1977,24 @@ pub fn paginar_conversas(
             .then(b.atualizada_em.cmp(&a.atualizada_em))
             .then(a.id.cmp(&b.id))
     });
+    cortar_pagina_conversas(todas, limite, deslocamento)
+}
+
+/// Como [`paginar_conversas`], mas só pela atualização mais recente (listagem de histórico).
+pub fn paginar_conversas_por_recencia(
+    mut todas: Vec<ConversaParaListar>,
+    limite: usize,
+    deslocamento: usize,
+) -> (Vec<ConversaResumoWire>, Option<u32>) {
+    todas.sort_by(|a, b| b.atualizada_em.cmp(&a.atualizada_em).then(a.id.cmp(&b.id)));
+    cortar_pagina_conversas(todas, limite, deslocamento)
+}
+
+fn cortar_pagina_conversas(
+    todas: Vec<ConversaParaListar>,
+    limite: usize,
+    deslocamento: usize,
+) -> (Vec<ConversaResumoWire>, Option<u32>) {
     let total = todas.len();
     let pagina: Vec<ConversaResumoWire> = todas
         .into_iter()
@@ -1882,6 +2015,10 @@ pub fn paginar_conversas(
             tem_pasta_trabalho: c.tem_pasta_trabalho,
             tem_plano: c.tem_plano,
             pendencias: c.pendencias,
+            atualizada_em: (c.historico && !c.atualizada_em.is_empty()).then_some(c.atualizada_em),
+            mesa_titulo: None,
+            em_aba: c.em_aba,
+            sessao_ligada: c.sessao_ligada,
         })
         .collect();
     let proximo = (deslocamento + pagina.len() < total).then(|| (deslocamento + pagina.len()) as u32);
@@ -1954,6 +2091,9 @@ fn montar_conversas_para_listar(
                 pendencias,
                 atualizada_em: j["atualizada_em"].as_str().unwrap_or("").to_string(),
                 companion_permitido,
+                historico: false,
+                em_aba: false,
+                sessao_ligada: false,
                 uuid,
             })
         })
@@ -1961,6 +2101,16 @@ fn montar_conversas_para_listar(
 }
 
 /// Parte das sessões locais, inclusive de abas nos workspaces em segundo plano.
+/// Ids (texto) das conversas que estão numa aba da tela do Desktop agora.
+fn conversas_em_aba(caminho: &str) -> std::collections::HashSet<String> {
+    crate::api::mesas_abertas_na_tela(caminho)
+        .into_iter()
+        .flat_map(|m| m.abas)
+        .filter(|a| a.tipo == crate::api::TipoAbaTela::Conversa)
+        .map(|a| a.ref_id)
+        .collect()
+}
+
 fn ler_conversas_abertas(
     conn: &Connection,
     dev_local: &str,
@@ -2036,12 +2186,26 @@ pub fn pendencias_de_conversa(
                     .chars()
                     .take(120)
                     .collect::<String>();
-                saida.push((
-                    "pergunta",
-                    i,
-                    titulo,
-                    json!({ "conversa_uuid": conversa_uuid, "evento": i }),
-                ));
+                // O card de pergunta do Companion precisa das opções e do detalhe no próprio sinal de atenção.
+                let spec = &e["spec"];
+                let opcoes: Vec<String> = spec["opcoes"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|o| o.as_str().or_else(|| o["rotulo"].as_str()).or_else(|| o["nome"].as_str()))
+                    .map(str::to_owned)
+                    .collect();
+                let texto_livre = spec["livre"].as_bool().unwrap_or(opcoes.is_empty());
+                let mut payload = json!({
+                    "conversa_uuid": conversa_uuid,
+                    "evento": i,
+                    "opcoes": opcoes,
+                    "texto_livre": texto_livre,
+                });
+                if let Some(d) = spec["detalhe"].as_str().filter(|d| !d.trim().is_empty()) {
+                    payload["detalhe"] = json!(d);
+                }
+                saida.push(("pergunta", i, titulo, payload));
             }
             Some("permissao") if viva => {
                 let titulo = e["titulo"]
@@ -2052,7 +2216,12 @@ pub fn pendencias_de_conversa(
                     .collect::<String>();
                 let mut payload = json!({ "conversa_uuid": conversa_uuid, "evento": i });
                 if let Some(cmd) = e["comando"].as_str() {
+                    // O comando real vai junto: o card com biometria P-256 mostra o que o agente quer rodar.
+                    payload["comando"] = json!(cmd);
                     payload["sha256_comando"] = json!(super::rpc::sha256_comando_hex(cmd));
+                }
+                if !e["expira_em"].is_null() {
+                    payload["expira_em"] = e["expira_em"].clone();
                 }
                 saida.push(("permissao", i, titulo, payload));
             }
@@ -2297,6 +2466,14 @@ impl RedeGerente {
     }
 
     fn workspaces_visiveis(&self, autorizadas: &[String]) -> WorkspacesVisiveis {
+        self.workspaces_visiveis_nomeados(autorizadas)
+            .into_iter()
+            .map(|(id, caminho, _)| (id, caminho))
+            .collect()
+    }
+
+    /// `(id, caminho, nome)` dos Workspaces autorizados que este PC serve; o nome é o `Workspace.nome` da configuração.
+    fn workspaces_visiveis_nomeados(&self, autorizadas: &[String]) -> Vec<(String, String, String)> {
         let workspaces_cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner()).workspaces.clone();
         let mut v = Vec::new();
         for b in workspaces_cfg {
@@ -2305,10 +2482,18 @@ impl RedeGerente {
                 && self.workspace_habilitado_localmente(&id)
                 && !eh_workspace_somente_local(&b.caminho)
             {
-                v.push((id, b.caminho));
+                v.push((id, b.caminho, b.nome));
             }
         }
         v
+    }
+
+    /// Nomes humanos dos Workspaces visíveis (`escopos_detalhe`), na ordem da configuração.
+    fn escopos_detalhe(&self, autorizadas: &[String]) -> Vec<EscopoCompanionWire> {
+        self.workspaces_visiveis_nomeados(autorizadas)
+            .into_iter()
+            .map(|(id, _, nome)| EscopoCompanionWire { id, nome })
+            .collect()
     }
 
     pub(super) fn validar_workspace_companion_sync(&self, par_pub: [u8; 32], workspace_id: &str) -> Result<(), ErroCompanion> {
@@ -2406,6 +2591,11 @@ impl RedeGerente {
                 .clone();
             mapa
         };
+        let nomes_locais: HashMap<String, String> = self
+            .workspaces_visiveis_nomeados(autorizadas)
+            .into_iter()
+            .map(|(id, _, nome)| (id, nome))
+            .collect();
         let proprios: Vec<String> = self.enderecos_ouvintes().iter().map(ToString::to_string).collect();
         let mut pares: Vec<ParRedeCompanionWire> = Vec::new();
         for (pk, reg) in &estado.dispositivos {
@@ -2446,6 +2636,14 @@ impl RedeGerente {
             };
             escopos.sort();
             escopos.dedup();
+            let escopos_detalhe = escopos
+                .iter()
+                .filter_map(|id| {
+                    nomes_locais
+                        .get(id)
+                        .map(|nome| EscopoCompanionWire { id: id.clone(), nome: nome.clone() })
+                })
+                .collect();
             pares.push(ParRedeCompanionWire {
                 device_id: reg.device_id.clone(),
                 nome: reg.nome.clone(),
@@ -2453,6 +2651,7 @@ impl RedeGerente {
                 online: local || online.contains(pk),
                 escopos,
                 local,
+                escopos_detalhe,
             });
         }
         pares.sort_by(|a, b| b.local.cmp(&a.local).then_with(|| a.nome.to_lowercase().cmp(&b.nome.to_lowercase())));
@@ -2467,8 +2666,8 @@ impl RedeGerente {
     /// Monta o `companion_estado_rede` deste celular: bancadas autorizadas, somente leitura, computadores e tema.
     pub(super) fn montar_estado_rede_companion_sync(&self, par_pub: [u8; 32]) -> Result<MensagemRpc, ErroCompanion> {
         let (reg, bancs) = self.politica_companion(par_pub, "")?;
-        let visiveis = self.workspaces_visiveis(&bancs);
-        let ids_visiveis: Vec<String> = visiveis.into_iter().map(|(id, _)| id).collect();
+        let escopos_detalhe = self.escopos_detalhe(&bancs);
+        let ids_visiveis: Vec<String> = escopos_detalhe.iter().map(|e| e.id.clone()).collect();
         let dev = DeviceLocal::carregar_ou_criar_em(&self.pasta_atelier).map_err(erro_interno)?;
         let pares_rede = self.pares_rede_para_companion_sync(&dev.device_id, &bancs, &ids_visiveis);
         let (somente_leitura, tema_ativo) = {
@@ -2484,6 +2683,7 @@ impl RedeGerente {
             somente_leitura,
             pares_rede,
             tema_ativo,
+            escopos_detalhe,
         })
     }
 
@@ -2499,9 +2699,9 @@ impl RedeGerente {
                 ),
             ));
         }
-        let visiveis = self.workspaces_visiveis(&bancs);
+        let escopos_detalhe = self.escopos_detalhe(&bancs);
         let dev = DeviceLocal::carregar_ou_criar_em(&self.pasta_atelier).map_err(erro_interno)?;
-        let ids_visiveis: Vec<String> = visiveis.iter().map(|(id, _)| id.clone()).collect();
+        let ids_visiveis: Vec<String> = escopos_detalhe.iter().map(|e| e.id.clone()).collect();
         let pares_rede = self.pares_rede_para_companion_sync(&dev.device_id, &bancs, &ids_visiveis);
         let vigencia_ate = self.vigencia_do_par(&par_pub);
         let (cfg, _) = self.estado_cfg_atual();
@@ -2528,6 +2728,7 @@ impl RedeGerente {
             capacidades: CAPACIDADES_SERVIDOR.iter().map(|c| c.to_string()).collect(),
             tema_ativo,
             pares_rede,
+            escopos_detalhe,
         })
     }
 
@@ -2559,6 +2760,7 @@ impl RedeGerente {
         r.unwrap_or_default()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn listar_sync(
         &self,
         par_pub: [u8; 32],
@@ -2566,14 +2768,48 @@ impl RedeGerente {
         workspace_id: &str,
         limite: Option<u32>,
         deslocamento: Option<u32>,
+        incluir_historico: bool,
+        busca: Option<&str>,
     ) -> Result<MensagemRpc, ErroCompanion> {
         let ctx = self.ctx_companion(par_pub, workspace_id)?;
         let visiveis = self.workspaces_visiveis(&ctx.workspaces_autorizados);
         let conn = Self::abrir_banco_leitura(&ctx)?;
         let vivas = crate::conversa::estado_vivas_do_workspace(&ctx.caminho);
-        let mut conversas = ler_conversas_abertas(&conn, &ctx.dev.device_id, ctx.companion_permitido, &vivas);
+        let limite = limite_efetivo(limite);
+        let desloc = deslocamento.unwrap_or(0) as usize;
+        let (conversas, mais) = if incluir_historico {
+            // Busca e paginação no SQL; o custo por conversa (estado, pasta de trabalho) só vale para a página.
+            let em_aba = conversas_em_aba(&ctx.caminho);
+            let lista = crate::conversa::banco::listar_pagina(&conn, &ctx.dev.device_id, busca, limite + 1, desloc)
+                .map_err(erro_interno)?;
+            let mut conversas =
+                montar_conversas_para_listar(&conn, &ctx.dev.device_id, ctx.companion_permitido, None, lista);
+            let mais = conversas.len() > limite;
+            conversas.truncate(limite);
+            for c in &mut conversas {
+                c.historico = true;
+                c.em_aba = em_aba.contains(&c.id.to_string());
+                match vivas.get(&c.id).filter(|v| v.sessao_ligada || v.trabalhando) {
+                    Some(v) => {
+                        c.aberta = true;
+                        c.sessao_ligada = true;
+                        c.em_andamento = v.trabalhando;
+                        c.pendencias = v.pendencias;
+                    }
+                    None => {
+                        c.aberta = c.em_aba;
+                        c.em_andamento = false;
+                    }
+                }
+            }
+            (conversas, mais)
+        } else {
+            (ler_conversas_abertas(&conn, &ctx.dev.device_id, ctx.companion_permitido, &vivas), false)
+        };
+        let mut conversas = conversas;
         let ajudas = self.ajudas_abertas_por_conversa(&visiveis);
-        for c in &mut conversas {
+        // Em histórico `conversas` já é só a página; sem ele, a lista é a das abertas (poucas).
+        let resolver = |c: &mut ConversaParaListar| {
             c.tem_pasta_trabalho =
                 resolver_pasta_trabalho(Path::new(&ctx.caminho), &conn, c.item_id, &c.uuid).is_ok();
             if crate::conversa::na_memoria(&ctx.caminho, c.id)
@@ -2583,12 +2819,14 @@ impl RedeGerente {
                 c.pendencias = perguntas + permissoes;
             }
             c.pendencias += ajudas.get(&c.uuid).copied().unwrap_or(0);
-        }
-        let (mut pagina, proximo) = paginar_conversas(
-            conversas,
-            limite_efetivo(limite),
-            deslocamento.unwrap_or(0) as usize,
-        );
+        };
+        conversas.iter_mut().for_each(resolver);
+        let (mut pagina, proximo) = if incluir_historico {
+            let (pagina, _) = cortar_pagina_conversas(conversas, limite, 0);
+            (pagina, mais.then(|| (desloc + limite) as u32))
+        } else {
+            paginar_conversas(conversas, limite, desloc)
+        };
         let mut docs = conn.prepare(
             "SELECT i.codigo, i.titulo FROM conversas c JOIN itens i ON i.id = c.item_id
              WHERE c.uuid = ?1 AND i.apagado_em IS NULL",
@@ -2600,6 +2838,21 @@ impl RedeGerente {
             if let Some((codigo, titulo)) = doc {
                 conversa.documento_codigo = codigo;
                 conversa.documento_titulo = Some(titulo);
+            }
+        }
+        if incluir_historico {
+            let nomes: HashMap<String, String> = crate::db::listar_bancadas(&conn)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|b| b.nome.filter(|n| !n.trim().is_empty()).map(|n| (b.chave, n)))
+                .collect();
+            for conversa in &mut pagina {
+                let chave = conversa.mesa_chave.as_deref().unwrap_or("geral");
+                conversa.mesa_titulo = if chave == "geral" {
+                    Some("Geral".to_string())
+                } else {
+                    nomes.get(chave).cloned().or_else(|| conversa.documento_titulo.clone())
+                };
             }
         }
         Ok(MensagemRpc::ConversaListarResp {
@@ -3130,6 +3383,7 @@ impl RedeGerente {
         Some(match msg {
             m @ (MensagemRpc::CompanionMesasListarReq { .. }
                 | MensagemRpc::CompanionDocumentoLerReq { .. }
+                | MensagemRpc::CompanionDocumentosListarReq(_)
                 | MensagemRpc::CompanionTerminalListarReq { .. }
                 | MensagemRpc::CompanionTerminalAbrirReq { .. }
                 | MensagemRpc::CompanionTerminalEscreverReq { .. }
@@ -3150,11 +3404,27 @@ impl RedeGerente {
                         capacidades: Vec::new(),
                         tema_ativo: None,
                         pares_rede: Vec::new(),
+                        escopos_detalhe: Vec::new(),
                     }
                 })
             }
-            MensagemRpc::ConversaListarReq { request_uuid, workspace_id, limite, deslocamento } => self
-                .listar_sync(par_pub, &request_uuid, &workspace_id, limite, deslocamento)
+            MensagemRpc::ConversaListarReq {
+                request_uuid,
+                workspace_id,
+                limite,
+                deslocamento,
+                incluir_historico,
+                busca,
+            } => self
+                .listar_sync(
+                    par_pub,
+                    &request_uuid,
+                    &workspace_id,
+                    limite,
+                    deslocamento,
+                    incluir_historico,
+                    busca.as_deref(),
+                )
                 .unwrap_or_else(|e| MensagemRpc::ConversaListarResp {
                     request_uuid,
                     ok: false,
@@ -3347,13 +3617,20 @@ impl RedeGerente {
         let mut vigentes: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut escopo: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut visiveis_assinantes: Vec<(String, WorkspacesVisiveis)> = Vec::new();
+        let mut nomes_escopos: HashMap<String, Option<String>> = HashMap::new();
         let mut vistos = std::collections::HashSet::new();
         for (par_pub, bid) in alvos {
             // N2: valida o assinante ANTES de marcar `vistos`, para que um assinante revogado não
             // bloqueie outro assinante legítimo na mesma bancada.
             let Ok(ctx) = self.ctx_companion(par_pub, &bid) else { continue };
             escopo.insert(bid.clone());
-            visiveis_assinantes.push((bid.clone(), self.workspaces_visiveis(&ctx.workspaces_autorizados)));
+            let nomeados = self.workspaces_visiveis_nomeados(&ctx.workspaces_autorizados);
+            let nome_escopo = nomeados.iter().find(|(id, _, _)| *id == bid).map(|(_, _, n)| n.clone());
+            nomes_escopos.insert(bid.clone(), nome_escopo.clone());
+            visiveis_assinantes.push((
+                bid.clone(),
+                nomeados.into_iter().map(|(id, caminho, _)| (id, caminho)).collect(),
+            ));
             if !vistos.insert(bid.clone()) {
                 continue;
             }
@@ -3373,8 +3650,21 @@ impl RedeGerente {
                 for (tipo, idx, titulo, payload) in pendencias_de_conversa(&eventos, viva, &c.uuid) {
                     let eid = evento_id_pendencia(tipo, &bid, &c.uuid, idx);
                     vigentes.insert(eid.clone());
-                    self.companion
-                        .publicar_sinal(&bid, tipo, &c.uuid, &titulo, &eid, false, Some(payload));
+                    self.companion.publicar_sinal_com_contexto(
+                        &bid,
+                        tipo,
+                        &c.uuid,
+                        &titulo,
+                        &eid,
+                        false,
+                        Some(payload),
+                        ContextoSinal {
+                            mesa_chave: Some(mesas::chave_da_mesa(c.item_id)),
+                            aba_id: Some(format!("conversa:{}", c.uuid)),
+                            agente: c.agente.clone(),
+                            escopo_nome: nomes_escopos.get(&bid).cloned().flatten(),
+                        },
+                    );
                 }
             }
         }
@@ -3415,7 +3705,7 @@ impl RedeGerente {
                 let eid = format!("ajuda:{muuid}");
                 vigentes.insert(eid.clone());
                 let titulo: String = texto.chars().take(120).collect();
-                self.companion.publicar_sinal(
+                self.companion.publicar_sinal_com_contexto(
                     &bid,
                     "ajuda",
                     &cuuid,
@@ -3423,11 +3713,15 @@ impl RedeGerente {
                     &eid,
                     false,
                     Some(json!({ "canal_id": cuuid, "mensagem_uuid": muuid })),
+                    ContextoSinal {
+                        escopo_nome: nomes_escopos.get(&bid).cloned().flatten(),
+                        ..ContextoSinal::default()
+                    },
                 );
             }
         }
         for ant in self.companion.abertos_fora_de(&escopo, &vigentes) {
-            self.companion.publicar_sinal(
+            self.companion.publicar_sinal_com_contexto(
                 &ant.workspace_id,
                 &ant.pendencia_tipo,
                 &ant.destino,
@@ -3435,6 +3729,7 @@ impl RedeGerente {
                 &ant.evento_id,
                 true,
                 ant.payload.clone(),
+                ant.contexto.clone(),
             );
         }
     }
@@ -3545,6 +3840,10 @@ impl RedeGerente {
                     titulo: item.titulo.clone(),
                     resolvido: item.resolvido,
                     payload: item.payload.clone(),
+                    mesa_chave: item.contexto.mesa_chave.clone(),
+                    aba_id: item.contexto.aba_id.clone(),
+                    agente: item.contexto.agente.clone(),
+                    escopo_nome: item.contexto.escopo_nome.clone(),
                 })
                 .ok()
             };
@@ -4142,6 +4441,37 @@ mod testes {
     }
 
     #[test]
+    fn pendencias_levam_o_comando_real_e_o_card_completo_da_pergunta() {
+        let eventos = vec![
+            json!({ "tipo": "permissao", "titulo": "Rodar", "comando": "rm -rf /tmp/x", "resposta": null, "expira_em": 1_900_000_000 }),
+            json!({ "tipo": "permissao", "titulo": "Sem prazo", "comando": "ls", "resposta": null }),
+            json!({ "tipo": "pergunta", "titulo": "Qual?", "resposta": null,
+                    "spec": { "pergunta": "Qual?", "opcoes": ["A", "B"], "detalhe": "contexto" } }),
+            json!({ "tipo": "pergunta", "titulo": "Livre", "resposta": null, "spec": { "pergunta": "Livre" } }),
+            json!({ "tipo": "pergunta", "titulo": "Com livre", "resposta": null,
+                    "spec": { "opcoes": ["X"], "livre": true } }),
+        ];
+        let p = pendencias_de_conversa(&eventos, true, "u1");
+        assert_eq!(p.len(), 5);
+        let (_, _, _, perm) = &p[0];
+        assert_eq!(perm["comando"], "rm -rf /tmp/x");
+        assert_eq!(perm["sha256_comando"], super::super::rpc::sha256_comando_hex("rm -rf /tmp/x"));
+        assert_eq!(perm["expira_em"], 1_900_000_000);
+        assert_eq!((perm["conversa_uuid"].as_str(), perm["evento"].as_u64()), (Some("u1"), Some(0)));
+        assert!(p[1].3.get("expira_em").is_none(), "{}", p[1].3);
+        assert_eq!(p[1].3["comando"], "ls");
+        let (_, _, _, q) = &p[2];
+        assert_eq!(q["opcoes"], json!(["A", "B"]));
+        assert_eq!(q["texto_livre"], false);
+        assert_eq!(q["detalhe"], "contexto");
+        assert_eq!(p[3].3["opcoes"], json!([]));
+        assert_eq!(p[3].3["texto_livre"], true, "sem opções a pergunta é de texto livre");
+        assert!(p[3].3.get("detalhe").is_none());
+        assert_eq!(p[4].3["opcoes"], json!(["X"]));
+        assert_eq!(p[4].3["texto_livre"], true, "`livre` explícito vale");
+    }
+
+    #[test]
     fn contrato_json_do_historico() {
         let req: MensagemRpc = serde_json::from_str(
             r#"{"tipo":"conversa_historico_req","request_uuid":"r","bancada_id":"b","conversa_uuid":"c"}"#,
@@ -4216,6 +4546,137 @@ mod testes {
     }
 
     #[test]
+    fn contrato_aditivo_v2_nao_muda_o_fio_antigo() {
+        use serde_json::from_value;
+        // pedido antigo de mesas: sem `versao`, e ela só sai do fio quando existe
+        let antigo: MensagemRpc =
+            from_value(json!({"tipo": "companion_mesas_listar_req", "request_uuid": "r", "bancada_id": "b"})).unwrap();
+        assert!(matches!(&antigo, MensagemRpc::CompanionMesasListarReq { versao: None, .. }));
+        assert!(serde_json::to_value(&antigo).unwrap().get("versao").is_none());
+        let v2: MensagemRpc = from_value(
+            json!({"tipo": "companion_mesas_listar_req", "request_uuid": "r", "bancada_id": "b", "versao": 2}),
+        )
+        .unwrap();
+        assert!(matches!(&v2, MensagemRpc::CompanionMesasListarReq { versao: Some(2), .. }));
+
+        // conversa_listar antigo: sem histórico, e os campos novos não saem do fio quando vazios
+        let antigo: MensagemRpc =
+            from_value(json!({"tipo": "conversa_listar_req", "request_uuid": "r", "bancada_id": "b"})).unwrap();
+        assert!(matches!(
+            &antigo,
+            MensagemRpc::ConversaListarReq { incluir_historico: false, busca: None, .. }
+        ));
+        let fio = serde_json::to_value(&antigo).unwrap();
+        assert!(fio.get("incluir_historico").is_none() && fio.get("busca").is_none());
+
+        // documentos: o tipo do fio, o `bancada_id` congelado e os padrões
+        let req: MensagemRpc = from_value(
+            json!({"tipo": "companion_documentos_listar", "request_uuid": "r", "bancada_id": "b"}),
+        )
+        .unwrap();
+        match &req {
+            MensagemRpc::CompanionDocumentosListarReq(r) => {
+                assert_eq!(r.workspace_id, "b");
+                assert_eq!((r.busca.as_deref(), r.visao_id, r.somente_favoritos, r.limite, r.deslocamento), (None, None, false, None, None));
+            }
+            o => panic!("{o:?}"),
+        }
+        let resp = MensagemRpc::CompanionDocumentosListarResp(CompanionDocumentosListarResp {
+            request_uuid: "r".into(),
+            workspace_id: "b".into(),
+            ok: true,
+            ..Default::default()
+        });
+        let fio = serde_json::to_value(&resp).unwrap();
+        assert_eq!(fio["tipo"], "companion_documentos_listar_resp");
+        assert_eq!(fio["bancada_id"], "b");
+        assert!(fio.get("workspace_id").is_none() && fio.get("erro").is_none());
+        assert_eq!((fio["visoes"].clone(), fio["documentos"].clone()), (json!([]), json!([])));
+        assert_eq!(from_value::<MensagemRpc>(fio).unwrap(), resp);
+
+        // mesa e aba do APK antigo continuam lendo e escrevendo o mesmo JSON
+        let mesa: MesaResumoWire = from_value(json!({
+            "chave": "geral", "titulo": "Geral", "documento_codigo": null, "documento_tipo": null, "aberta": false,
+            "ativa": false, "conversas_ativas": 0, "total_conversas": 0, "pendencias": 0, "terminais_ativos": 0,
+            "abas": [{"tipo": "visao", "titulo": "V", "ref_id": "1", "ativa": true}],
+        }))
+        .unwrap();
+        assert_eq!(mesa.abas_fonte, None);
+        assert!(mesa.conversas_ligadas.is_empty() && mesa.terminais.is_empty());
+        let fio = serde_json::to_value(&mesa).unwrap();
+        for k in ["abas_fonte", "abas_em", "conversas_ligadas", "terminais"] {
+            assert!(fio.get(k).is_none(), "{k}");
+        }
+        assert_eq!(fio["abas"][0], json!({"tipo": "visao", "titulo": "V", "ref_id": "1", "ativa": true}));
+
+        // as capacidades novas estão anunciadas
+        for c in ["escopos_detalhe", "mesas_v2", "documento_listar", "conversa_historico"] {
+            assert!(CAPACIDADES_SERVIDOR.contains(&c), "{c}");
+        }
+    }
+
+    #[test]
+    fn sinal_atencao_so_leva_o_contexto_quando_existe() {
+        let sem = serde_json::to_value(MensagemRpc::SinalAtencao {
+            cursor: 1,
+            evento_id: "e".into(),
+            workspace_id: "b".into(),
+            pendencia_tipo: "pergunta".into(),
+            destino: "d".into(),
+            titulo: "t".into(),
+            resolvido: false,
+            payload: None,
+            mesa_chave: None,
+            aba_id: None,
+            agente: None,
+            escopo_nome: None,
+        })
+        .unwrap();
+        for k in ["mesa_chave", "aba_id", "agente", "escopo_nome"] {
+            assert!(sem.get(k).is_none(), "{k}");
+        }
+        let com: MensagemRpc = serde_json::from_value(json!({
+            "tipo": "sinal_atencao", "cursor": 1, "evento_id": "e", "bancada_id": "b", "pendencia_tipo": "pergunta",
+            "destino": "d", "titulo": "t", "mesa_chave": "item:3", "aba_id": "conversa:u", "agente": "claude",
+            "escopo_nome": "Principal",
+        }))
+        .unwrap();
+        assert!(matches!(com, MensagemRpc::SinalAtencao { mesa_chave: Some(m), escopo_nome: Some(e), .. } if m == "item:3" && e == "Principal"));
+    }
+
+    #[test]
+    fn paginacao_do_historico_ordena_so_pela_atualizacao() {
+        let mk = |u: &str, p: u32, t: &str| ConversaParaListar {
+            id: 0,
+            item_id: None,
+            uuid: u.into(),
+            titulo: u.into(),
+            agente: None,
+            aberta: false,
+            mandatario_device_id: "d".into(),
+            mandatario_geracao: 1,
+            em_andamento: false,
+            tem_pasta_trabalho: false,
+            tem_plano: false,
+            pendencias: p,
+            atualizada_em: t.into(),
+            companion_permitido: false,
+            historico: true,
+            em_aba: u == "c",
+            sessao_ligada: false,
+        };
+        let (pag, prox) = paginar_conversas_por_recencia(
+            vec![mk("a", 0, "2026-01-03"), mk("b", 9, "2026-01-01"), mk("c", 1, "2026-01-02")],
+            2,
+            0,
+        );
+        assert_eq!(pag.iter().map(|c| c.conversa_uuid.as_str()).collect::<Vec<_>>(), ["a", "c"]);
+        assert_eq!(prox, Some(2));
+        assert_eq!(pag[0].atualizada_em.as_deref(), Some("2026-01-03"));
+        assert!(pag[1].em_aba && !pag[0].em_aba);
+    }
+
+    #[test]
     fn paginacao_prioriza_pendencias() {
         let mk = |u: &str, p: u32, t: &str| ConversaParaListar {
             id: 0,
@@ -4232,6 +4693,9 @@ mod testes {
             pendencias: p,
             atualizada_em: t.into(),
             companion_permitido: false,
+            historico: false,
+            em_aba: false,
+            sessao_ligada: false,
         };
         let (pag, prox) = paginar_conversas(
             vec![mk("a", 0, "2026-01-03"), mk("b", 2, "2026-01-01"), mk("c", 1, "2026-01-02")],

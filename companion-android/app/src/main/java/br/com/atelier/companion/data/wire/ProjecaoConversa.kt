@@ -1,6 +1,8 @@
 package br.com.atelier.companion.data.wire
 
 import br.com.atelier.companion.model.CartaoPergunta
+import br.com.atelier.companion.model.CartaoPermissao
+import br.com.atelier.companion.platform.security.AssinaturaPermissaoV2
 import br.com.atelier.companion.model.EventoConversa
 import org.json.JSONArray
 import org.json.JSONObject
@@ -60,6 +62,7 @@ internal object ProjecaoConversa {
         conversa: String,
         brutos: SortedMap<Int, JSONObject>,
         ocultarPerguntaEm: Int? = null,
+        ocultarPermissaoEm: Int? = null,
     ): List<EventoConversa> {
         val saida = ArrayList<EventoConversa>(brutos.size / 2 + 1)
         // O turno do agente: tudo o que ele emite entre duas mensagens do Paulo vira UM item.
@@ -149,6 +152,7 @@ internal object ProjecaoConversa {
                     acrescentar(i, ev, texto)
                 }
                 "permissao" -> {
+                    if (i == ocultarPermissaoEm) return@forEach
                     val titulo = ev.optString("titulo", "").ifEmpty { "uma ação" }
                     val comando = ev.optString("comando", "").takeIf { it.isNotBlank() && !ev.isNull("comando") }
                     val respondida = !ev.isNull("resposta")
@@ -167,7 +171,8 @@ internal object ProjecaoConversa {
                         acrescentar(i, ev, if (de.isNotEmpty()) "Troca de agente: $de → $para" else "Troca de agente: $para")
                     }
                 }
-                else -> Unit // pensamento, imagem, componente, formulario, mcp_login, retorno, chamado…
+                "componente" -> acrescentar(i, ev, ResumoComponente.resumir(ev))
+                else -> Unit // pensamento, imagem, formulario, mcp_login, retorno, chamado…
             }
         }
         descarregar()
@@ -203,22 +208,82 @@ internal object ProjecaoConversa {
                 }?.key ?: return null
         val ev = brutos.getValue(i)
         val spec = ev.optJSONObject("spec")
-        val opcoes = spec?.optJSONArray("opcoes")?.let(::opcoesDe).orEmpty()
+        val subperguntas = spec?.optJSONArray("perguntas")
+        val opcoesDaSpec = spec?.optJSONArray("opcoes")?.let(::opcoesDe).orEmpty()
+        val unica = subperguntas?.takeIf { opcoesDaSpec.isEmpty() && it.length() == 1 }?.optJSONObject(0)
+        val varias = subperguntas?.takeIf { opcoesDaSpec.isEmpty() && it.length() > 1 }
+        val opcoes = if (unica != null) unica.optJSONArray("opcoes")?.let(::opcoesDe).orEmpty() else opcoesDaSpec
         val livre =
-            if (spec != null && spec.has("livre") && !spec.isNull("livre")) spec.optBoolean("livre")
-            else opcoes.isEmpty()
-        val titulo = textoDaPergunta(ev).ifEmpty { "Pergunta do agente" }
+            when {
+                varias != null -> true // várias perguntas: o passo a passo é do PC; aqui vai uma resposta em texto
+                unica != null && unica.has("livre") && !unica.isNull("livre") -> unica.optBoolean("livre")
+                spec != null && spec.has("livre") && !spec.isNull("livre") -> spec.optBoolean("livre")
+                else -> opcoes.isEmpty()
+            }
+        val titulo =
+            when {
+                unica != null -> (unica.opt("pergunta") as? String)?.trim().orEmpty().ifEmpty { textoDaPergunta(ev) }
+                varias != null -> "${varias.length()} perguntas do agente"
+                else -> textoDaPergunta(ev)
+            }.ifEmpty { "Pergunta do agente" }
+        val detalheDaSpec = (spec?.opt("detalhe") as? String)?.takeIf { it.isNotBlank() }
+        val detalhe =
+            if (varias != null) listOfNotNull(detalheDaSpec, detalheDasPerguntas(varias)).joinToString("\n\n")
+            else detalheDaSpec ?: (unica?.opt("detalhe") as? String)?.takeIf { it.isNotBlank() }
         return i to
             CartaoPergunta(
                 evento = i.toLong(),
                 conversa = conversa,
                 titulo = titulo,
                 opcoes = opcoes,
-                textoLivre = livre || spec?.has("perguntas") == true,
+                textoLivre = livre,
+                detalhe = detalhe,
             )
     }
 
-    private fun opcoesDe(arr: JSONArray): List<String> =
+    /** `1. Pergunta A (Op1 · Op2)` por sub-pergunta, para o Paulo ver todas as opções mesmo respondendo por texto no celular. */
+    private fun detalheDasPerguntas(perguntas: JSONArray): String =
+        (0 until perguntas.length()).joinToString("\n") { k ->
+            val p = perguntas.opt(k)
+            val (texto, opcoes) =
+                when (p) {
+                    is JSONObject -> (p.opt("pergunta") as? String).orEmpty().trim() to (p.optJSONArray("opcoes")?.let(::opcoesDe).orEmpty())
+                    is String -> p.trim() to emptyList()
+                    else -> "" to emptyList()
+                }
+            val corpo = texto.ifEmpty { "Pergunta ${k + 1}" }
+            "${k + 1}. $corpo" + if (opcoes.isNotEmpty()) " (${opcoes.joinToString(" · ")})" else ""
+        }
+
+    fun permissaoAberta(
+        conversa: String, brutos: SortedMap<Int, JSONObject>, agora: Long, gerarUuid: () -> String,
+        atual: CartaoPermissao,
+    ): CartaoPermissao? {
+        val (i, ev) = brutos.entries.lastOrNull { (_, e) ->
+            e.optString("tipo") == "permissao" && e.isNull("resposta") &&
+                !e.optBoolean("dispensada") && !e.optBoolean("ignorada") &&
+                !(e.opt("comando") as? String).isNullOrBlank()
+        } ?: return null
+        if (atual.conversa == conversa && atual.evento == i.toLong() && atual.comando == ev.opt("comando")) {
+            return atual
+        }
+        return permissao(conversa, i.toLong(), ev, agora, gerarUuid)
+    }
+
+    fun permissao(
+        conversa: String, evento: Long, dados: JSONObject, agora: Long, gerarUuid: () -> String,
+    ): CartaoPermissao? {
+        val comando = (dados.opt("comando") as? String)?.takeIf { it.isNotBlank() } ?: return null
+        return CartaoPermissao(
+            evento, conversa, comando,
+            sha256Comando = (dados.opt("sha256_comando") as? String)?.takeIf { it.isNotBlank() }
+                ?: AssinaturaPermissaoV2.sha256Hex(comando),
+            expiraEm = dados.optLong("expira_em", agora + 300),
+            requestUuid = (dados.opt("request_uuid") as? String)?.takeIf { it.isNotBlank() } ?: gerarUuid(),
+        )
+    }
+
+    fun opcoesDe(arr: JSONArray): List<String> =
         buildList {
             for (k in 0 until arr.length()) {
                 val o = arr.opt(k)

@@ -28,14 +28,14 @@ class PreviewCompanionRepository(
     override val tarefas = MutableStateFlow(Cenario.tarefas)
     override val canais = MutableStateFlow(Cenario.canais)
     override val mensagens = MutableStateFlow(Cenario.mensagens)
+    override val escoposDetalhe = MutableStateFlow(Cenario.nomes)
     override val workspacesAutorizados = MutableStateFlow(Cenario.workspaces)
     override val workspaceAtivo = MutableStateFlow<String?>(Cenario.workspaces.first())
     override val somenteLeitura = MutableStateFlow(false)
     override val paresRede = MutableStateFlow(Cenario.pares)
     override val mesas = MutableStateFlow(Cenario.mesas)
     override val mesaAtiva = MutableStateFlow<String?>(Cenario.mesaCustos)
-    override val documentoAtual = MutableStateFlow<DocumentoDetalhe?>(Cenario.documentoCustos)
-    override val carregandoDocumento = MutableStateFlow(false)
+    override val documentos = MutableStateFlow(mapOf(Cenario.docCustosCodigo to Cenario.documentoCustos))
     override val terminais = MutableStateFlow(Cenario.terminais)
     override val terminalAtivo = MutableStateFlow<String?>(Cenario.terminalDemoId)
     override val saidaTerminal = MutableStateFlow(Cenario.saidaTerminalInicial)
@@ -164,7 +164,7 @@ class PreviewCompanionRepository(
     }
 
     override suspend fun enviarMensagem(conversa: String, texto: String) {
-        if (texto.isBlank() || capacidades(conversa)?.enviar != true) return
+        if (somenteLeitura.value || texto.isBlank() || capacidades(conversa)?.enviar != true) return
         if (!emResposta.compareAndSet(null, conversa)) return
         val numero = ++turno
         adicionar(conversa, texto.trim(), true)
@@ -210,6 +210,18 @@ class PreviewCompanionRepository(
             adicionar(conversa, "Resposta interrompida.")
     }
 
+    override suspend fun abrirConversa(conversa: String) {
+        val painel = conversa == Cenario.painel
+        tarefas.value = if (painel) Cenario.tarefas else emptyList()
+        alterados.value = if (painel) pastaTrabalho.alterados else emptyList()
+        plano.value = when {
+            !painel -> emptyList()
+            permissao.value.opcao == "allow_once" ->
+                Cenario.plano.mapIndexed { i, item -> item.copy(concluido = i < 3, atual = i == 3) }
+            else -> Cenario.plano
+        }
+    }
+
     override suspend fun listarPasta(caminho: String) = pastaTrabalho.listar(caminho)
 
     override suspend fun abrirArquivo(caminho: String) = pastaTrabalho.abrir(caminho)
@@ -245,7 +257,7 @@ class PreviewCompanionRepository(
     }
 
     override suspend fun responderAjudaSwarm(canal: String, texto: String) {
-        if (texto.isBlank() || canais.value.none { it.id == canal }) return
+        if (somenteLeitura.value || texto.isBlank() || canais.value.none { it.id == canal }) return
         mensagens.update { lista ->
             lista.map { if (it.canal == canal) it.copy(ajuda = false) else it } +
                 MensagemSwarm(canal, "Paulo", "Você", "@celular/01", texto.trim())
@@ -255,25 +267,55 @@ class PreviewCompanionRepository(
 
     override suspend fun selecionarMesa(mesaChave: String) {
         mesaAtiva.value = mesaChave
-        val mesa = mesas.value.firstOrNull { it.chave == mesaChave }
-        documentoAtual.value =
-            if (mesa?.documentoCodigo == Cenario.docCustosCodigo) Cenario.documentoCustos else null
         atualizarTerminais(mesaChave)
     }
 
-    override suspend fun carregarDocumento(codigo: String) {
-        documentoAtual.value =
-            if (codigo.trim().removePrefix("#").equals(Cenario.docCustosCodigo, ignoreCase = true))
-                Cenario.documentoCustos
-            else null
+    override suspend fun listarDocumentos(
+        busca: String?, visaoId: String?, somenteFavoritos: Boolean, deslocamento: Int,
+    ): CatalogoDocumentos {
+        val termo = busca.orEmpty().removePrefix("#")
+        val todos = Cenario.documentos.map { doc ->
+            val mesa = mesas.value.find { it.documentoCodigo == doc.codigo }
+            DocumentoResumo(
+                doc.codigo, doc.titulo, doc.tipoDoc.orEmpty(), favorito = doc.codigo in listOf("a111", Cenario.docCustosCodigo),
+                atualizadoEm = doc.atualizadoEm, mesaChave = mesa?.chave, temMesaAberta = mesa?.aberta == true,
+            )
+        }
+        val visoes = todos.groupBy { it.tipoDoc }.map { (tipo, docs) ->
+            VisaoDocumentos(tipo, "${tipo}s", contagem = docs.size)
+        }
+        return CatalogoDocumentos(visoes, todos.filter {
+            (it.titulo.contains(termo, true) || it.codigo.contains(termo, true)) &&
+                (!somenteFavoritos || it.favorito) && (visaoId == null || it.tipoDoc == visaoId)
+        }.drop(deslocamento))
     }
 
+    override suspend fun listarHistorico(busca: String?, deslocamento: Int) = PaginaConversas(
+        conversas.value.filter { it.titulo.contains(busca.orEmpty(), true) }.drop(deslocamento).map { c ->
+            val mesa = mesas.value.find { it.chave == c.mesaChave }
+            c.copy(
+                mesaTitulo = mesa?.titulo, sessaoLigada = c.ativa,
+                emAba = mesa?.abas?.any { it.referencia == c.id } == true,
+                atualizadaEm = if (c.ativa) "Hoje" else "18 dez",
+            )
+        }
+    )
+
+    override suspend fun abrirDocumentoComoAba(mesaChave: String, documento: DocumentoResumo) {
+        val aba = AbaMesa("documento", documento.titulo, docCodigo = documento.codigo)
+        mesas.update { lista -> lista.map { if (it.chave == mesaChave) it.abrirAba(aba) else it } }
+    }
+
+    override suspend fun carregarDocumento(codigo: String) {
+        val chave = codigo.trim().removePrefix("#").lowercase()
+        val doc = Cenario.documentos.find { it.codigo.equals(chave, true) } ?: return
+        documentos.update { it + (chave to doc) }
+    }
+
+    private val todosTerminais = Cenario.terminais.toMutableList()
+
     override suspend fun atualizarTerminais(mesaChave: String?) {
-        val filtrados =
-            if (mesaChave == null) Cenario.terminais
-            else terminais.value.filter { it.mesaChave == mesaChave }.ifEmpty {
-                Cenario.terminais.filter { it.mesaChave == mesaChave }
-            }
+        val filtrados = todosTerminais.filter { mesaChave == null || it.mesaChave == mesaChave }
         terminais.value = filtrados
         if (terminalAtivo.value != null && filtrados.none { it.terminalId == terminalAtivo.value }) {
             terminalAtivo.value = filtrados.firstOrNull()?.terminalId
@@ -295,7 +337,11 @@ class PreviewCompanionRepository(
             )
         val inicial = "$ # sessão demo ($id)\n$ "
         saidasPorTerminal[id] = inicial
+        todosTerminais.add(novo)
         terminais.update { it + novo }
+        mesas.update { lista -> lista.map {
+            if (it.chave == mesaChave) it.abrirAba(AbaMesa("terminal", novo.titulo, terminalId = id)) else it
+        } }
         assinarTerminal(id)
     }
 
@@ -328,6 +374,10 @@ class PreviewCompanionRepository(
     }
 
     override suspend fun fecharTerminal(terminalId: String) {
+        todosTerminais.removeAll { it.terminalId == terminalId }
+        mesas.update { lista -> lista.map { mesa ->
+            mesa.copy(abas = mesa.abas.filterNot { it.referencia == terminalId })
+        } }
         saidasPorTerminal.remove(terminalId)
         terminais.update { it.filterNot { t -> t.terminalId == terminalId } }
         if (terminalAtivo.value == terminalId) {

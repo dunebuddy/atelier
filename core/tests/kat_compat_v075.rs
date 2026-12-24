@@ -439,6 +439,7 @@ mod fio {
                 capacidades: vec!["x".into()],
                 tema_ativo: None,
                 pares_rede: Vec::new(),
+                escopos_detalhe: Vec::new(),
             },
             RPC_COMPANION_HELLO_RESP,
         );
@@ -474,6 +475,10 @@ mod fio {
             tem_pasta_trabalho: true,
             tem_plano: false,
             pendencias: 0,
+            atualizada_em: None,
+            mesa_titulo: None,
+            em_aba: false,
+            sessao_ligada: false,
         };
         congelado(&resumo, COMPANION_CONVERSA_RESUMO);
     }

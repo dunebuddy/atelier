@@ -33,6 +33,7 @@ fun VoiceComposer(
     capacidades: CapacidadesConversa,
     rascunhoExterno: String? = null,
     aoConsumirRascunho: () -> Unit = {},
+    ferramentas: @Composable () -> Unit = {},
     // por último: SwarmScreen segue passando o envio como lambda final
     enviar: (String) -> Unit,
 ) {
@@ -79,12 +80,19 @@ fun VoiceComposer(
         }
     }
     if (!capacidades.enviar) {
-        Text(
-            "Envio de texto liberado nas configurações do PC",
-            Modifier.fillMaxWidth().background(cores.surfaceInset).padding(margem),
-            color = cores.textSecondary,
-            style = tipos.bodyMedium,
-        )
+        Row(
+            Modifier.fillMaxWidth().background(cores.surfaceInset).padding(horizontal = margem, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            ferramentas()
+            Text(
+                "Envio de texto desativado no PC",
+                Modifier.weight(1f),
+                color = cores.textSecondary,
+                style = tipos.bodyMedium,
+            )
+        }
         return
     }
     Column {
@@ -202,6 +210,7 @@ fun VoiceComposer(
             }
         } else
             Row(moldura.padding(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                ferramentas()
                 BasicTextField(
                     texto,
                     { texto = it },

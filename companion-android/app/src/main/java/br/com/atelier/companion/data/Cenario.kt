@@ -6,6 +6,7 @@ internal object Cenario {
     const val painel = "a3f9c21"
     const val canal = "arquitetura"
     val workspaces = listOf("c0ffee01-demo-a", "c0ffee02-demo-b")
+    val nomes = listOf(EscopoDetalhe(workspaces[0], "Atelier"), EscopoDetalhe(workspaces[1], "Trabalho"))
     val pares =
         listOf(
             ParRede("arch", "Arch", listOf("192.168.1.10:7478"), online = true, escopos = workspaces, atual = true),
@@ -50,7 +51,7 @@ internal object Cenario {
                 documentoCodigo = docCustosCodigo,
                 documentoTitulo = "Painel de custos",
             ),
-            // as duas últimas já foram fechadas no PC: aparecem em "Recentes"
+            // Só aparecem no histórico.
             ConversaResumo(
                 "d9324fa",
                 "Catálogo de métricas",
@@ -64,7 +65,7 @@ internal object Cenario {
                 "e998106",
                 "Caderno de decisões",
                 "arch",
-                CapacidadesConversa(),
+                CapacidadesConversa(enviar = true),
                 aberta = false,
                 agente = "pi",
                 mesaChave = "geral",
@@ -83,12 +84,16 @@ internal object Cenario {
                 totalConversas = 2,
                 pendencias = 2,
                 terminaisAtivos = 1,
+                abasFonte = "ao_vivo",
+                terminais = listOf(terminalDemoId),
+                conversasLigadas = listOf(painel, "cec2107"),
                 abas =
                     listOf(
                         AbaMesa("documento", "Painel de custos", docCustosCodigo, ativa = false),
                         AbaMesa("conversa", "Painel de custos", painel, ativa = true),
                         AbaMesa("conversa", "Revisão mensal", "cec2107", ativa = false),
-                        AbaMesa("terminal", "bash · custos", terminalDemoId, ativa = false),
+                        AbaMesa("terminal", "bash · custos", terminalId = terminalDemoId),
+                        AbaMesa("visao", "Despesas", abaId = "visao-custos"),
                     ),
             ),
             MesaResumo(
@@ -102,9 +107,16 @@ internal object Cenario {
                 terminaisAtivos = 0,
                 abas =
                     listOf(
+                        AbaMesa("documento", "Notas da semana", docCodigo = "a111"),
                         AbaMesa("conversa", "Rotina de ingestão", "b57aa21", ativa = true),
                     ),
             ),
+            MesaResumo(
+                "item:73", "Planejamento", "b222", abasFonte = "ultima_foto",
+                abasEm = "2026-12-22T17:30:00Z",
+                abas = listOf(AbaMesa("documento", "Planejamento", docCodigo = "b222")),
+            ),
+            MesaResumo("item:98", "Pesquisa", "c333", abasFonte = "indisponivel"),
         )
     val documentoCustos =
         DocumentoDetalhe(
@@ -151,6 +163,13 @@ internal object Cenario {
                     ),
                 ),
         )
+    val documentos = listOf(
+        documentoCustos,
+        DocumentoDetalhe("a111", "Notas da semana", "Nota", corpo = "## Sexta-feira\n\nRevisar a importação dos dois últimos lotes e conferir o fechamento."),
+        DocumentoDetalhe("b222", "Planejamento", "Horizonte", corpo = "Preparar a revisão do primeiro trimestre."),
+        DocumentoDetalhe("c333", "Pesquisa", "Nota", corpo = "Comparar três alternativas de armazenamento."),
+        DocumentoDetalhe("d444", "Ata da reunião", "Nota", corpo = "A equipe decidiu manter o histórico mensal."),
+    )
     val terminais =
         listOf(
             TerminalResumo(

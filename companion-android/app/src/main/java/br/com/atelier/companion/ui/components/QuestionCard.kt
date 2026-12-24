@@ -19,7 +19,7 @@ fun QuestionCard(
     capacidades: CapacidadesConversa,
     responder: (String) -> Unit,
 ) {
-    var livre by rememberSaveable { mutableStateOf("") }
+    var livre by rememberSaveable(cartao.conversa, cartao.evento) { mutableStateOf("") }
     Column(
         Modifier.fillMaxWidth()
             .testTag("cartao_pergunta")
@@ -30,6 +30,7 @@ fun QuestionCard(
         Text("PERGUNTA", color = cores.link, style = tipos.labelMedium)
         Spacer(Modifier.height(8.dp))
         Text(cartao.titulo, style = tipos.titleMedium)
+        cartao.detalhe?.let { Text(it, style = tipos.bodyMedium, color = cores.textSecondary) }
         Spacer(Modifier.height(8.dp))
         if (cartao.resposta != null) Text(cartao.resposta, color = cores.sobreSucesso)
         else if (capacidades.responder) {

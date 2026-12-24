@@ -7,4 +7,5 @@ data class CartaoPergunta(
     val opcoes: List<String>,
     val textoLivre: Boolean,
     val resposta: String? = null,
+    val detalhe: String? = null,
 )

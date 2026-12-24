@@ -1,11 +1,10 @@
 package br.com.atelier.companion.model
 
-/**
- * Rótulo curto de um Workspace para a tela. O fio v1 só entrega o id (UUID), sem o nome do
- * Workspace; a posição na lista e o início do id distinguem um do outro.
- */
-fun rotuloWorkspace(id: String, todos: List<String>): String {
-    val posicao = todos.indexOf(id).takeIf { it >= 0 }?.plus(1)
-    val curto = id.take(8)
-    return if (posicao != null) "Workspace $posicao · $curto" else "Workspace · $curto"
+data class EscopoDetalhe(val id: String, val nome: String)
+
+/** PCs anteriores aos nomes de escopo só informam a ordem de autorização. */
+fun rotuloWorkspace(id: String?, todos: List<String>, detalhes: List<EscopoDetalhe> = emptyList()): String {
+    detalhes.firstOrNull { it.id == id }?.nome?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
+    val indice = todos.indexOf(id)
+    return if (indice >= 0) "Workspace ${indice + 1}" else "Workspace"
 }

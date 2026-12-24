@@ -31,11 +31,15 @@ import br.com.atelier.companion.ui.components.*
 fun ConversaTab(
     sessao: Sessao,
     conversa: ConversaResumo,
-    foco: TipoPendencia?,
-    focado: () -> Unit,
+    atencao: () -> Unit,
     abrir: (String) -> Unit,
 ) {
     val repo = sessao.repo
+    val leitura by repo.somenteLeitura.collectAsState()
+    val capacidades = if (leitura) conversa.capacidades.copy(
+        enviar = false, responder = false, parar = false, permissao = false,
+    ) else conversa.capacidades
+    val modo by sessao.modo.collectAsState()
     val eventos by repo.eventos.collectAsState()
     val pergunta by repo.pergunta.collectAsState()
     val permissao by repo.permissao.collectAsState()
@@ -56,8 +60,7 @@ fun ConversaTab(
     val temPermissao = conversa.id == permissao.conversa
     // pergunta aberta vinda do fio da conversa (sem cartão de permissão por perto)
     val temPergunta =
-        !temPermissao &&
-            conversa.id == pergunta.conversa &&
+        conversa.id == pergunta.conversa &&
             pergunta.titulo.isNotEmpty() &&
             pergunta.resposta == null
     val temCartoes = temPermissao || temPergunta
@@ -68,12 +71,12 @@ fun ConversaTab(
         RodapePensando(
             conversa.agente,
             plano.firstOrNull { it.atual && !it.concluido }?.titulo,
-            conversa.capacidades.parar,
+            capacidades.parar,
         ) { sessao.executar { pararTurno(conversa.id) } }
     }
     val ancora = if (temPermissao) permissao.evento else pergunta.evento
     val inicio = if (temCartoes) historico.takeWhile { it.evento < ancora } else emptyList()
-    val cartoes = (if (temPermissao) 1 else 0) + (if (temCartoes) 1 else 0)
+    val cartoes = (if (temPermissao) 1 else 0) + (if (temPergunta) 1 else 0)
     // item fixo no topo (indicador / botão de mensagens anteriores) desloca todos os índices
     val topo = if (temMais || carregandoAnteriores) 1 else 0
     // Regra de ouro do chat: no fim (ao abrir, ao enviar, ou rolando até o rodapé) a tela fica
@@ -151,14 +154,6 @@ fun ConversaTab(
             anchor.congelada = false
         }
     }
-    LaunchedEffect(foco) {
-        if (foco != null && temCartoes) {
-            lista.scrollToItem(
-                topo + inicio.size + if (foco == TipoPendencia.PERGUNTA && temPermissao) 1 else 0
-            )
-            focado()
-        }
-    }
     // arrastar para fora do fim solta o rodapé; encostar de novo nele volta a segui-lo
     LaunchedEffect(conversa.id) {
         snapshotFlow { Triple(lista.isScrollInProgress, lista.canScrollForward, rolandoAuto[0]) }
@@ -167,6 +162,14 @@ fun ConversaTab(
                 if (arrastando && podeDescer) seguirFim = false
                 else if (!podeDescer) seguirFim = true
             }
+    }
+    // A animação do teclado muda a altura disponível sem mudar a última mensagem.
+    LaunchedEffect(lista) {
+        var altura = 0
+        snapshotFlow { lista.layoutInfo.viewportSize.height }.collect { nova ->
+            if (nova in 1 until altura && seguirFim && !lista.isScrollInProgress) irAoFim()
+            altura = nova
+        }
     }
     LaunchedEffect(historico.lastOrNull()) {
         if (seguirFim && rolouAoAbrir && historico.isNotEmpty() && !lista.isScrollInProgress) irAoFim()
@@ -210,15 +213,16 @@ fun ConversaTab(
                     item(key = "cartao_permissao") {
                         PermissionCard(
                             permissao,
-                            conversa.capacidades.permissao,
+                            capacidades.permissao,
                             { assinatura -> sessao.executar { aprovarPermissao(permissao, assinatura) } },
                             { sessao.executar { recusarPermissao(permissao) } },
+                            previa = modo == Sessao.Modo.PREVIA,
                         )
                     }
                 }
-                item(key = "cartao_pergunta") {
-                    QuestionCard(pergunta, conversa.capacidades) {
-                        sessao.executar { responderPergunta(pergunta.evento, it) }
+                if (temPergunta) item(key = "cartao_pergunta") {
+                    QuestionCard(pergunta, capacidades) {
+                        sessao.executar { responderPergunta(pergunta, it) }
                     }
                 }
             }
@@ -236,7 +240,7 @@ fun ConversaTab(
                     AgentePensando(
                         conversa.agente,
                         plano.firstOrNull { it.atual && !it.concluido }?.titulo,
-                        conversa.capacidades.parar,
+                        capacidades.parar,
                     ) { sessao.executar { pararTurno(conversa.id) } }
                 }
             }
@@ -271,6 +275,7 @@ fun ConversaTab(
         if (fila.isNotEmpty()) {
             FaixaFila(
                 fila,
+                habilitada = !leitura,
                 editar = { item ->
                     rascunhoEditar = item.texto
                     sessao.executar { tirarDaFila(conversa.id, item.id) }
@@ -279,7 +284,8 @@ fun ConversaTab(
             )
         }
         VoiceComposer(
-            conversa.capacidades,
+            capacidades,
+            ferramentas = { BotaoFerramentas(sessao, conversa, atencao, abrir) },
             enviar = {
                 seguirFim = true
                 sessao.executar { enviarMensagem(conversa.id, it) }
@@ -294,6 +300,7 @@ fun ConversaTab(
 @Composable
 private fun FaixaFila(
     fila: List<ItemFila>,
+    habilitada: Boolean,
     editar: (ItemFila) -> Unit,
     cancelar: (ItemFila) -> Unit,
 ) {
@@ -329,14 +336,14 @@ private fun FaixaFila(
                 IconButton(
                     { editar(item) },
                     Modifier.size(36.dp).testTag("fila_editar_${item.id}"),
-                    enabled = !item.pendente,
+                    enabled = habilitada && !item.pendente,
                 ) {
                     Icon(Icons.Outlined.Edit, "Editar mensagem da fila", Modifier.size(18.dp))
                 }
                 IconButton(
                     { cancelar(item) },
                     Modifier.size(36.dp).testTag("fila_cancelar_${item.id}"),
-                    enabled = !item.pendente,
+                    enabled = habilitada && !item.pendente,
                 ) {
                     Icon(Icons.Outlined.Close, "Cancelar mensagem da fila", Modifier.size(18.dp))
                 }

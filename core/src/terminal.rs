@@ -193,6 +193,9 @@ pub struct InfoTerminal {
     pub cwd: String,
     pub cwd_relativo: String,
     pub criado_por_companion: bool,
+    /// O `num` da sessão que a tela do Desktop deu (`None` nos terminais do Companion): é o `ref_id` da aba de
+    /// terminal na foto da tela.
+    pub sessao: Option<u64>,
 }
 
 enum ComandoTerminal {
@@ -352,6 +355,7 @@ pub fn abrir_para_companion(
         &cwd,
         if titulo.is_empty() { nome } else { titulo },
         true,
+        None,
     );
     let t = iniciar_pty(
         info,
@@ -370,6 +374,7 @@ fn info_terminal(
     cwd: &Path,
     titulo: String,
     criado_por_companion: bool,
+    sessao: Option<u64>,
 ) -> InfoTerminal {
     let cwd_relativo = if raiz.is_empty() {
         None
@@ -398,6 +403,7 @@ fn info_terminal(
         cwd: cwd.to_string_lossy().into_owned(),
         cwd_relativo,
         criado_por_companion,
+        sessao,
     }
 }
 
@@ -747,7 +753,7 @@ async fn sessao(
             .or_else(dirs::home_dir)
             .unwrap_or_default();
         let cwd = cwd.canonicalize().unwrap_or(cwd);
-        let info = info_terminal(raiz, mesa, &cwd, nome, false);
+        let info = info_terminal(raiz, mesa, &cwd, nome, false, num);
         iniciar_pty(info, cmd, num, cols, rows, Some(tx)).map(SessaoDesktop)
     })
     .await;

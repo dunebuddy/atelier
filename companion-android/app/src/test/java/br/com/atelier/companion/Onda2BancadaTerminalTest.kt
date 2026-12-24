@@ -249,13 +249,15 @@ class Onda2BancadaTerminalTest {
                 withTimeout(2_000L) { repo.mesas.first { it.size == 2 } }
                 assertEquals("item:42", repo.mesaAtiva.value)
 
-                // selecionarMesa carrega documento e terminais da bancada
+                // A aba dispara a leitura do documento. A seleção só atualiza os terminais.
                 repo.selecionarMesa("item:42")
-                withTimeout(2_000L) { repo.documentoAtual.first { it?.codigo == "4bbbee3" } }
+                assertTrue(ponte.enviadas.none { it is QuadroRpc.CompanionDocumentoLerReq })
+                repo.carregarDocumento("4bbbee3")
+                val documento = repo.documentos.value.getValue("4bbbee3")
                 withTimeout(2_000L) { repo.terminais.first { it.any { t -> t.terminalId == "term-1" } } }
-                assertEquals("Atelier Multi-dispositivo", repo.documentoAtual.value!!.titulo)
-                assertEquals("Fazendo", repo.documentoAtual.value!!.propriedades.single().valor)
-                assertEquals(1, repo.documentoAtual.value!!.notas.size)
+                assertEquals("Atelier Multi-dispositivo", documento.titulo)
+                assertEquals("Fazendo", documento.propriedades.single().valor)
+                assertEquals(1, documento.notas.size)
 
                 // abrirTerminal cria e assina o novo terminal
                 repo.abrirTerminal("item:42", cols = 90, rows = 30)
@@ -309,12 +311,12 @@ class Onda2BancadaTerminalTest {
                 )
                 withTimeout(2_000L) { repo.terminalEncerrado.first { it } }
 
-                // Trocar para bancada Geral desassina terminal anterior e limpa documentoAtual
+                // Trocar para bancada Geral desassina terminal anterior e preserva o documento
                 repo.selecionarMesa("geral")
                 assertEquals("geral", repo.mesaAtiva.value)
                 assertNull(repo.terminalAtivo.value)
                 assertEquals("", repo.saidaTerminal.value)
-                assertNull(repo.documentoAtual.value)
+                assertEquals(documento, repo.documentos.value["4bbbee3"])
                 assertTrue(
                     ponte.enviadas.any {
                         it is QuadroRpc.CompanionTerminalDesassinar && it.terminalId == "term-novo"
@@ -411,7 +413,7 @@ class Onda2BancadaTerminalTest {
                 )
             )
             withTimeout(2_000L) { repo.saidaTerminal.first { it.contains("hello") } }
-            assertNotNull(repo.documentoAtual.value)
+            assertNotNull(repo.documentos.value["abc1234"])
             assertEquals("term-ws1", repo.terminalAtivo.value)
 
             // Troca de Workspace limpa tudo e desassina o terminal do workspace anterior
@@ -420,7 +422,7 @@ class Onda2BancadaTerminalTest {
             assertEquals("ws-2", repo.workspaceAtivo.value)
             assertTrue(repo.mesas.value.isEmpty())
             assertNull(repo.mesaAtiva.value)
-            assertNull(repo.documentoAtual.value)
+            assertTrue(repo.documentos.value.isEmpty())
             assertTrue(repo.terminais.value.isEmpty())
             assertNull(repo.terminalAtivo.value)
             assertEquals("", repo.saidaTerminal.value)
@@ -439,7 +441,7 @@ class Onda2BancadaTerminalTest {
             assertEquals("pc-2", repo.conexao.value!!.mandatario.deviceId)
             assertTrue(repo.mesas.value.isEmpty())
             assertNull(repo.mesaAtiva.value)
-            assertNull(repo.documentoAtual.value)
+            assertTrue(repo.documentos.value.isEmpty())
             assertNull(repo.terminalAtivo.value)
         } finally {
             repo.encerrar()

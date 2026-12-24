@@ -526,8 +526,13 @@ async fn e2e_1_hello_negocia_e_p1_de_dados_e_chunk_generico_bloqueados() {
     assert_eq!(caps, CAPACIDADES_SERVIDOR.to_vec());
     assert_eq!(
         caps,
-        ["conversa_listar", "conversa_explorar", "conversa_arquivo_p0", "conversa_plano", "swarm_leitura", "sinal_atencao", "permissao_p256_v2"]
+        [
+            "conversa_listar", "conversa_explorar", "conversa_arquivo_p0", "conversa_plano", "swarm_leitura", "sinal_atencao",
+            "permissao_p256_v2", "escopos_detalhe", "mesas_v2", "documento_listar", "conversa_historico",
+        ]
     );
+    // `escopos_detalhe`: o nome humano de cada Workspace visível; `bancadas_autorizadas` segue só com os ids
+    assert_eq!(r["escopos_detalhe"], json!([{ "id": c.bid, "nome": "Principal" }]), "{r}");
     let aut: Vec<&str> = r["bancadas_autorizadas"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
     assert!(aut.contains(&c.bid.as_str()), "bancada visível deve constar: {aut:?}");
     assert!(!aut.contains(&c.bid_oculta.as_str()), "bancada oculta não pode constar");
@@ -1152,7 +1157,15 @@ async fn e2e_6_atencao_snapshot_ao_vivo_ack_e_kill_switch() {
     assert_eq!(s1["bancada_id"], json!(c.bid));
     assert_eq!(s1["resolvido"], json!(false));
     assert_eq!(s1["titulo"], json!("Primeira?"));
+    // contexto rico (aditivo)
+    assert_eq!(s1["mesa_chave"], json!("geral"), "{s1}");
+    assert_eq!(s1["aba_id"], json!(format!("conversa:{uuid}")), "{s1}");
+    assert_eq!(s1["agente"], json!("claude"), "{s1}");
+    assert_eq!(s1["escopo_nome"], json!("Principal"), "{s1}");
     assert!(s1["destino"].as_str().unwrap() == uuid, "destino aponta a conversa: {s1}");
+    // o card de pergunta do app precisa de opções, texto livre e detalhe no próprio sinal
+    assert_eq!(s1["payload"]["opcoes"], json!([]), "{s1}");
+    assert_eq!(s1["payload"]["texto_livre"], json!(true), "{s1}");
     let cursor1 = s1["cursor"].as_i64().unwrap();
     assert!(cursor1 >= 1);
 
@@ -1522,6 +1535,7 @@ fn e2e_8_fixtures_literais_do_quadros_rpc_kotlin() {
         capacidades: CAPACIDADES_SERVIDOR.iter().map(|s| s.to_string()).collect(),
         tema_ativo: None,
         pares_rede: Vec::new(),
+        escopos_detalhe: Vec::new(),
     })
     .unwrap();
     assert_eq!(hello_resp["tipo"], json!("companion_hello_resp"));
@@ -1554,6 +1568,10 @@ fn e2e_8_fixtures_literais_do_quadros_rpc_kotlin() {
         titulo: "Executar comando".into(),
         resolvido: false,
         payload: Some(json!({ "evento": 0 })),
+        mesa_chave: None,
+        aba_id: None,
+        agente: None,
+        escopo_nome: None,
     })
     .unwrap();
     for k in ["cursor", "evento_id", "bancada_id", "pendencia_tipo", "destino", "titulo", "resolvido"] {
@@ -3063,6 +3081,8 @@ async fn e2e_32_push_estado_rede_instantaneo_bancadas_somente_leitura_tema_e_par
     assert_eq!(est["bancadas_autorizadas"], json!([d.bid_a.clone()]), "{est}");
     assert_eq!(est["somente_leitura"], false);
     assert_eq!(est["pares_rede"][0]["escopos"], json!([d.bid_a.clone()]));
+    assert_eq!(est["escopos_detalhe"], json!([{ "id": d.bid_a, "nome": d.banc_a.nome }]), "{est}");
+    assert_eq!(est["pares_rede"][0]["escopos_detalhe"], est["escopos_detalhe"], "{est}");
 
     // somente leitura
     d.no_a.gerente.definir_companion_somente_leitura(&comp_id, true).await.unwrap();
@@ -3849,5 +3869,582 @@ async fn e2e_36_terminal_pty_real_compartilha_saida_e_corta_assinaturas() {
         "resposta de fechamento e fim do terminal Companion",
     )
     .await;
+    c.encerrar().await;
+}
+
+// ============================================================================================================
+// Contrato RPC v1 aditivo do redesign do Companion (v0.9.2): mesas_v2, documentos, histórico e escopos
+// ============================================================================================================
+
+/// Janela da tela do Desktop de mentira: o WebSocket de eventos (que segura o snapshot) e o POST do estado.
+struct TelaDeTeste {
+    addr: SocketAddr,
+    servidor: tokio::task::JoinHandle<()>,
+    ws: tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
+    janela: String,
+}
+
+impl TelaDeTeste {
+    async fn abrir(c: &Cenario) -> Self {
+        use futures_util::StreamExt;
+        let (addr, servidor) = api_local_da_onda(c).await;
+        let janela = req_id();
+        let mut ws = ws_local_da_onda(addr, &format!("tela/eventos?janela={janela}"), &c.banc.caminho).await;
+        let pronto = tokio::time::timeout(Duration::from_secs(5), ws.next()).await.unwrap().unwrap().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(pronto.to_text().unwrap()).unwrap()["acao"], "foto_da_tela_pronta");
+        Self { addr, servidor, ws, janela }
+    }
+
+    async fn foto(&self, mesas: Value) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let corpo = json!({ "texto": "foto", "janela": self.janela, "estruturado": mesas }).to_string();
+        let mut http = TcpStream::connect(self.addr).await.unwrap();
+        http.write_all(
+            format!(
+                "POST /api/tela/estado HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{corpo}",
+                corpo.len(),
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut resposta = String::new();
+        http.read_to_string(&mut resposta).await.unwrap();
+        assert!(resposta.starts_with("HTTP/1.1 200"), "{resposta}");
+    }
+
+    async fn fechar(mut self) {
+        self.ws.close(None).await.unwrap();
+        self.servidor.abort();
+    }
+}
+
+async fn mesas_v2(cli: &mut Cli, bid: &str) -> Value {
+    let r = cli
+        .chamar(
+            json!({"tipo": "companion_mesas_listar_req", "request_uuid": req_id(), "bancada_id": bid, "versao": 2}),
+            "companion_mesas_listar_resp",
+        )
+        .await;
+    assert_eq!(r["ok"], true, "{r}");
+    r
+}
+
+fn mesa_da<'a>(r: &'a Value, chave: &str) -> Option<&'a Value> {
+    r["mesas"].as_array().unwrap().iter().find(|m| m["chave"] == chave)
+}
+
+#[tokio::test]
+async fn e2e_37_mesas_v2_nao_fabrica_mesa_nem_aba_e_guarda_a_ultima_foto() {
+    let mut c = montar("e37", true).await;
+    let conn = c.no_a.abrir_banco(&c.banc.caminho);
+    let tipo_id: i64 = conn.query_row("SELECT id FROM tipos WHERE nome = 'Nota'", [], |r| r.get(0)).unwrap();
+    let novo_doc = |titulo: &str| -> (i64, String) {
+        let id = db::criar_item(&conn, &json!({ "titulo": titulo, "tipo_id": tipo_id })).unwrap();
+        (id, db::ler_item(&conn, id).unwrap().codigo)
+    };
+    // 1: documento com conversa ligada, mas SEM bancada (a mesa fantasma da v1); 2: com bancada de verdade;
+    // 3: bancada arquivada; 4: documento aberto como aba dentro da Geral
+    let (id_fantasma, _) = novo_doc("Documento fantasma");
+    let (id_real, codigo_real) = novo_doc("Documento com bancada");
+    let (id_arquivada, _) = novo_doc("Documento arquivado");
+    let (id_na_geral, codigo_na_geral) = novo_doc("Documento aberto na Geral");
+    for (id, arquivado_em) in [(id_real, None), (id_arquivada, Some(7))] {
+        db::upsert_bancada(
+            &conn,
+            &db::EntradaBancadaLocal { chave: format!("item:{id}"), nome: None, usado_em: 10, arquivado_em },
+        )
+        .unwrap();
+    }
+    let bid = c.bid.clone();
+    let banc = c.banc.clone();
+    let (cid_fantasma, uuid_fantasma) = c.conversa(&banc, "Conversa do fantasma", &[]);
+    conn.execute("UPDATE conversas SET item_id = ? WHERE id = ?", [id_fantasma, cid_fantasma]).unwrap();
+    let (cid_geral, uuid_geral) = c.conversa(&banc, "Conversa na aba", &[pergunta("Confirma?")]);
+    let (_cid_solta, uuid_solta) = c.conversa(&banc, "Conversa ligada sem aba", &[]);
+    // histórico do banco que NUNCA vira aba
+    let (_cid_antiga, uuid_antiga) = c.conversa_desligada(&banc, "Conversa antiga", &[]);
+
+    // sem versão: o comportamento do APK v0.9.0 (mesa derivada da conversa, aba sintética, sem campos novos)
+    let r = c
+        .cli()
+        .chamar(
+            json!({"tipo": "companion_mesas_listar_req", "request_uuid": req_id(), "bancada_id": bid}),
+            "companion_mesas_listar_resp",
+        )
+        .await;
+    let legado = mesa_da(&r, &format!("item:{id_fantasma}")).expect("a v1 ainda deriva a mesa da conversa");
+    assert!(legado.get("abas_fonte").is_none() && legado.get("conversas_ligadas").is_none(), "{legado}");
+    assert!(mesa_da(&r, "geral").unwrap()["abas"][0].get("aba_id").is_none());
+
+    // v2 sem nenhuma foto: só Geral + bancadas reais não arquivadas; nunca abas inventadas
+    let r = mesas_v2(c.cli(), &bid).await;
+    let chaves: Vec<&str> = r["mesas"].as_array().unwrap().iter().map(|m| m["chave"].as_str().unwrap()).collect();
+    assert!(chaves.contains(&"geral") && chaves.contains(&format!("item:{id_real}").as_str()), "{chaves:?}");
+    assert!(!chaves.contains(&format!("item:{id_fantasma}").as_str()), "mesa fantasma: {chaves:?}");
+    assert!(!chaves.contains(&format!("item:{id_arquivada}").as_str()), "bancada arquivada: {chaves:?}");
+    assert_eq!(chaves.len(), 2, "só a Geral e a bancada real: {chaves:?}");
+    for m in r["mesas"].as_array().unwrap() {
+        assert_eq!(m["abas_fonte"], "indisponivel", "{m}");
+        assert!(m["abas_em"].is_null() && m["abas"] == json!([]), "{m}");
+    }
+    let geral = mesa_da(&r, "geral").unwrap();
+    assert_eq!(geral["total_conversas"], 3, "as conversas sem documento contam na Geral: {geral}");
+    assert!(geral["conversas_ligadas"].as_array().unwrap().contains(&json!(uuid_geral)), "{geral}");
+    assert!(geral["conversas_ligadas"].as_array().unwrap().contains(&json!(uuid_solta)), "{geral}");
+    assert!(!geral["conversas_ligadas"].as_array().unwrap().contains(&json!(uuid_antiga)), "{geral}");
+
+    // um terminal do Companion na Geral aparece em `terminais` enquanto a bancada não está ao vivo
+    let r_term = rpc_terminal(c.cli(), "abrir", &bid, json!({"mesa_chave": "geral", "cols": 80, "rows": 24})).await;
+    assert_eq!(r_term["ok"], true, "{r_term}");
+    let tid = r_term["terminal"]["terminal_id"].as_str().unwrap().to_owned();
+    let r = mesas_v2(c.cli(), &bid).await;
+    assert_eq!(mesa_da(&r, "geral").unwrap()["terminais"], json!([tid]));
+    assert_eq!(mesa_da(&r, "geral").unwrap()["terminais_ativos"], 1);
+
+    // a tela mostra a Geral (com um documento aberto como aba) e a bancada real
+    let tela = TelaDeTeste::abrir(&c).await;
+    let fotografar = || {
+        json!([
+            {"chave": "geral", "titulo": "Geral", "ativa": true, "doc_codigo": null, "abas": [
+                {"tipo": "visao", "titulo": "Visão do Desktop", "ref_id": "1", "ativa": false},
+                {"tipo": "documento", "titulo": "Documento aberto na Geral", "ref_id": format!("item:{id_na_geral}"), "ativa": true},
+                {"tipo": "conversa", "titulo": "Conversa na aba", "ref_id": cid_geral.to_string(), "ativa": false},
+            ]},
+            {"chave": format!("item:{id_real}"), "titulo": "Documento com bancada", "doc_codigo": codigo_real, "ativa": false, "abas": [
+                {"tipo": "documento", "titulo": "Documento com bancada", "ref_id": format!("item:{id_real}"), "ativa": true},
+            ]},
+        ])
+    };
+    tela.foto(fotografar()).await;
+    let r = mesas_v2(c.cli(), &bid).await;
+    let geral = mesa_da(&r, "geral").unwrap();
+    assert_eq!(geral["abas_fonte"], "ao_vivo", "{geral}");
+    let em_ao_vivo = geral["abas_em"].as_str().expect("hora da foto").to_owned();
+    assert!(em_ao_vivo.ends_with('Z') && em_ao_vivo.contains('T'), "RFC 3339: {em_ao_vivo}");
+    let abas = geral["abas"].as_array().unwrap();
+    // exatamente as 3 janelas do Desktop + o terminal do Companion: nenhuma conversa do histórico, nenhum documento inventado
+    assert_eq!(abas.len(), 4, "{geral}");
+    assert_eq!(abas[0]["aba_id"], "visao:1");
+    assert_eq!(abas[1]["tipo"], "documento");
+    assert_eq!(abas[1]["doc_codigo"], codigo_na_geral, "documento aberto dentro da Geral resolve o código: {geral}");
+    assert_eq!(abas[1]["ref_id"], codigo_na_geral);
+    assert_eq!(abas[1]["aba_id"], format!("documento:{codigo_na_geral}"));
+    assert_eq!(abas[2]["conversa_uuid"], uuid_geral);
+    assert_eq!(abas[2]["ref_id"], uuid_geral);
+    assert_eq!(abas[2]["agente"], "claude");
+    assert_eq!(abas[2]["pendencias"], 1);
+    assert_eq!(abas[3]["tipo"], "terminal");
+    assert_eq!(abas[3]["terminal_id"], tid);
+    for u in [&uuid_antiga, &uuid_fantasma] {
+        assert!(!abas.iter().any(|a| a["conversa_uuid"] == *u || a["ref_id"] == *u), "histórico virou aba: {geral}");
+    }
+    // o que está ligado mas fora das abas vai nos campos próprios
+    assert_eq!(geral["conversas_ligadas"], json!([uuid_solta]), "{geral}");
+    assert!(!geral["conversas_ligadas"].as_array().unwrap().contains(&json!(uuid_geral)), "{geral}");
+    assert!(geral.get("terminais").is_none(), "o terminal já está em `abas`: {geral}");
+    let real = mesa_da(&r, &format!("item:{id_real}")).unwrap();
+    assert_eq!(real["abas_fonte"], "ao_vivo");
+    assert_eq!(real["documento_codigo"], codigo_real);
+    assert_eq!(real["abas"][0]["doc_codigo"], codigo_real);
+
+    // `companion_documentos_listar` enxerga a bancada aberta
+    let r = c
+        .cli()
+        .chamar(
+            json!({"tipo": "companion_documentos_listar", "request_uuid": req_id(), "bancada_id": bid, "busca": "Documento com bancada"}),
+            "companion_documentos_listar_resp",
+        )
+        .await;
+    assert_eq!(r["documentos"][0]["mesa_chave"], format!("item:{id_real}"), "{r}");
+    assert_eq!(r["documentos"][0]["tem_mesa_aberta"], true);
+
+    // a janela fecha (ou o usuário troca de Workspace): a última foto continua, marcada como tal
+    tela.fechar().await;
+    let ultima = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let r = mesas_v2(c.cli(), &bid).await;
+            if mesa_da(&r, "geral").unwrap()["abas_fonte"] == "ultima_foto" {
+                return r;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("a foto ao vivo some com a janela, a última fica");
+    let geral = mesa_da(&ultima, "geral").unwrap();
+    assert_eq!(geral["abas_em"], em_ao_vivo);
+    assert_eq!(geral["aberta"], false);
+    let abas = geral["abas"].as_array().unwrap();
+    assert_eq!(abas.len(), 3, "só as abas da foto, sem terminais marcados como vivos: {geral}");
+    assert!(!abas.iter().any(|a| a["tipo"] == "terminal"), "{geral}");
+    assert_eq!(abas[1]["doc_codigo"], codigo_na_geral);
+    assert_eq!(geral["terminais"], json!([tid]), "o terminal ainda roda: vai fora de `abas`");
+    assert_eq!(mesa_da(&ultima, &format!("item:{id_real}")).unwrap()["abas_fonte"], "ultima_foto");
+    // a bancada sem foto continua indisponível (nenhuma aba inventada)
+    let sem_foto = rpc_terminal(c.cli(), "fechar", &bid, json!({"terminal_id": tid})).await;
+    assert_eq!(sem_foto["ok"], true, "{sem_foto}");
+    c.encerrar().await;
+}
+
+#[tokio::test]
+async fn e2e_38_documentos_listar_busca_favoritos_visoes_paginacao_e_escopo() {
+    let mut c = montar("e38", true).await;
+    let conn = c.no_a.abrir_banco(&c.banc.caminho);
+    let tipo_nota: i64 = conn.query_row("SELECT id FROM tipos WHERE nome = 'Nota'", [], |r| r.get(0)).unwrap();
+    let tipo_ideia = db::criar_tipo(&conn, &json!({"nome": "Ideia", "icone": "💡"})).unwrap();
+    let criar = |titulo: &str, tipo: i64| db::criar_item(&conn, &json!({"titulo": titulo, "tipo_id": tipo})).unwrap();
+    let alfa = criar("Alfa planejamento", tipo_nota);
+    criar("Beta ideia solta", tipo_ideia);
+    let gama = criar("Gama apagado", tipo_nota);
+    let delta = criar("Delta favorito", tipo_ideia);
+    conn.execute("UPDATE itens SET favorito = 1 WHERE id = ?", [delta]).unwrap();
+    db::apagar_item(&conn, gama, "teste").unwrap();
+    let visao_ideias = db::criar_visao(&conn, &json!({"nome": "Ideias", "icone": "💡", "grupo": "Pessoal", "filtro": {"tipos": [tipo_ideia]}})).unwrap();
+    db::upsert_bancada(&conn, &db::EntradaBancadaLocal { chave: format!("item:{alfa}"), nome: None, usado_em: 1, arquivado_em: None }).unwrap();
+    let codigo_alfa = db::ler_item(&conn, alfa).unwrap().codigo;
+    let bid = c.bid.clone();
+    let listar = |extra: Value| {
+        let mut req = json!({"tipo": "companion_documentos_listar", "request_uuid": req_id(), "bancada_id": bid});
+        req.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        req
+    };
+    let titulos = |r: &Value| -> Vec<String> {
+        r["documentos"].as_array().unwrap().iter().map(|d| d["titulo"].as_str().unwrap().to_owned()).collect()
+    };
+
+    let r = c.cli().chamar(listar(json!({})), "companion_documentos_listar_resp").await;
+    assert_eq!(r["bancada_id"], bid);
+    assert_eq!(r["ok"], true, "{r}");
+    let todos = titulos(&r);
+    assert_eq!(todos.len(), 4, "a Base Principal + 3 vivos; a lixeira fica de fora: {todos:?}");
+    assert!(!todos.contains(&"Gama apagado".to_string()), "{todos:?}");
+    assert!(r["proximo_deslocamento"].is_null());
+    let doc_alfa = r["documentos"].as_array().unwrap().iter().find(|d| d["codigo"] == codigo_alfa).unwrap();
+    assert_eq!(doc_alfa["tipo_doc"], "Nota");
+    assert_eq!(doc_alfa["tipo_icone"], "📝");
+    assert_eq!(doc_alfa["favorito"], false);
+    assert_eq!(doc_alfa["mesa_chave"], format!("item:{alfa}"), "tem bancada gravada: {doc_alfa}");
+    assert_eq!(doc_alfa["tem_mesa_aberta"], false);
+    assert!(doc_alfa["atualizado_em"].is_string());
+    let sem_bancada = r["documentos"].as_array().unwrap().iter().find(|d| d["titulo"] == "Beta ideia solta").unwrap();
+    assert!(sem_bancada["mesa_chave"].is_null(), "{sem_bancada}");
+    // visões com contagem (a das Ideias: Beta + Delta)
+    let visao = r["visoes"].as_array().unwrap().iter().find(|v| v["id"] == visao_ideias).expect("a visão criada");
+    assert_eq!((visao["nome"].as_str(), visao["icone"].as_str(), visao["grupo"].as_str()), (Some("Ideias"), Some("💡"), Some("Pessoal")));
+    assert_eq!(visao["contagem"], 2, "{visao}");
+    assert!(r["visoes"].as_array().unwrap().iter().any(|v| v["contagem"] == 4), "Todos os itens conta os 4: {}", r["visoes"]);
+
+    // busca, favoritos e visão
+    let r = c.cli().chamar(listar(json!({"busca": "planejamento"})), "companion_documentos_listar_resp").await;
+    assert_eq!(titulos(&r), ["Alfa planejamento"]);
+    let r = c.cli().chamar(listar(json!({"busca": codigo_alfa})), "companion_documentos_listar_resp").await;
+    assert_eq!(titulos(&r), ["Alfa planejamento"], "o código também acha");
+    let r = c.cli().chamar(listar(json!({"somente_favoritos": true})), "companion_documentos_listar_resp").await;
+    assert_eq!(titulos(&r), ["Delta favorito"]);
+    assert_eq!(r["documentos"][0]["favorito"], true);
+    let r = c.cli().chamar(listar(json!({"visao_id": visao_ideias})), "companion_documentos_listar_resp").await;
+    let mut ideias = titulos(&r);
+    ideias.sort();
+    assert_eq!(ideias, ["Beta ideia solta", "Delta favorito"]);
+    let r = c
+        .cli()
+        .chamar(listar(json!({"visao_id": visao_ideias, "somente_favoritos": true, "busca": "delta"})), "companion_documentos_listar_resp")
+        .await;
+    assert_eq!(titulos(&r), ["Delta favorito"]);
+    // o fio tolera a visão como texto numérico ("12") ou nula: nenhuma quebra de tipo derruba a lista
+    let r = c.cli().chamar(listar(json!({"visao_id": visao_ideias.to_string()})), "companion_documentos_listar_resp").await;
+    assert_eq!(r["ok"], true, "{r}");
+    let mut ideias = titulos(&r);
+    ideias.sort();
+    assert_eq!(ideias, ["Beta ideia solta", "Delta favorito"], "visao_id como texto");
+    let r = c.cli().chamar(listar(json!({"visao_id": null})), "companion_documentos_listar_resp").await;
+    assert_eq!((r["ok"].as_bool(), r["documentos"].as_array().unwrap().len()), (Some(true), 4), "{r}");
+    let r = c.cli().chamar(listar(json!({"visao_id": 9_999_999})), "companion_documentos_listar_resp").await;
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(r["erro"].as_str().unwrap().starts_with("visao_nao_encontrada"), "{r}");
+
+    // paginação
+    let r1 = c.cli().chamar(listar(json!({"limite": 3})), "companion_documentos_listar_resp").await;
+    assert_eq!(r1["documentos"].as_array().unwrap().len(), 3);
+    assert_eq!(r1["proximo_deslocamento"], 3);
+    let r2 = c.cli().chamar(listar(json!({"limite": 3, "deslocamento": 3})), "companion_documentos_listar_resp").await;
+    assert_eq!(r2["documentos"].as_array().unwrap().len(), 1);
+    assert!(r2["proximo_deslocamento"].is_null());
+    // as visões (com a contagem) só vão na primeira página
+    assert!(!r1["visoes"].as_array().unwrap().is_empty());
+    assert_eq!(r2["visoes"], json!([]), "{r2}");
+    let mut juntos = titulos(&r1);
+    juntos.extend(titulos(&r2));
+    juntos.sort();
+    let mut esperado = todos.clone();
+    esperado.sort();
+    assert_eq!(juntos, esperado);
+
+    // teto de 100 por página (e padrão de 40)
+    for n in 0..110 {
+        criar(&format!("Volume {n:03}"), tipo_nota);
+    }
+    let r = c.cli().chamar(listar(json!({"limite": 5000})), "companion_documentos_listar_resp").await;
+    assert_eq!(r["documentos"].as_array().unwrap().len(), 100);
+    assert_eq!(r["proximo_deslocamento"], 100);
+    let r = c.cli().chamar(listar(json!({})), "companion_documentos_listar_resp").await;
+    assert_eq!(r["documentos"].as_array().unwrap().len(), 40);
+
+    // escopo não autorizado/oculto/desconhecido é recusado, sem vazar nada
+    for escopo in [c.bid_oculta.clone(), c.bid_privada.clone(), "inexistente".to_string()] {
+        let r = c
+            .cli()
+            .chamar(
+                json!({"tipo": "companion_documentos_listar", "request_uuid": req_id(), "bancada_id": escopo}),
+                "companion_documentos_listar_resp",
+            )
+            .await;
+        assert_eq!(r["ok"], false, "{escopo}: {r}");
+        assert!(r["erro"].as_str().unwrap().contains("bancada_"), "{r}");
+        assert_eq!(r["documentos"], json!([]));
+        assert_eq!(r["visoes"], json!([]));
+    }
+    c.encerrar().await;
+}
+
+#[tokio::test]
+async fn e2e_39_conversa_listar_com_historico_busca_pagina_e_distingue_estados() {
+    let mut c = montar("e39", true).await;
+    let banc = c.banc.clone();
+    let bid = c.bid.clone();
+    let conn = c.no_a.abrir_banco(&c.banc.caminho);
+    let (id_doc, _) = {
+        let id: i64 = conn.query_row("SELECT id FROM itens WHERE titulo = 'Base Principal'", [], |r| r.get(0)).unwrap();
+        (id, ())
+    };
+    let (cid_viva, uuid_viva) = c.conversa(&banc, "Alpha viva", &[]);
+    let (cid_hist, uuid_hist) = c.conversa_desligada(&banc, "Beta histórica", &[]);
+    let (cid_aba, uuid_aba) = c.conversa_desligada(&banc, "Gama em aba", &[]);
+    let (cid_arq, uuid_arq) = c.conversa_desligada(&banc, "Delta arquivada", &[]);
+    conn.execute("UPDATE conversas SET item_id = ? WHERE id = ?", [id_doc, cid_hist]).unwrap();
+    conn.execute("UPDATE conversas SET arquivada = 1 WHERE id = ?", [cid_arq]).unwrap();
+    for (cid, quando) in [(cid_viva, "2030-01-01T00:00:01Z"), (cid_hist, "2030-01-01T00:00:03Z"), (cid_aba, "2030-01-01T00:00:02Z")] {
+        conn.execute("UPDATE conversas SET atualizada_em = ? WHERE id = ?", rusqlite::params![quando, cid]).unwrap();
+    }
+    let listar = |extra: Value| {
+        let mut req = json!({"tipo": "conversa_listar_req", "request_uuid": req_id(), "bancada_id": bid});
+        req.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        req
+    };
+    let uuids = |r: &Value| -> Vec<String> {
+        r["conversas"].as_array().unwrap().iter().map(|v| v["conversa_uuid"].as_str().unwrap().to_owned()).collect()
+    };
+
+    // sem o pedido novo: só as ligadas, sem os campos novos
+    let r = c.cli().chamar(listar(json!({})), "conversa_listar_resp").await;
+    assert_eq!(uuids(&r), [uuid_viva.clone()]);
+    for k in ["atualizada_em", "mesa_titulo", "em_aba", "sessao_ligada"] {
+        assert!(r["conversas"][0].get(k).is_none(), "{k} vazou no modo antigo: {r}");
+    }
+    let r = c.cli().chamar(listar(json!({"busca": "Beta"})), "conversa_listar_resp").await;
+    assert_eq!(uuids(&r), [uuid_viva.clone()], "`busca` só vale com `incluir_historico`");
+
+    // com histórico: raízes não arquivadas, da mais recente para a mais antiga
+    let r = c.cli().chamar(listar(json!({"incluir_historico": true})), "conversa_listar_resp").await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(uuids(&r), [uuid_hist.clone(), uuid_aba.clone(), uuid_viva.clone()], "{r}");
+    assert!(!uuids(&r).contains(&uuid_arq));
+    let [hist, aba, viva] = [&r["conversas"][0], &r["conversas"][1], &r["conversas"][2]];
+    assert_eq!(hist["atualizada_em"], "2030-01-01T00:00:03Z");
+    assert_eq!((hist["aberta"].as_bool(), hist["em_aba"].as_bool(), hist["sessao_ligada"].as_bool()), (Some(false), None, None));
+    assert_eq!(hist["mesa_titulo"], "Base Principal");
+    assert_eq!(hist["documento_titulo"], "Base Principal");
+    assert_eq!(hist["em_andamento"], false);
+    assert_eq!(aba["mesa_titulo"], "Geral");
+    assert_eq!((viva["aberta"].as_bool(), viva["sessao_ligada"].as_bool()), (Some(true), Some(true)));
+
+    // busca por título e paginação
+    let r = c.cli().chamar(listar(json!({"incluir_historico": true, "busca": "beta"})), "conversa_listar_resp").await;
+    assert_eq!(uuids(&r), [uuid_hist.clone()]);
+    let r = c.cli().chamar(listar(json!({"incluir_historico": true, "limite": 2})), "conversa_listar_resp").await;
+    assert_eq!(uuids(&r), [uuid_hist.clone(), uuid_aba.clone()]);
+    assert_eq!(r["proximo_deslocamento"], 2);
+    let r = c.cli().chamar(listar(json!({"incluir_historico": true, "limite": 2, "deslocamento": 2})), "conversa_listar_resp").await;
+    assert_eq!(uuids(&r), [uuid_viva.clone()]);
+    assert!(r["proximo_deslocamento"].is_null());
+
+    // uma conversa desligada que está numa aba da tela: `em_aba` e `aberta`, mas sem sessão ligada
+    let tela = TelaDeTeste::abrir(&c).await;
+    tela.foto(json!([{"chave": "geral", "titulo": "Geral", "ativa": true, "doc_codigo": null, "abas": [
+        {"tipo": "conversa", "titulo": "Gama em aba", "ref_id": cid_aba.to_string(), "ativa": true},
+    ]}]))
+    .await;
+    let r = c.cli().chamar(listar(json!({"incluir_historico": true})), "conversa_listar_resp").await;
+    let aba = r["conversas"].as_array().unwrap().iter().find(|v| v["conversa_uuid"] == uuid_aba).unwrap();
+    assert_eq!((aba["aberta"].as_bool(), aba["em_aba"].as_bool(), aba["sessao_ligada"].as_bool()), (Some(true), Some(true), None), "{aba}");
+    tela.fechar().await;
+    c.encerrar().await;
+}
+
+#[tokio::test]
+async fn e2e_40_mesas_v2_casa_terminal_do_desktop_sem_duplicar_sem_id_morto_e_acolhe_orfao() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let mut c = montar("e40", true).await;
+    let bid = c.bid.clone();
+    let banc = c.banc.clone();
+    let caminho = c.banc.caminho.clone();
+    let conn = c.no_a.abrir_banco(&caminho);
+    let tipo_id: i64 = conn.query_row("SELECT id FROM tipos WHERE nome = 'Nota'", [], |r| r.get(0)).unwrap();
+
+    // conversa ligada a documento na lixeira: some, não cai na Geral
+    let id_lixo = db::criar_item(&conn, &json!({ "titulo": "Documento na lixeira", "tipo_id": tipo_id })).unwrap();
+    let (cid_lixo, uuid_lixo) = c.conversa(&banc, "Conversa do documento apagado", &[]);
+    conn.execute("UPDATE conversas SET item_id = ? WHERE id = ?", [id_lixo, cid_lixo]).unwrap();
+    let (_cid_geral, uuid_geral) = c.conversa(&banc, "Conversa da Geral", &[]);
+    let r = mesas_v2(c.cli(), &bid).await;
+    assert_eq!(mesa_da(&r, "geral").unwrap()["total_conversas"], 1, "documento vivo sem bancada: a conversa não é da Geral: {r}");
+    db::apagar_item(&conn, id_lixo, "teste").unwrap();
+    let r = mesas_v2(c.cli(), &bid).await;
+    let geral = mesa_da(&r, "geral").unwrap();
+    assert_eq!(geral["total_conversas"], 1, "a conversa do documento na lixeira não cai na Geral: {geral}");
+    assert_eq!(geral["conversas_ligadas"], json!([uuid_geral]), "{geral}");
+    assert!(!geral["conversas_ligadas"].as_array().unwrap().contains(&json!(uuid_lixo)));
+
+    // dois terminais do Desktop (protocolo antigo, `sessao=<num>`): um na Geral, outro numa bancada que não existe
+    let (addr, servidor) = api_local_da_onda(&c).await;
+    let shell = if cfg!(unix) { "&shell=bash" } else { "" };
+    let mut desktop_geral = ws_local_da_onda(addr, &format!("terminal?sessao=9101&mesa=geral{shell}"), &caminho).await;
+    let mut desktop_orfao = ws_local_da_onda(addr, &format!("terminal?sessao=9102&mesa=item:424242{shell}"), &caminho).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let r = mesas_v2(c.cli(), &bid).await;
+            if mesa_da(&r, "geral").unwrap()["terminais_ativos"] == 2 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("o terminal órfão entra na Geral e conta nas 16 vagas");
+
+    // a foto: a aba de terminal carrega o `num` da sessão; a outra aponta para um PTY que nunca existiu
+    let tela = TelaDeTeste::abrir(&c).await;
+    tela.foto(json!([{"chave": "geral", "titulo": "Geral", "ativa": true, "doc_codigo": null, "abas": [
+        {"tipo": "terminal", "titulo": "bash", "ref_id": "9101", "ativa": true},
+        {"tipo": "terminal", "titulo": "morto", "ref_id": "9999", "ativa": false, "terminal_id": "9999"},
+    ]}]))
+    .await;
+    let r = mesas_v2(c.cli(), &bid).await;
+    let geral = mesa_da(&r, "geral").unwrap();
+    assert_eq!(geral["abas_fonte"], "ao_vivo", "{geral}");
+    let abas = geral["abas"].as_array().unwrap();
+    let do_9101: Vec<_> = abas.iter().filter(|a| a["terminal_id"] == "9101").collect();
+    assert_eq!(do_9101.len(), 1, "a aba do Desktop casa o PTY vivo por `sessao`, sem 2ª aba: {geral}");
+    assert_eq!((do_9101[0]["ref_id"].as_str(), do_9101[0]["titulo"].as_str()), (Some("9101"), Some("bash")));
+    let morta = abas.iter().find(|a| a["titulo"] == "morto").unwrap();
+    assert!(morta.get("terminal_id").is_none_or(Value::is_null), "id morto vazou: {morta}");
+    // o órfão não some: vira aba (ao vivo) da Geral
+    assert_eq!(abas.iter().filter(|a| a["terminal_id"] == "9102").count(), 1, "{geral}");
+    assert_eq!(abas.len(), 3, "{geral}");
+    assert_eq!(geral["terminais_ativos"], 2);
+
+    // o PTY do Desktop morre: a aba fica sem `terminal_id`, nunca com o id morto
+    desktop_geral.send(Message::Text(json!({"t": "i", "d": "exit\r"}).to_string().into())).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let r = mesas_v2(c.cli(), &bid).await;
+            if mesa_da(&r, "geral").unwrap()["terminais_ativos"] == 1 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("o PTY do Desktop terminou");
+    let r = mesas_v2(c.cli(), &bid).await;
+    let abas = mesa_da(&r, "geral").unwrap()["abas"].as_array().unwrap().clone();
+    let antiga = abas.iter().find(|a| a["titulo"] == "bash").unwrap();
+    assert!(antiga.get("terminal_id").is_none_or(Value::is_null), "PTY morto ainda assinável: {antiga}");
+
+    // a janela fecha: na última foto também não há id morto, e o órfão vai em `terminais` da Geral
+    tela.fechar().await;
+    let ultima = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let r = mesas_v2(c.cli(), &bid).await;
+            if mesa_da(&r, "geral").unwrap()["abas_fonte"] == "ultima_foto" {
+                return r;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("a última foto fica");
+    let geral = mesa_da(&ultima, "geral").unwrap();
+    for a in geral["abas"].as_array().unwrap() {
+        assert!(a.get("terminal_id").is_none_or(Value::is_null), "id morto/inassinável em ultima_foto: {a}");
+    }
+    assert_eq!(geral["terminais"], json!(["9102"]), "o terminal órfão não fica invisível: {geral}");
+
+    desktop_orfao.send(Message::Text(json!({"t": "i", "d": "exit\r"}).to_string().into())).await.unwrap();
+    servidor.abort();
+    c.encerrar().await;
+}
+
+#[tokio::test]
+async fn e2e_41_conversa_listar_historico_busca_no_sql_alem_do_limite_antigo() {
+    let mut c = montar("e41", true).await;
+    let bid = c.bid.clone();
+    let banc = c.banc.clone();
+    let dev = c.dev_a.device_id.clone();
+    let os = c.dev_a.os.clone();
+    let conn = c.no_a.abrir_banco(&banc.caminho);
+    // 305 conversas recentes e uma agulha antiga: o teto antigo de 300 linhas cortava a agulha antes da busca
+    let (cid_agulha, uuid_agulha) = {
+        let cid = conv_banco::criar(&conn, None, "claude", Some(&banc.caminho), "Agulha_rara 100% (ação)", &json!({})).unwrap();
+        conv_banco::assumir_arvore_bastao(&conn, cid, &dev, 1, &os, false).unwrap();
+        (cid, conv_banco::uuid_da_conversa(&conn, cid).unwrap())
+    };
+    conn.execute("UPDATE conversas SET atualizada_em = '2001-01-01T00:00:00Z' WHERE id = ?", [cid_agulha]).unwrap();
+    for n in 0..305 {
+        let cid = conv_banco::criar(&conn, None, "claude", Some(&banc.caminho), &format!("Palha {n:03}"), &json!({})).unwrap();
+        conv_banco::assumir_arvore_bastao(&conn, cid, &dev, 1, &os, false).unwrap();
+        conn.execute(
+            "UPDATE conversas SET atualizada_em = ? WHERE id = ?",
+            rusqlite::params![format!("2030-01-01T00:{:02}:{:02}Z", n / 60, n % 60), cid],
+        )
+        .unwrap();
+    }
+    let listar = |extra: Value| {
+        let mut req = json!({"tipo": "conversa_listar_req", "request_uuid": req_id(), "bancada_id": bid, "incluir_historico": true});
+        req.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        req
+    };
+    let uuids = |r: &Value| -> Vec<String> {
+        r["conversas"].as_array().unwrap().iter().map(|v| v["conversa_uuid"].as_str().unwrap().to_owned()).collect()
+    };
+
+    // busca (sem caixa) acha a agulha além do limite antigo
+    for busca in ["agulha_rara", "AGULHA_RARA", "  Agulha  "] {
+        let r = c.cli().chamar(listar(json!({"busca": busca})), "conversa_listar_resp").await;
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(uuids(&r), [uuid_agulha.clone()], "busca {busca:?}: {r}");
+        assert!(r["proximo_deslocamento"].is_null());
+    }
+    // curingas do LIKE são texto comum: `%` e `_` não casam tudo
+    let r = c.cli().chamar(listar(json!({"busca": "100%"})), "conversa_listar_resp").await;
+    assert_eq!(uuids(&r), [uuid_agulha.clone()], "{r}");
+    let r = c.cli().chamar(listar(json!({"busca": "%zzz%"})), "conversa_listar_resp").await;
+    assert!(uuids(&r).is_empty(), "{r}");
+    // acento em caixa diferente
+    let r = c.cli().chamar(listar(json!({"busca": "AÇÃO"})), "conversa_listar_resp").await;
+    assert_eq!(uuids(&r), [uuid_agulha.clone()], "{r}");
+
+    // paginação no SQL: a agulha, a mais antiga, é a última da 306ª posição
+    let r = c.cli().chamar(listar(json!({"limite": 100, "deslocamento": 300})), "conversa_listar_resp").await;
+    assert_eq!(uuids(&r).len(), 6, "{r}");
+    assert_eq!(uuids(&r).last(), Some(&uuid_agulha));
+    assert!(r["proximo_deslocamento"].is_null());
+    let r = c.cli().chamar(listar(json!({"limite": 100})), "conversa_listar_resp").await;
+    assert_eq!(uuids(&r).len(), 100);
+    assert_eq!(r["proximo_deslocamento"], 100);
+    assert_eq!(r["conversas"][0]["titulo"], "Palha 304", "mais recente primeiro");
     c.encerrar().await;
 }

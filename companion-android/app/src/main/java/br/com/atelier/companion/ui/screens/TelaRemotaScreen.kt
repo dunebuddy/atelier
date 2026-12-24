@@ -1,6 +1,7 @@
 package br.com.atelier.companion.ui.screens
 
 import android.os.CancellationSignal
+import br.com.atelier.companion.ui.components.AtelierTopBar
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
@@ -89,6 +90,9 @@ fun TelaRemotaScreen(
     sessao: Sessao,
     parDeviceId: String?,
     parNome: String,
+    workspace: String,
+    total: Int,
+    atencao: () -> Unit,
     onFechar: () -> Unit,
 ) {
     BackHandler { onFechar() }
@@ -189,23 +193,31 @@ fun TelaRemotaScreen(
         color = Color(0xFF0B0D10),
     ) {
         Column(Modifier.fillMaxSize()) {
-            BarraTopoTelaRemota(
-                parNome = parNome,
-                estado = estado,
-                emControle = emControle,
-                tecladoAberto = mostrarTeclado,
-                aoTrocarMonitor = { id -> escopo.launch { controlador?.trocarMonitor(id) } },
-                aoAlternarModo = ::alternarModoControle,
-                aoAbrirColar = { mostrarDialogoColar = true },
-                aoAlternarTeclado = { mostrarTeclado = !mostrarTeclado },
-                aoFechar = onFechar,
-            )
+            val ativa = estado.fase == FaseTelaRemota.ATIVA
+            val acoes = buildList<Pair<String, () -> Unit>> {
+                if (ativa) {
+                    add((if (emControle) "Parar de controlar" else "Controlar") to ::alternarModoControle)
+                    if (emControle) {
+                        add("Colar texto" to { mostrarDialogoColar = true })
+                        add("Teclas especiais" to { mostrarTeclado = !mostrarTeclado })
+                    }
+                    if (estado.monitores.size > 1) estado.monitores.forEach { monitor ->
+                        add("${monitor.nome} (${monitor.largura}×${monitor.altura})" to {
+                            escopo.launch { controlador?.trocarMonitor(monitor.id) }
+                            Unit
+                        })
+                    }
+                }
+                add("Fechar tela remota" to onFechar)
+            }
+            AtelierTopBar(if (emControle) "Controlando" else "Ver tela", workspace, parNome, ativa,
+                total, true, onFechar, atencao, acoes)
 
             estado.aviso?.let { aviso ->
                 Row(
                     modifier =
                         Modifier.fillMaxWidth()
-                            .background(cores.atencao.copy(alpha = 0.22f))
+                            .background(cores.atencao)
                             .padding(horizontal = 12.dp, vertical = 8.dp)
                             .testTag("aviso_tela_remota"),
                     verticalAlignment = Alignment.CenterVertically,
@@ -221,7 +233,7 @@ fun TelaRemotaScreen(
                         aviso,
                         modifier = Modifier.weight(1f),
                         style = tipos.labelMedium,
-                        color = Color.White,
+                        color = cores.sobreAtencao,
                     )
                     IconButton(
                         onClick = { controlador?.definirAviso(null) },
@@ -230,7 +242,7 @@ fun TelaRemotaScreen(
                         Icon(
                             Icons.Outlined.Close,
                             contentDescription = "Dispensar aviso",
-                            tint = Color.White.copy(alpha = 0.8f),
+                            tint = cores.sobreAtencao,
                             modifier = Modifier.size(16.dp),
                         )
                     }
@@ -498,155 +510,6 @@ fun TelaRemotaScreen(
             },
             aoFechar = { mostrarDialogoColar = false },
         )
-    }
-}
-
-@Composable
-private fun BarraTopoTelaRemota(
-    parNome: String,
-    estado: EstadoTelaRemota,
-    emControle: Boolean,
-    tecladoAberto: Boolean,
-    aoTrocarMonitor: (String) -> Unit,
-    aoAlternarModo: () -> Unit,
-    aoAbrirColar: () -> Unit,
-    aoAlternarTeclado: () -> Unit,
-    aoFechar: () -> Unit,
-) {
-    var menuMonitores by remember { mutableStateOf(false) }
-    val monitorAtual = estado.monitores.find { it.id == estado.monitorAtivo }
-    val ativa = estado.fase == FaseTelaRemota.ATIVA
-
-    Row(
-        modifier =
-            Modifier.fillMaxWidth()
-                .background(cores.frame)
-                .padding(horizontal = 8.dp, vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
-    ) {
-        Column(Modifier.weight(1f).padding(start = 6.dp)) {
-            Text(
-                parNome,
-                style = tipos.titleMedium,
-                color = cores.textPrimary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            if (estado.monitores.size > 1 && ativa) {
-                Box {
-                    TextButton(
-                        onClick = { menuMonitores = true },
-                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
-                        modifier = Modifier.height(24.dp).testTag("btn_tela_monitor"),
-                    ) {
-                        Text(
-                            monitorAtual?.nome ?: estado.monitorAtivo,
-                            style = tipos.labelSmall,
-                            color = cores.link,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Icon(
-                            Icons.Outlined.ArrowDropDown,
-                            contentDescription = "Trocar monitor",
-                            tint = cores.link,
-                            modifier = Modifier.size(16.dp),
-                        )
-                    }
-                    DropdownMenu(
-                        expanded = menuMonitores,
-                        onDismissRequest = { menuMonitores = false },
-                    ) {
-                        estado.monitores.forEach { m ->
-                            DropdownMenuItem(
-                                text = {
-                                    Text(
-                                        "${m.nome} (${m.largura}×${m.altura})",
-                                        style = tipos.bodyMedium,
-                                    )
-                                },
-                                leadingIcon = {
-                                    if (m.id == estado.monitorAtivo) {
-                                        Icon(Icons.Outlined.Check, null, tint = cores.primary)
-                                    }
-                                },
-                                onClick = {
-                                    menuMonitores = false
-                                    if (m.id != estado.monitorAtivo) aoTrocarMonitor(m.id)
-                                },
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        if (ativa) {
-            val fundoBadge =
-                if (emControle) cores.sobreAtencao.copy(alpha = 0.2f) else cores.surfaceInset
-            val bordaBadge = if (emControle) cores.sobreAtencao else cores.outlineStrong
-            val corTexto = if (emControle) cores.sobreAtencao else cores.textPrimary
-            Surface(
-                onClick = aoAlternarModo,
-                shape = RoundedCornerShape(999.dp),
-                color = fundoBadge,
-                modifier =
-                    Modifier.border(1.dp, bordaBadge, RoundedCornerShape(999.dp))
-                        .testTag("btn_tela_modo"),
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                ) {
-                    Icon(
-                        if (emControle) Icons.Outlined.TouchApp else Icons.Outlined.Visibility,
-                        contentDescription = null,
-                        tint = corTexto,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Text(
-                        if (emControle) "Controlar" else "Somente ver",
-                        style = tipos.labelMedium,
-                        color = corTexto,
-                    )
-                }
-            }
-
-            IconButton(
-                onClick = aoAbrirColar,
-                enabled = emControle,
-                modifier = Modifier.testTag("btn_tela_colar"),
-            ) {
-                Icon(
-                    Icons.Outlined.ContentPaste,
-                    contentDescription = "Colar texto",
-                    tint = if (emControle) cores.textPrimary else cores.textSecondary.copy(alpha = 0.4f),
-                )
-            }
-
-            IconButton(
-                onClick = aoAlternarTeclado,
-                enabled = emControle,
-                modifier = Modifier.testTag("btn_tela_teclado"),
-            ) {
-                Icon(
-                    Icons.Outlined.Keyboard,
-                    contentDescription = "Teclas especiais",
-                    tint =
-                        when {
-                            !emControle -> cores.textSecondary.copy(alpha = 0.4f)
-                            tecladoAberto -> cores.primary
-                            else -> cores.textPrimary
-                        },
-                )
-            }
-        }
-
-        IconButton(onClick = aoFechar, modifier = Modifier.testTag("btn_tela_fechar")) {
-            Icon(Icons.Outlined.Close, contentDescription = "Fechar tela remota", tint = cores.textPrimary)
-        }
     }
 }
 

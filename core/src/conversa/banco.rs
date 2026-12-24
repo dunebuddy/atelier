@@ -1219,6 +1219,33 @@ pub fn familia(conn: &Connection, item: i64) -> Res<Vec<i64>> {
     Ok(ids)
 }
 
+/// SELECT de `listar`/`listar_pagina`: as colunas da conversa, o documento, as mensagens e as pendências.
+fn consulta_listagem(filtro: &str) -> String {
+    // o que estava pela metade vira "venceu" quando a conversa carrega, e conta
+    let login = super::pendencias::LOGIN_ESPERA.iter().chain(&["conferindo"]).map(|e| format!("'{e}'")).collect::<Vec<_>>().join(",");
+    format!(
+        "SELECT {}, i.codigo, i.titulo, (SELECT COUNT(*) FROM conversa_eventos e WHERE e.conversa_id = c.id AND e.tipo = 'usuario'), \
+         (SELECT COUNT(*) FROM conversa_eventos e WHERE e.conversa_id = c.id AND e.tipo IN ('pergunta', 'mcp_login') \
+         AND json_extract(e.dados, '$.ignorada') IS NOT 1 AND json_extract(e.dados, '$.dispensada') IS NOT 1 AND CASE e.tipo \
+         WHEN 'pergunta' THEN json_extract(e.dados, '$.resposta') IS NULL \
+         ELSE json_extract(e.dados, '$.estado') IN ({login}) AND NOT EXISTS (SELECT 1 FROM conversa_eventos d \
+           WHERE d.conversa_id = c.id AND d.seq > e.seq AND d.tipo = 'mcp_login' \
+           AND json_extract(d.dados, '$.servidor') = json_extract(e.dados, '$.servidor')) END) \
+         FROM conversas c LEFT JOIN itens i ON i.id = c.item_id {filtro} ORDER BY c.atualizada_em DESC, c.id",
+        COLUNAS.split(", ").map(|c| format!("c.{c}")).collect::<Vec<_>>().join(", ")
+    )
+}
+
+fn json_da_listagem(r: &rusqlite::Row) -> rusqlite::Result<Value> {
+    let l = da_linha(r)?;
+    let mut j = l.json();
+    j["documento"] = json!({ "id": l.item_id, "codigo": r.get::<_, Option<String>>(20)?, "titulo": r.get::<_, Option<String>>(21)? });
+    j["mensagens"] = json!(r.get::<_, i64>(22)?);
+    // fora da memória só as perguntas esperam; a conversa viva conta o resto (mod.rs, `listar`)
+    j["pendencias"] = json!(r.get::<_, i64>(23)?);
+    Ok(j)
+}
+
 /// Conversas de um documento (`arvore`: da família inteira), com o documento de cada uma. Mais recentes primeiro.
 pub fn listar(conn: &Connection, item: Option<i64>, arvore: bool, arquivadas: bool) -> Res<Vec<Value>> {
     let ids: Option<Vec<i64>> = match item {
@@ -1231,29 +1258,60 @@ pub fn listar(conn: &Connection, item: Option<i64>, arvore: bool, arquivadas: bo
         None => "WHERE 1".into(),
     };
     let arq = if arquivadas { " AND c.pai_id IS NULL" } else { " AND c.pai_id IS NULL AND c.arquivada = 0" };
-    // o que estava pela metade vira "venceu" quando a conversa carrega, e conta
-    let login = super::pendencias::LOGIN_ESPERA.iter().chain(&["conferindo"]).map(|e| format!("'{e}'")).collect::<Vec<_>>().join(",");
+    let mut st = conn.prepare(&format!("{} LIMIT 300", consulta_listagem(&format!("{filtro}{arq}"))))?;
+    let v = st.query_map([], json_da_listagem)?.filter_map(|x| x.ok()).collect();
+    Ok(v)
+}
+
+/// Escapa `%`, `_` e `\` para um `LIKE ... ESCAPE '\'`.
+fn escapar_like(t: &str) -> String {
+    let mut s = String::with_capacity(t.len());
+    for c in t.chars() {
+        if matches!(c, '%' | '_' | '\\') {
+            s.push('\\');
+        }
+        s.push(c);
+    }
+    s
+}
+
+/// Uma página do histórico: conversas raiz não arquivadas, com `uuid`, sob o mandato de `dev_local` (mandatário
+/// vazio conta como deste PC), filtradas por `busca` no título e paginadas no próprio SQL. `limite` e `deslocamento`
+/// valem sobre as linhas já filtradas. O `LIKE` do SQLite ignora a caixa só em ASCII: a busca vai também nas
+/// versões minúscula e maiúscula do texto, para cobrir os acentos mais comuns.
+pub fn listar_pagina(
+    conn: &Connection,
+    dev_local: &str,
+    busca: Option<&str>,
+    limite: usize,
+    deslocamento: usize,
+) -> Res<Vec<Value>> {
+    let mut filtro = String::from(
+        "WHERE c.pai_id IS NULL AND c.arquivada = 0 AND c.uuid IS NOT NULL AND c.uuid <> '' \
+         AND (trim(c.mandatario_device_id) = '' OR c.mandatario_device_id IS NULL OR trim(c.mandatario_device_id) = ?1)",
+    );
+    let mut parametros: Vec<String> = vec![dev_local.trim().to_string()];
+    if let Some(b) = busca.map(str::trim).filter(|b| !b.is_empty()) {
+        let mut variantes = vec![b.to_string(), b.to_lowercase(), b.to_uppercase()];
+        variantes.sort();
+        variantes.dedup();
+        let clausulas: Vec<String> = variantes
+            .iter()
+            .map(|v| {
+                parametros.push(format!("%{}%", escapar_like(v)));
+                format!("c.titulo LIKE ?{} ESCAPE '\\'", parametros.len())
+            })
+            .collect();
+        filtro.push_str(&format!(" AND ({})", clausulas.join(" OR ")));
+    }
     let mut st = conn.prepare(&format!(
-        "SELECT {}, i.codigo, i.titulo, (SELECT COUNT(*) FROM conversa_eventos e WHERE e.conversa_id = c.id AND e.tipo = 'usuario'), \
-         (SELECT COUNT(*) FROM conversa_eventos e WHERE e.conversa_id = c.id AND e.tipo IN ('pergunta', 'mcp_login') \
-         AND json_extract(e.dados, '$.ignorada') IS NOT 1 AND json_extract(e.dados, '$.dispensada') IS NOT 1 AND CASE e.tipo \
-         WHEN 'pergunta' THEN json_extract(e.dados, '$.resposta') IS NULL \
-         ELSE json_extract(e.dados, '$.estado') IN ({login}) AND NOT EXISTS (SELECT 1 FROM conversa_eventos d \
-           WHERE d.conversa_id = c.id AND d.seq > e.seq AND d.tipo = 'mcp_login' \
-           AND json_extract(d.dados, '$.servidor') = json_extract(e.dados, '$.servidor')) END) \
-         FROM conversas c LEFT JOIN itens i ON i.id = c.item_id {filtro}{arq} ORDER BY c.atualizada_em DESC LIMIT 300",
-        COLUNAS.split(", ").map(|c| format!("c.{c}")).collect::<Vec<_>>().join(", ")
+        "{} LIMIT {} OFFSET {}",
+        consulta_listagem(&filtro),
+        limite as i64,
+        deslocamento as i64
     ))?;
     let v = st
-        .query_map([], |r| {
-            let l = da_linha(r)?;
-            let mut j = l.json();
-            j["documento"] = json!({ "id": l.item_id, "codigo": r.get::<_, Option<String>>(20)?, "titulo": r.get::<_, Option<String>>(21)? });
-            j["mensagens"] = json!(r.get::<_, i64>(22)?);
-            // fora da memória só as perguntas esperam; a conversa viva conta o resto (mod.rs, `listar`)
-            j["pendencias"] = json!(r.get::<_, i64>(23)?);
-            Ok(j)
-        })?
+        .query_map(rusqlite::params_from_iter(parametros.iter()), json_da_listagem)?
         .filter_map(|x| x.ok())
         .collect();
     Ok(v)

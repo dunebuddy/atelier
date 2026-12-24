@@ -7,10 +7,13 @@ import kotlinx.coroutines.flow.StateFlow
 private val SEM_CARGA = MutableStateFlow(false)
 private val SEM_FILA = MutableStateFlow<List<ItemFila>>(emptyList())
 private val SEM_PARES = MutableStateFlow<List<ParRede>>(emptyList())
+private val SEM_DETALHES = MutableStateFlow<List<EscopoDetalhe>>(emptyList())
 private val SEM_WORKSPACES = MutableStateFlow<List<String>>(emptyList())
 private val SEM_ATIVO = MutableStateFlow<String?>(null)
 private val SEM_MESAS = MutableStateFlow<List<MesaResumo>>(emptyList())
-private val SEM_DOCUMENTO = MutableStateFlow<DocumentoDetalhe?>(null)
+private val SEM_DOCUMENTOS = MutableStateFlow<Map<String, DocumentoDetalhe>>(emptyMap())
+private val SEM_PEDIDOS = MutableStateFlow<Map<String, String>>(emptyMap())
+private val SEM_CAPACIDADES = MutableStateFlow<List<String>?>(null)
 private val SEM_TERMINAIS = MutableStateFlow<List<TerminalResumo>>(emptyList())
 private val SEM_SAIDA = MutableStateFlow("")
 
@@ -40,6 +43,9 @@ interface CompanionRepository {
     /** Ids dos Workspaces que o PC liberou a este celular; muda ao vivo, sem reconectar. */
     val workspacesAutorizados: StateFlow<List<String>>
         get() = SEM_WORKSPACES
+
+    val escoposDetalhe: StateFlow<List<EscopoDetalhe>>
+        get() = SEM_DETALHES
 
     /** Workspace em exibição; `null` enquanto nenhum foi liberado ("Aguardando Workspaces"). */
     val workspaceAtivo: StateFlow<String?>
@@ -77,13 +83,16 @@ interface CompanionRepository {
     val mesaAtiva: StateFlow<String?>
         get() = SEM_ATIVO
 
-    /** Documento completo da Bancada ativa, quando ela representa um documento. */
-    val documentoAtual: StateFlow<DocumentoDetalhe?>
-        get() = SEM_DOCUMENTO
+    /** Ausente antes do hello ou quando o PC não informou a lista. */
+    val capacidades: StateFlow<List<String>?>
+        get() = SEM_CAPACIDADES
 
-    /** `true` enquanto o documento atual está sendo carregado do PC. */
-    val carregandoDocumento: StateFlow<Boolean>
-        get() = SEM_CARGA
+    val documentos: StateFlow<Map<String, DocumentoDetalhe>>
+        get() = SEM_DOCUMENTOS
+
+    /** Código para UUID da leitura em andamento neste Workspace. */
+    val pedidosDocumento: StateFlow<Map<String, String>>
+        get() = SEM_PEDIDOS
 
     /** Terminais PTY abertos na Bancada atual (ou no Workspace). */
     val terminais: StateFlow<List<TerminalResumo>>
@@ -117,6 +126,9 @@ interface CompanionRepository {
     suspend fun mudarTema(tema: Tema)
 
     suspend fun responderPergunta(evento: Long, valor: String)
+
+    suspend fun responderPergunta(cartao: CartaoPergunta, valor: String) =
+        responderPergunta(cartao.evento, valor)
 
     /** [assinatura] é a `assinatura_permissao_v2` (ECDSA P-256 DER) quando houve biometria real. */
     suspend fun aprovarPermissao(cartao: CartaoPermissao, assinatura: ByteArray? = null)
@@ -166,6 +178,17 @@ interface CompanionRepository {
 
     suspend fun selecionarMesa(mesaChave: String) {}
 
+    suspend fun listarDocumentos(
+        busca: String? = null,
+        visaoId: String? = null,
+        somenteFavoritos: Boolean = false,
+        deslocamento: Int = 0,
+    ): CatalogoDocumentos? = null
+
+    suspend fun listarHistorico(busca: String? = null, deslocamento: Int = 0): PaginaConversas? = null
+
+    suspend fun abrirDocumentoComoAba(mesaChave: String, documento: DocumentoResumo) {}
+
     suspend fun carregarDocumento(codigo: String) {}
 
     suspend fun atualizarTerminais(mesaChave: String? = null) {}
@@ -182,3 +205,8 @@ interface CompanionRepository {
 
     suspend fun fecharTerminal(terminalId: String) {}
 }
+
+
+/** Sem lista anunciada, mantemos a negociação por RPC dos PCs anteriores. */
+internal fun List<String>?.suportaMesas(): Boolean =
+    this == null || "mesas_v2" in this || "mesas_listar" in this

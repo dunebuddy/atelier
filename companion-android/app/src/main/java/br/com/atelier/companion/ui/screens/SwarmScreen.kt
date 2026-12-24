@@ -1,6 +1,5 @@
 package br.com.atelier.companion.ui.screens
 
-import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
 import androidx.compose.material.icons.Icons
@@ -17,22 +16,19 @@ import br.com.atelier.companion.theme.*
 import br.com.atelier.companion.ui.components.*
 
 @Composable
-fun SwarmScreen(sessao: Sessao, inicio: String, fechar: () -> Unit) {
+fun SwarmScreen(sessao: Sessao, inicio: String, escolher: (String) -> Unit) {
     val canais by sessao.repo.canais.collectAsState()
     val mensagens by sessao.repo.mensagens.collectAsState()
-    var escolhido by rememberSaveable(inicio) { mutableStateOf(inicio) }
+    val escolhido = inicio
     val canal = canais.find { it.id == escolhido }
     var diretas by rememberSaveable { mutableStateOf(inicio == "diretas" || canal?.direta == true) }
-    fun voltar() {
-        if (canal == null) fechar() else escolhido = ""
-    }
-    BackHandler { voltar() }
+    val leitura by sessao.repo.somenteLeitura.collectAsState()
     LaunchedEffect(Unit) { sessao.repo.atualizarSwarm() }
     LaunchedEffect(canal?.id) { if (canal != null) sessao.repo.abrirCanalSwarm(canal.id) }
     LaunchedEffect(canal?.id) { if (canal != null) sessao.repo.marcarLido(canal.id) }
     Surface(Modifier.fillMaxSize().testTag("tela_swarm")) {
         Column {
-            AcoesTopo(canal?.nome ?: "Swarm", ::voltar)
+            if (canal != null) Text(canal.nome, Modifier.padding(horizontal = margem), style = tipos.titleMedium)
             if (canal == null) {
                 ContextTabs(listOf("Canais", "Conversas diretas"), if (diretas) 1 else 0) {
                     diretas = it == 1
@@ -56,7 +52,7 @@ fun SwarmScreen(sessao: Sessao, inicio: String, fechar: () -> Unit) {
                                     }
                             },
                         ) {
-                            escolhido = c.id
+                            escolher(c.id)
                         }
                     }
                 }
@@ -73,13 +69,13 @@ fun SwarmScreen(sessao: Sessao, inicio: String, fechar: () -> Unit) {
                     verticalArrangement = Arrangement.spacedBy(24.dp),
                 ) {
                     items(fio) { mensagem ->
-                        MensagemCanal(mensagem) { texto ->
+                        MensagemCanal(mensagem, podeResponder = !leitura) { texto ->
                             sessao.executar { responderAjudaSwarm(canal.id, texto) }
                         }
                     }
                 }
                 key(canal.id) {
-                    VoiceComposer(CapacidadesConversa(enviar = true)) {
+                    VoiceComposer(CapacidadesConversa(enviar = !leitura)) {
                         sessao.executar { responderAjudaSwarm(canal.id, it) }
                     }
                 }

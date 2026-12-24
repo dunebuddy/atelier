@@ -46,6 +46,7 @@ fun FolhaConexao(
     val modo by sessao.modo.collectAsState()
     val pares by sessao.repo.paresRede.collectAsState()
     val workspaces by sessao.repo.workspacesAutorizados.collectAsState()
+    val detalhes by sessao.repo.escoposDetalhe.collectAsState()
     val workspaceAtivo by sessao.repo.workspaceAtivo.collectAsState()
     val somenteLeitura by sessao.repo.somenteLeitura.collectAsState()
     val aoVivo = modo == Sessao.Modo.REAL
@@ -211,7 +212,7 @@ fun FolhaConexao(
                 Linha(
                     if (id == workspaceAtivo) Icons.Outlined.RadioButtonChecked
                     else Icons.Outlined.FolderOpen,
-                    rotuloWorkspace(id, workspaces),
+                    rotuloWorkspace(id, workspaces, detalhes),
                     if (id == workspaceAtivo) "Em uso" else null,
                     destaque = id == workspaceAtivo,
                     modifier = Modifier.testTag("workspace_autorizado_$id"),

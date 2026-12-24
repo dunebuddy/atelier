@@ -6,6 +6,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.InsertDriveFile
@@ -30,43 +31,24 @@ import br.com.atelier.companion.ui.components.*
 @Composable
 fun DocumentoTab(
     sessao: Sessao,
-    mesa: MesaResumo?,
-    conversasDaMesa: List<ConversaResumo>,
-    terminaisDaMesa: List<TerminalResumo>,
-    visivel: Boolean,
-    aoAbrirAba: (AbaMesa) -> Unit,
-    aoAbrirConversa: (String) -> Unit,
-    aoAbrirTerminal: (String?) -> Unit,
+    codigo: String,
 ) {
     val repo = sessao.repo
-    val documento by repo.documentoAtual.collectAsState()
-    val carregando by repo.carregandoDocumento.collectAsState()
-    val codigo = mesa?.documentoCodigo
+    val documentos by repo.documentos.collectAsState()
+    val pedidos by repo.pedidosDocumento.collectAsState()
+    val chave = codigo.trim().removePrefix("#").lowercase()
+    val docAtual = documentos[chave]
+    val carregando = chave in pedidos
+    val lista = rememberLazyListState()
     var notasAbertas by rememberSaveable(codigo) { mutableStateOf(true) }
 
-    LaunchedEffect(visivel, codigo) {
-        if (visivel && codigo != null && documento?.codigo != codigo && !carregando) {
-            repo.carregarDocumento(codigo)
-        }
+    LaunchedEffect(chave) {
+        if (docAtual == null) repo.carregarDocumento(codigo)
     }
-
-    if (codigo == null) {
-        ResumoBancadaGeral(
-            mesa = mesa,
-            conversasDaMesa = conversasDaMesa,
-            terminaisDaMesa = terminaisDaMesa,
-            aoAbrirAba = aoAbrirAba,
-            aoAbrirConversa = aoAbrirConversa,
-            aoAbrirTerminal = aoAbrirTerminal,
-        )
-        return
-    }
-
-    val docAtual = documento?.takeIf { it.codigo.equals(codigo, ignoreCase = true) }
 
     if (docAtual == null && carregando) {
         Column(
-            Modifier.fillMaxSize().padding(margem).testTag("aba_conteudo_documento"),
+            Modifier.fillMaxSize().padding(margem).testTag("aba_documento_carregando"),
             verticalArrangement = Arrangement.Center,
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
@@ -79,11 +61,11 @@ fun DocumentoTab(
 
     if (docAtual == null) {
         Column(
-            Modifier.fillMaxSize().padding(margem).testTag("aba_conteudo_documento"),
+            Modifier.fillMaxSize().padding(margem).testTag("aba_documento_vazio"),
             verticalArrangement = Arrangement.Center,
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            Text(mesa.titulo, style = tipos.titleMedium)
+            Text("Documento #$codigo", style = tipos.titleMedium)
             Spacer(Modifier.height(6.dp))
             Text(
                 "Toque para carregar o documento #$codigo do PC.",
@@ -105,6 +87,7 @@ fun DocumentoTab(
 
     LazyColumn(
         Modifier.fillMaxSize().testTag("aba_conteudo_documento"),
+        state = lista,
         contentPadding = PaddingValues(horizontal = margem, vertical = 16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -272,97 +255,10 @@ fun DocumentoTab(
     }
 }
 
-@Composable
-private fun ResumoBancadaGeral(
-    mesa: MesaResumo?,
-    conversasDaMesa: List<ConversaResumo>,
-    terminaisDaMesa: List<TerminalResumo>,
-    aoAbrirAba: (AbaMesa) -> Unit,
-    aoAbrirConversa: (String) -> Unit,
-    aoAbrirTerminal: (String?) -> Unit,
-) {
-    val abas = mesa?.abas.orEmpty()
-    LazyColumn(
-        Modifier.fillMaxSize().testTag("aba_conteudo_documento"),
-        contentPadding = PaddingValues(horizontal = margem, vertical = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        item {
-            Column(
-                Modifier.fillMaxWidth()
-                    .clip(formas.medium)
-                    .background(cores.surfaceRaised)
-                    .border(1.dp, cores.outline, formas.medium)
-                    .padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Text(mesa?.titulo ?: "Geral", style = tipos.headlineSmall)
-                Text(
-                    "Bancada geral do workspace, sem documento específico. Toque numa aba abaixo para ir direto ao chat ou terminal.",
-                    style = tipos.bodyMedium,
-                    color = cores.textSecondary,
-                )
-            }
-        }
-        if (abas.isNotEmpty()) {
-            item { Secao("Abas abertas no PC", abas.size) }
-            items(abas) { aba ->
-                Linha(
-                    icone = iconeDaAba(aba.tipo),
-                    titulo = aba.titulo.ifBlank { rotuloTipoAba(aba.tipo) },
-                    detalhe =
-                        listOfNotNull(
-                                rotuloTipoAba(aba.tipo),
-                                if (aba.ativa) "ativa no PC" else null,
-                            )
-                            .joinToString(" · "),
-                    destaque = aba.ativa,
-                    fim = {
-                        if (aba.tipo in ABAS_NAVEGAVEIS) {
-                            Icon(Icons.Outlined.ChevronRight, null, tint = cores.textSecondary)
-                        }
-                    },
-                ) {
-                    aoAbrirAba(aba)
-                }
-            }
-        }
-        if (conversasDaMesa.isNotEmpty()) {
-            item { Secao("Chats desta bancada", conversasDaMesa.size) }
-            items(conversasDaMesa, key = { "doc_conv_${it.id}" }) { c ->
-                Linha(
-                    Icons.Outlined.ChatBubbleOutline,
-                    c.titulo,
-                    c.agente?.let(NomeAgente::formatar),
-                    destaque = c.emAndamento,
-                    fim = { Icon(Icons.Outlined.ChevronRight, null, tint = cores.textSecondary) },
-                ) {
-                    aoAbrirConversa(c.id)
-                }
-            }
-        }
-        if (terminaisDaMesa.isNotEmpty()) {
-            item { Secao("Terminais ativos", terminaisDaMesa.size) }
-            items(terminaisDaMesa, key = { "doc_term_${it.terminalId}" }) { t ->
-                Linha(
-                    Icons.Outlined.Terminal,
-                    t.titulo,
-                    t.cwdRelativo.ifBlank { null },
-                    fim = { Icon(Icons.Outlined.ChevronRight, null, tint = cores.textSecondary) },
-                ) {
-                    aoAbrirTerminal(t.terminalId)
-                }
-            }
-        }
-    }
-}
-
-internal val ABAS_NAVEGAVEIS = setOf("conversa", "documento", "terminal", "arquivo")
-
 internal fun iconeDaAba(tipo: String): ImageVector =
     when (tipo.lowercase()) {
         "documento" -> Icons.Outlined.Description
-        "conversa" -> Icons.Outlined.ChatBubbleOutline
+        "conversa", "chat" -> Icons.Outlined.ChatBubbleOutline
         "terminal" -> Icons.Outlined.Terminal
         "visao" -> Icons.Outlined.TableChart
         "mapa" -> Icons.Outlined.AccountTree
@@ -373,7 +269,7 @@ internal fun iconeDaAba(tipo: String): ImageVector =
 internal fun rotuloTipoAba(tipo: String): String =
     when (tipo.lowercase()) {
         "documento" -> "Documento"
-        "conversa" -> "Conversa"
+        "conversa", "chat" -> "Conversa"
         "terminal" -> "Terminal"
         "visao" -> "Visão"
         "mapa" -> "Mapa"

@@ -1,7 +1,15 @@
 package br.com.atelier.companion.data.wire
 
 import br.com.atelier.companion.data.CompanionRepository
+import br.com.atelier.companion.data.suportaMesas
 import br.com.atelier.companion.model.AnsiTerminal
+import br.com.atelier.companion.model.AbaMesa
+import br.com.atelier.companion.model.CatalogoDocumentos
+import br.com.atelier.companion.model.DocumentoResumo
+import br.com.atelier.companion.model.EscopoDetalhe
+import br.com.atelier.companion.model.aoVivo
+import br.com.atelier.companion.model.abrirAba
+import br.com.atelier.companion.model.referencia
 import br.com.atelier.companion.model.ArquivoAlterado
 import br.com.atelier.companion.model.CanalSwarm
 import br.com.atelier.companion.model.CartaoPergunta
@@ -17,6 +25,7 @@ import br.com.atelier.companion.model.MandatarioInfo
 import br.com.atelier.companion.model.MensagemSwarm
 import br.com.atelier.companion.model.MesaResumo
 import br.com.atelier.companion.model.NomeAgente
+import br.com.atelier.companion.model.PaginaConversas
 import br.com.atelier.companion.model.ParRede
 import br.com.atelier.companion.model.PendenciaAtencao
 import br.com.atelier.companion.model.PlanoItem
@@ -86,6 +95,8 @@ class RpcCompanionRepository(
     private val _paresRede = MutableStateFlow<List<ParRede>>(emptyList())
     override val paresRede: StateFlow<List<ParRede>> = _paresRede
 
+    override val escoposDetalhe = MutableStateFlow<List<EscopoDetalhe>>(emptyList())
+
     private val _workspacesAutorizados = MutableStateFlow<List<String>>(emptyList())
     override val workspacesAutorizados: StateFlow<List<String>> = _workspacesAutorizados
 
@@ -98,11 +109,9 @@ class RpcCompanionRepository(
     private val _mesaAtiva = MutableStateFlow<String?>(null)
     override val mesaAtiva: StateFlow<String?> = _mesaAtiva
 
-    private val _documentoAtual = MutableStateFlow<DocumentoDetalhe?>(null)
-    override val documentoAtual: StateFlow<DocumentoDetalhe?> = _documentoAtual
-
-    private val _carregandoDocumento = MutableStateFlow(false)
-    override val carregandoDocumento: StateFlow<Boolean> = _carregandoDocumento
+    override val capacidades = MutableStateFlow<List<String>?>(null)
+    override val documentos = MutableStateFlow<Map<String, DocumentoDetalhe>>(emptyMap())
+    override val pedidosDocumento = MutableStateFlow<Map<String, String>>(emptyMap())
 
     private val _terminais = MutableStateFlow<List<TerminalResumo>>(emptyList())
     override val terminais: StateFlow<List<TerminalResumo>> = _terminais
@@ -262,6 +271,7 @@ class RpcCompanionRepository(
             return false
         }
 
+        capacidades.value = respHello.capacidades
         val mudouPc = synchronized(travaWorkspace) {
             val anterior = ultimoPcMandatarioId
             val mudou = anterior != null && anterior != respHello.mandatarioDeviceId
@@ -271,7 +281,7 @@ class RpcCompanionRepository(
         }
         Tema.nativoPorSlug(respHello.temaAtivo)?.let { temaDesktop.value = it }
         publicarPares(respHello.paresRede, respHello.mandatarioDeviceId)
-        reconciliarWorkspaces(respHello.workspacesAutorizados)
+        reconciliarWorkspaces(respHello.workspacesAutorizados, respHello.escoposDetalhe)
         val semWorkspace = workspaceId.isEmpty()
 
         // A tela principal abre assim que `conexao` existe: avisa antes que a lista ainda vem.
@@ -281,7 +291,7 @@ class RpcCompanionRepository(
                 mandatario =
                     MandatarioInfo(
                         deviceId = respHello.mandatarioDeviceId,
-                        nome = respHello.mandatarioNome,
+                        nome = respHello.mandatarioNome.takeUnless { it.isBlank() || it == respHello.mandatarioDeviceId } ?: "PC",
                         rota = respHello.rota,
                         ultimoContato = respHello.servidorUnix.takeIf { it > 0 } ?: agora(),
                         vigenciaAte = respHello.vigenciaAte,
@@ -312,10 +322,11 @@ class RpcCompanionRepository(
             pares.map { p ->
                 ParRede(
                     deviceId = p.deviceId,
-                    nome = p.nome,
+                    nome = p.nome.takeUnless { it.isBlank() || it == p.deviceId } ?: "PC",
                     enderecos = p.enderecos,
                     online = p.online || p.local,
                     escopos = p.escopos,
+                    escoposDetalhe = p.escoposDetalhe,
                     atual = p.local || p.deviceId == mandatarioDeviceId,
                 )
             }
@@ -330,7 +341,10 @@ class RpcCompanionRepository(
      * Aplica a lista de Workspaces liberados: mantém o ativo se ainda vale, senão pega o primeiro
      * disponível (ou nenhum). `true` se o Workspace ativo mudou.
      */
-    private suspend fun reconciliarWorkspaces(autorizados: List<String>): Boolean {
+    private suspend fun reconciliarWorkspaces(ids: List<String>, detalhes: List<EscopoDetalhe>): Boolean {
+        val autorizados = ids.ifEmpty { detalhes.map { it.id } }
+        escoposDetalhe.value = (detalhes + paresRede.value.flatMap { it.escoposDetalhe })
+            .filter { it.id in autorizados }.distinctBy { it.id }
         _workspacesAutorizados.value = autorizados
         val ativo = _workspaceAtivo.value
         return trocarWorkspace(if (ativo != null && ativo in autorizados) ativo else autorizados.firstOrNull())
@@ -366,10 +380,13 @@ class RpcCompanionRepository(
 
     private fun limparMesasETerminal() {
         terminalAssinadoId = null
-        _mesas.value = emptyList()
-        _mesaAtiva.value = null
-        _documentoAtual.value = null
-        _carregandoDocumento.value = false
+        synchronized(travaWorkspace) {
+            abasLocais.clear()
+            _mesas.value = emptyList()
+            _mesaAtiva.value = null
+            pedidosDocumento.value = emptyMap()
+            documentos.value = emptyMap()
+        }
         _terminais.value = emptyList()
         _terminalAtivo.value = null
         _saidaTerminal.value = ""
@@ -459,7 +476,7 @@ class RpcCompanionRepository(
         Tema.nativoPorSlug(q.temaAtivo)?.let { temaDesktop.value = it }
         somenteLeitura.value = q.somenteLeitura
         publicarPares(q.paresRede, conexao.value?.mandatario?.deviceId)
-        val trocou = reconciliarWorkspaces(q.bancadasAutorizadas)
+        val trocou = reconciliarWorkspaces(q.bancadasAutorizadas, q.escoposDetalhe)
         if (workspaceId.isEmpty()) return
         // O recarregamento pede resposta ao PC: não pode rodar dentro do laço que as recebe.
         if (trocou) {
@@ -539,6 +556,7 @@ class RpcCompanionRepository(
                 QuadroRpc.ConversaPlanoReq(reqId, workspaceId, conversaUuid),
                 mutante = false,
             ) ?: return
+        if (_conversaAtiva.value != null && _conversaAtiva.value != conversaUuid) return
         if (resp.ok) {
             if (resp.plano.isNotEmpty() || plano.value.isEmpty()) {
                 plano.value = resp.plano.map { it.paraModelo() }
@@ -782,6 +800,7 @@ class RpcCompanionRepository(
 
     override suspend fun recarregarConversas() {
         seguro("conversa_listar_erro") { atualizarConversas() }
+        if (!capacidades.value.suportaMesas()) atualizarMesas()
     }
 
     override suspend fun atualizarSwarm() {
@@ -840,7 +859,12 @@ class RpcCompanionRepository(
 
     override suspend fun responderPergunta(evento: Long, valor: String) {
         val atual = pergunta.value
-        val conversaId = atual.conversa.ifEmpty { _conversaAtiva.value ?: return }
+        if (atual.evento == evento) responderPergunta(atual, valor)
+    }
+
+    override suspend fun responderPergunta(cartao: CartaoPergunta, valor: String) {
+        val evento = cartao.evento
+        val conversaId = cartao.conversa.ifEmpty { _conversaAtiva.value ?: return }
         if (valor.isBlank()) return
         val reqId = gerarUuid()
         val resp =
@@ -851,9 +875,9 @@ class RpcCompanionRepository(
             ) ?: return
         if (resp.ok) {
             pergunta.update { p ->
-                if (p.evento == evento) p.copy(resposta = valor.trim()) else p
+                if (p.evento == evento && p.conversa == conversaId) p.copy(resposta = valor.trim()) else p
             }
-            removerPendenciasPorTipoEDestino(TipoPendencia.PERGUNTA, conversaId)
+            removerPendenciasPorTipoEDestino(TipoPendencia.PERGUNTA, conversaId, evento)
         }
     }
 
@@ -861,7 +885,7 @@ class RpcCompanionRepository(
         if (cartao.opcao != null) return
         if (cartao.expiraEm <= agora()) {
             permissao.compareAndSet(cartao, cartao.copy(opcao = "expirada"))
-            removerPendenciasPorTipoEDestino(TipoPendencia.PERMISSAO, cartao.conversa)
+            removerPendenciasPorTipoEDestino(TipoPendencia.PERMISSAO, cartao.conversa, cartao.evento)
             return
         }
         val reqId = cartao.requestUuid.ifEmpty { gerarUuid() }
@@ -881,7 +905,7 @@ class RpcCompanionRepository(
             ) ?: return
         if (resp.ok) {
             permissao.compareAndSet(cartao, cartao.copy(opcao = "allow_once"))
-            removerPendenciasPorTipoEDestino(TipoPendencia.PERMISSAO, cartao.conversa)
+            removerPendenciasPorTipoEDestino(TipoPendencia.PERMISSAO, cartao.conversa, cartao.evento)
         }
     }
 
@@ -902,12 +926,12 @@ class RpcCompanionRepository(
             ) ?: return
         if (resp.ok) {
             permissao.compareAndSet(cartao, cartao.copy(opcao = "reject_once"))
-            removerPendenciasPorTipoEDestino(TipoPendencia.PERMISSAO, cartao.conversa)
+            removerPendenciasPorTipoEDestino(TipoPendencia.PERMISSAO, cartao.conversa, cartao.evento)
         }
     }
 
     override suspend fun enviarMensagem(conversa: String, texto: String) {
-        if (texto.isBlank()) return
+        if (somenteLeitura.value || texto.isBlank()) return
         val reqId = gerarUuid()
         // Feedback otimista: o card "pensando…" e o botão Parar aparecem já, antes da resposta.
         // Um `fim`/`trabalhando=false` que chegue antes do `ok` limpa o estado (e o `ok` não o
@@ -999,7 +1023,7 @@ class RpcCompanionRepository(
                 mutante = false,
             ) ?: return emptyList()
         if (!resp.ok) return emptyList()
-        if (caminho.isEmpty() && resp.alterados.isNotEmpty()) {
+        if (caminho.isEmpty() && conversaId == _conversaAtiva.value) {
             alterados.value = resp.alterados.map { it.paraModelo() }
         }
         return resp.entradas.map { it.paraModelo() }
@@ -1113,7 +1137,7 @@ class RpcCompanionRepository(
     }
 
     override suspend fun responderAjudaSwarm(canal: String, texto: String) {
-        if (texto.isBlank()) return
+        if (somenteLeitura.value || texto.isBlank()) return
         val reqId = gerarUuid()
         val resp =
             requisitar<QuadroRpc.SwarmCanalResponderResp>(
@@ -1132,9 +1156,62 @@ class RpcCompanionRepository(
 
     // ---------- Bancadas (Mesas), Documento e Terminal PTY ----------
 
+    override suspend fun listarDocumentos(
+        busca: String?, visaoId: String?, somenteFavoritos: Boolean, deslocamento: Int,
+    ): CatalogoDocumentos? {
+        if (capacidades.value?.contains("documento_listar") == false) return null
+        val ws = workspaceId
+        val id = gerarUuid()
+        val resposta = requisitar<QuadroRpc.CompanionDocumentosListarResp>(
+            id, QuadroRpc.CompanionDocumentosListarReq(id, ws, busca, visaoId, somenteFavoritos, 50, deslocamento),
+            mutante = false,
+        ) ?: return null
+        if (!resposta.ok || ws != workspaceId || ws != resposta.workspaceId) return null
+        return CatalogoDocumentos(resposta.visoes, resposta.documentos, resposta.proximoDeslocamento)
+    }
+
+    override suspend fun listarHistorico(busca: String?, deslocamento: Int): PaginaConversas? {
+        val ws = workspaceId
+        val id = gerarUuid()
+        val resposta = requisitar<QuadroRpc.ConversaListarResp>(
+            id, QuadroRpc.ConversaListarReq(id, ws, incluirHistorico = true, busca = busca, deslocamento = deslocamento),
+            mutante = false,
+        ) ?: return null
+        if (ws != workspaceId || !resposta.ok) return null
+        resposta.conversas.forEach { geracoesPorConversa[it.conversaUuid] = it.mandatarioGeracao }
+        return PaginaConversas(resposta.conversas.map { it.paraModelo() }, resposta.proximoDeslocamento)
+    }
+
+    // O protocolo não grava o layout do PC. Só preservamos aberturas explícitas nesta sessão.
+    private val abasLocais = mutableMapOf<String, List<AbaMesa>>()
+
+    private fun adicionarAba(chave: String, aba: AbaMesa) = synchronized(travaWorkspace) {
+        val mesa = _mesas.value.find { it.chave == chave } ?: return@synchronized
+        if (mesa.abrirAba(aba) == mesa) return@synchronized
+        abasLocais[chave] = abasLocais[chave].orEmpty() + aba
+        _mesas.update { lista -> lista.map { if (it.chave == chave) it.abrirAba(aba) else it } }
+    }
+
+    override suspend fun abrirDocumentoComoAba(mesaChave: String, documento: DocumentoResumo) {
+        adicionarAba(mesaChave, AbaMesa("documento", documento.titulo, docCodigo = documento.codigo))
+    }
+
     override suspend fun atualizarMesas() {
         val ws = workspaceId
         if (ws.isEmpty()) return
+        if (!capacidades.value.suportaMesas()) {
+            val abas = conversas.value.filter { it.aoVivo }.map {
+                AbaMesa("conversa", it.titulo, conversaUuid = it.id, agente = it.agente,
+                    emAndamento = it.emAndamento, ativa = it.id == _conversaAtiva.value)
+            }
+            val geral = MesaResumo("geral", "Geral", aberta = true, ativa = true, abas = abas)
+            synchronized(travaWorkspace) {
+                if (workspaceId != ws) return
+                _mesas.value = listOf(abasLocais["geral"].orEmpty().fold(geral, MesaResumo::abrirAba))
+                _mesaAtiva.value = "geral"
+            }
+            return
+        }
         val reqId = gerarUuid()
         val resp =
             requisitar<QuadroRpc.CompanionMesasListarResp>(
@@ -1147,8 +1224,15 @@ class RpcCompanionRepository(
             return
         }
         if (workspaceId != ws) return
-        val lista = resp.mesas.map { it.paraModelo() }
-        _mesas.value = lista
+        val lista = resp.mesas.filterNot { it.arquivada }.map { it.paraModelo() }
+        synchronized(travaWorkspace) {
+            if (workspaceId != ws) return
+            _mesas.value = lista.map { mesa ->
+                val locais = abasLocais[mesa.chave].orEmpty().filter { mesa.abrirAba(it) != mesa }
+                abasLocais[mesa.chave] = locais
+                locais.fold(mesa, MesaResumo::abrirAba)
+            }
+        }
         val ativa = _mesaAtiva.value
         if (ativa == null || lista.none { it.chave == ativa }) {
             val escolhida =
@@ -1162,44 +1246,40 @@ class RpcCompanionRepository(
     override suspend fun selecionarMesa(mesaChave: String) {
         val anterior = _mesaAtiva.value
         _mesaAtiva.value = mesaChave
-        val mesa = _mesas.value.firstOrNull { it.chave == mesaChave }
         if (anterior != mesaChave) {
             desassinarTerminal()
             _terminais.value = emptyList()
-            val codigoNovo = mesa?.documentoCodigo
-            if (codigoNovo == null || _documentoAtual.value?.codigo != codigoNovo) {
-                _documentoAtual.value = null
-            }
         }
-        val codigoDoc = mesa?.documentoCodigo
-        if (codigoDoc != null) {
-            escopo.launch { seguro("documento_ler_erro") { carregarDocumento(codigoDoc) } }
-        }
+        if (!capacidades.value.suportaMesas()) return
         escopo.launch { seguro("terminal_listar_erro") { atualizarTerminais(mesaChave) } }
     }
 
     override suspend fun carregarDocumento(codigo: String) {
         val ws = workspaceId
-        val limpo = codigo.trim()
-        if (ws.isEmpty() || limpo.isEmpty()) return
-        _carregandoDocumento.value = true
+        val chave = codigo.trim().removePrefix("#").lowercase()
+        if (ws.isEmpty() || chave.isEmpty()) return
+        val reqId = gerarUuid()
+        pedidosDocumento.update { it + (chave to reqId) }
         try {
-            val reqId = gerarUuid()
-            val resp =
-                requisitar<QuadroRpc.CompanionDocumentoLerResp>(
-                    reqId,
-                    QuadroRpc.CompanionDocumentoLerReq(reqId, ws, limpo),
-                    mutante = false,
-                ) ?: return
-            if (workspaceId != ws) return
-            if (resp.ok) {
-                _documentoAtual.value = resp.paraModelo()
-            } else {
-                _ultimoErroRpc.value =
-                    ErroRpc("documento_ler_erro", resp.erro ?: "falha ao carregar documento")
+            val resp = requisitar<QuadroRpc.CompanionDocumentoLerResp>(
+                reqId, QuadroRpc.CompanionDocumentoLerReq(reqId, ws, chave), mutante = false,
+            ) ?: return
+            synchronized(travaWorkspace) {
+                if (workspaceId != ws || pedidosDocumento.value[chave] != reqId) return
+                if (resp.ok) {
+                    // Fixe as abas abertas. Leituras avulsas do catálogo não devem crescer sem limite.
+                    val abertos = _mesas.value.flatMap { it.abas }
+                        .filter { it.tipo.equals("documento", true) }
+                        .mapNotNull { it.referencia?.removePrefix("#")?.lowercase() }.toSet()
+                    val cache = documentos.value - chave
+                    val antigos = cache.keys.filterNot { it in abertos }.dropLast(7)
+                    documentos.value = cache - antigos.toSet() + (chave to resp.paraModelo())
+                } else {
+                    _ultimoErroRpc.value = ErroRpc("documento_ler_erro", resp.erro ?: "falha ao carregar documento")
+                }
             }
         } finally {
-            _carregandoDocumento.value = false
+            pedidosDocumento.update { if (it[chave] == reqId) it - chave else it }
         }
     }
 
@@ -1242,7 +1322,10 @@ class RpcCompanionRepository(
                 ErroRpc("terminal_abrir_erro", resp.erro ?: "falha ao abrir terminal")
             return
         }
+        if (ws != workspaceId) return
         val criado = resp.terminal?.paraModelo() ?: return
+        adicionarAba(mesaChave, AbaMesa("terminal", criado.titulo, terminalId = criado.terminalId))
+        if (mesaChave != _mesaAtiva.value && _mesaAtiva.value != null) return
         _terminais.update { atual ->
             atual.filterNot { it.terminalId == criado.terminalId } + criado
         }
@@ -1253,13 +1336,12 @@ class RpcCompanionRepository(
         val ws = workspaceId
         if (ws.isEmpty() || terminalId.isBlank()) return
         val anterior = terminalAssinadoId
-        if (anterior != null && anterior != terminalId) {
+        if (anterior == terminalId) return
+        if (anterior != null) {
             enviar(QuadroRpc.CompanionTerminalDesassinar(ws, anterior))
         }
-        if (anterior != terminalId) {
-            _saidaTerminal.value = ""
-            _terminalEncerrado.value = false
-        }
+        _saidaTerminal.value = ""
+        _terminalEncerrado.value = false
         _terminalAtivo.value = terminalId
         terminalAssinadoId = terminalId
         enviar(QuadroRpc.CompanionTerminalAssinar(ws, terminalId))
@@ -1317,6 +1399,13 @@ class RpcCompanionRepository(
                 ErroRpc("terminal_fechar_erro", resp.erro ?: "falha ao fechar terminal")
             return
         }
+        if (ws != workspaceId) return
+        fun remover(abas: List<AbaMesa>) =
+            abas.filterNot { it.tipo.equals("terminal", true) && it.referencia == terminalId }
+        synchronized(travaWorkspace) {
+            abasLocais.replaceAll { _, abas -> remover(abas) }
+            _mesas.update { lista -> lista.map { it.copy(abas = remover(it.abas)) } }
+        }
         _terminais.update { lista -> lista.filterNot { it.terminalId == terminalId } }
         if (_terminalAtivo.value == terminalId) {
             terminalAssinadoId = null
@@ -1351,6 +1440,7 @@ class RpcCompanionRepository(
         acao: AcaoConversaWire,
         assinaturaPermissaoV2: AssinaturaPermissaoV2Wire? = null,
     ): QuadroRpc.ConversaCmdResp? {
+        if (somenteLeitura.value) return null
         val geracao = geracoesPorConversa[conversaUuid] ?: 0L
         val quadro =
             QuadroRpc.ConversaCmd(
@@ -1441,6 +1531,8 @@ class RpcCompanionRepository(
             is QuadroRpc.CompanionHelloResp -> helloPendente?.complete(quadro)
             is QuadroRpc.CompanionEstadoRede -> processarEstadoRede(quadro)
             is QuadroRpc.CompanionMesasListarResp ->
+                pendentes.remove(quadro.requestUuid)?.complete(quadro)
+            is QuadroRpc.CompanionDocumentosListarResp ->
                 pendentes.remove(quadro.requestUuid)?.complete(quadro)
             is QuadroRpc.CompanionDocumentoLerResp ->
                 pendentes.remove(quadro.requestUuid)?.complete(quadro)
@@ -1646,12 +1738,21 @@ class RpcCompanionRepository(
         }
     }
 
-    /** Recalcula as mensagens da conversa a partir do fio bruto e hidrata a pergunta aberta. */
+    /** Recalcula as mensagens e destaca os cartões abertos do fio. */
     private fun reprojetar(conversa: String) {
         val brutos = synchronized(brutosPorConversa) { brutosPorConversa[conversa]?.let { TreeMap(it) } }
             ?: return
         val aberta = ProjecaoConversa.perguntaAberta(conversa, brutos)
-        val lista = ProjecaoConversa.projetar(conversa, brutos, ocultarPerguntaEm = aberta?.first)
+        val autorizacao = ProjecaoConversa.permissaoAberta(conversa, brutos, agora(), gerarUuid, permissao.value)
+        val lista = ProjecaoConversa.projetar(conversa, brutos, aberta?.first, autorizacao?.evento?.toInt())
+        permissao.update { atual ->
+            when {
+                autorizacao != null -> autorizacao
+                atual.conversa == conversa && brutos.containsKey(atual.evento.toInt()) ->
+                    CartaoPermissao(0L, "", "", "", 0L)
+                else -> atual
+            }
+        }
         eventos.update { atual -> atual.filterNot { it.conversa == conversa } + lista }
         hidratarPerguntaDoFio(conversa, aberta?.second)
     }
@@ -1660,13 +1761,54 @@ class RpcCompanionRepository(
         pergunta.update { atual ->
             when {
                 aberta != null ->
-                    // preserva a resposta já enviada daqui para o mesmo evento
-                    if (atual.conversa == conversa && atual.evento == aberta.evento) atual else aberta
+                    // preserva a resposta já enviada daqui para o mesmo evento; um cartão vindo do sinal (sem opções)
+                    // ganha as opções reais do fio
+                    if (atual.conversa == conversa && atual.evento == aberta.evento) enriquecerPergunta(atual, aberta) else aberta
                 // respondida em outro lugar (ou dispensada): o cartão desta conversa some
                 atual.conversa == conversa && atual.resposta == null ->
                     CartaoPergunta(0L, "", "", emptyList(), textoLivre = false)
                 else -> atual
             }
+        }
+        if (aberta != null) enriquecerPendenciasDePergunta(conversa, aberta)
+    }
+
+    /**
+     * [atual] veio do `SinalAtencao` e pode estar sem as opções (servidor antigo); [doFio] é o cartão lido do fio da
+     * conversa, com a spec inteira. Mesmo evento: completa o que faltar, sem perder a resposta já dada daqui.
+     */
+    private fun enriquecerPergunta(atual: CartaoPergunta, doFio: CartaoPergunta): CartaoPergunta {
+        if (atual.resposta != null || atual.conversa != doFio.conversa || atual.evento != doFio.evento) return atual
+        val faltaOpcao = atual.opcoes.isEmpty() && doFio.opcoes.isNotEmpty()
+        val faltaDetalhe = atual.detalhe.isNullOrBlank() && !doFio.detalhe.isNullOrBlank()
+        if (!faltaOpcao && !faltaDetalhe) return atual
+        return atual.copy(
+            titulo = if (faltaOpcao || atual.titulo.isBlank()) doFio.titulo.ifBlank { atual.titulo } else atual.titulo,
+            opcoes = if (faltaOpcao) doFio.opcoes else atual.opcoes,
+            textoLivre = if (faltaOpcao) doFio.textoLivre else atual.textoLivre,
+            detalhe = if (faltaDetalhe) doFio.detalhe else atual.detalhe,
+        )
+    }
+
+    /** A `FolhaAtencao` (🔔) também ganha as opções reais assim que o fio da conversa é lido. */
+    private fun enriquecerPendenciasDePergunta(conversa: String, aberta: CartaoPergunta) {
+        synchronized(pendenciasPorEventoId) {
+            var mudou = false
+            for ((id, p) in pendenciasPorEventoId.entries.toList()) {
+                if (p.tipo != TipoPendencia.PERGUNTA || p.destino != conversa) continue
+                val atual = p.pergunta
+                val nova =
+                    when {
+                        atual == null -> aberta
+                        atual.evento == aberta.evento && atual.opcoes.isEmpty() -> enriquecerPergunta(atual, aberta)
+                        else -> atual
+                    }
+                if (nova != atual) {
+                    pendenciasPorEventoId[id] = p.copy(pergunta = nova)
+                    mudou = true
+                }
+            }
+            if (mudou) pendencias.value = pendenciasPorEventoId.values.toList()
         }
     }
 
@@ -1680,24 +1822,19 @@ class RpcCompanionRepository(
             eventosAtencaoProcessados.add(quadro.eventoId)
             synchronized(pendenciasPorEventoId) {
                 if (quadro.resolvido) {
-                    pendenciasPorEventoId.remove(quadro.eventoId)
+                    val removida = pendenciasPorEventoId.remove(quadro.eventoId)
                     // Também limpa entrada correspondente se o evento de resolução usou novo eventoId.
                     val iter = pendenciasPorEventoId.entries.iterator()
                     while (iter.hasNext()) {
                         val p = iter.next().value
-                        if (p.tipo == quadro.pendenciaTipo && p.destino == quadro.destino) {
+                        if (removida == null && p.tipo == quadro.pendenciaTipo && p.destino == quadro.destino) {
                             iter.remove()
                         }
                     }
                 } else {
-                    pendenciasPorEventoId[quadro.eventoId] =
-                        PendenciaAtencao(quadro.pendenciaTipo, quadro.destino, quadro.titulo)
+                    pendenciasPorEventoId[quadro.eventoId] = hidratarCartaoDeSinal(quadro)
                 }
                 pendencias.value = pendenciasPorEventoId.values.toList()
-            }
-
-            if (!quadro.resolvido && quadro.payloadJson != null) {
-                hidratarCartaoDeSinal(quadro)
             }
 
             if (quadro.cursor > _cursorAtencao.value) {
@@ -1708,54 +1845,59 @@ class RpcCompanionRepository(
         enviar(ack)
     }
 
-    private fun hidratarCartaoDeSinal(quadro: QuadroRpc.SinalAtencao) {
-        val obj = runCatching { JSONObject(quadro.payloadJson!!) }.getOrNull() ?: return
-        when (quadro.pendenciaTipo) {
+    private fun hidratarCartaoDeSinal(quadro: QuadroRpc.SinalAtencao): PendenciaAtencao {
+        val pendencia = PendenciaAtencao(
+            quadro.pendenciaTipo, quadro.destino, quadro.titulo,
+            quadro.mesaChave, quadro.abaId, quadro.agente, quadro.escopoNome,
+        )
+        val obj = quadro.payloadJson?.let { runCatching { JSONObject(it) }.getOrNull() } ?: return pendencia
+        val evento = obj.optLong("evento", -1L)
+        if (evento < 0) return pendencia
+        return when (quadro.pendenciaTipo) {
             TipoPendencia.PERMISSAO -> {
-                val evento = obj.optLong("evento", 0L)
-                val comando = obj.optString("comando", "")
-                val sha = obj.optString("sha256_comando", "")
-                val expira = obj.optLong("expira_em", agora() + 300)
-                if (evento > 0 && comando.isNotEmpty() && sha.isNotEmpty()) {
-                    permissao.value =
-                        CartaoPermissao(
-                            evento = evento,
-                            conversa = quadro.destino,
-                            comando = comando,
-                            sha256Comando = sha,
-                            expiraEm = expira,
-                            requestUuid = obj.optString("request_uuid", ""),
-                        )
-                }
+                val cartao = ProjecaoConversa.permissao(quadro.destino, evento, obj, agora(), gerarUuid)
+                    ?: return pendencia
+                permissao.value = cartao
+                pendencia.copy(permissao = cartao)
             }
             TipoPendencia.PERGUNTA -> {
-                val evento = obj.optLong("evento", 0L)
-                val titulo = obj.optString("titulo", quadro.titulo)
-                val opcoesArr = obj.optJSONArray("opcoes")
-                val opcoes =
-                    if (opcoesArr != null) List(opcoesArr.length()) { opcoesArr.getString(it) }
-                    else emptyList()
-                if (evento > 0) {
-                    pergunta.value =
-                        CartaoPergunta(
-                            evento = evento,
-                            conversa = quadro.destino,
-                            titulo = titulo,
-                            opcoes = opcoes,
-                            textoLivre = obj.optBoolean("texto_livre", false),
-                        )
-                }
+                val opcoes = obj.optJSONArray("opcoes")?.let(ProjecaoConversa::opcoesDe).orEmpty()
+                val doSinal = CartaoPergunta(
+                    evento, quadro.destino, obj.opt("titulo") as? String ?: quadro.titulo, opcoes,
+                    textoLivre = obj.optBoolean("texto_livre", opcoes.isEmpty()),
+                    detalhe = obj.opt("detalhe") as? String,
+                )
+                // Sinal sem opções (servidor antigo): nunca sobrescreve o cartão completo que o fio já trouxe.
+                val cartao = if (opcoes.isEmpty()) completarComPerguntaConhecida(doSinal) else doSinal
+                pergunta.value = cartao
+                pendencia.copy(pergunta = cartao)
             }
-            TipoPendencia.AJUDA -> {}
+            TipoPendencia.AJUDA -> pendencia
         }
     }
 
-    private fun removerPendenciasPorTipoEDestino(tipo: TipoPendencia, destino: String) {
+    /** O cartão que já temos para a mesma `(conversa, evento)`: o aberto agora ou o da pergunta aberta no fio guardado. */
+    private fun completarComPerguntaConhecida(doSinal: CartaoPergunta): CartaoPergunta {
+        val conhecidoAgora = pergunta.value.takeIf { it.conversa == doSinal.conversa && it.evento == doSinal.evento }
+        val doFio =
+            synchronized(brutosPorConversa) { brutosPorConversa[doSinal.conversa]?.let { TreeMap(it) } }
+                ?.let { ProjecaoConversa.perguntaAberta(doSinal.conversa, it) }
+                ?.takeIf { it.first.toLong() == doSinal.evento }?.second
+        val melhor =
+            listOfNotNull(conhecidoAgora, doFio).firstOrNull { it.opcoes.isNotEmpty() }
+                ?: listOfNotNull(conhecidoAgora, doFio).firstOrNull { !it.detalhe.isNullOrBlank() }
+                ?: return doSinal
+        // a resposta já enviada daqui, se houver, fica
+        return melhor.copy(resposta = conhecidoAgora?.resposta ?: melhor.resposta)
+    }
+
+    private fun removerPendenciasPorTipoEDestino(tipo: TipoPendencia, destino: String, evento: Long? = null) {
         synchronized(pendenciasPorEventoId) {
             val iter = pendenciasPorEventoId.entries.iterator()
             while (iter.hasNext()) {
                 val p = iter.next().value
-                if (p.tipo == tipo && p.destino == destino) iter.remove()
+                val indice = p.pergunta?.evento ?: p.permissao?.evento
+                if (p.tipo == tipo && p.destino == destino && (indice == null || indice == evento)) iter.remove()
             }
             pendencias.value = pendenciasPorEventoId.values.toList()
         }

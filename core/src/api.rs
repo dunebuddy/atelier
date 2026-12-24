@@ -159,6 +159,7 @@ impl Estado {
             let mut outras = self.outras.lock().unwrap_or_else(|e| e.into_inner());
             outras.retain(|k, _| !workspace::mesmo_caminho(k, caminho));
         }
+        esquecer_foto_da_tela(caminho);
         if let Some(prox) = nova_ativa
             && let Ok(nova_conn) = db::abrir(&workspace::banco_da(prox))
         {
@@ -2063,12 +2064,47 @@ pub enum TipoAbaTela {
     Outro,
 }
 
+impl TipoAbaTela {
+    /// O nome do fio (`snake_case`), usado em `aba_id` (`"{tipo}:{ref_id}"`).
+    pub fn nome_fio(self) -> &'static str {
+        match self {
+            Self::Documento => "documento",
+            Self::Conversa => "conversa",
+            Self::Terminal => "terminal",
+            Self::Visao => "visao",
+            Self::Mapa => "mapa",
+            Self::Arquivo => "arquivo",
+            Self::Outro => "outro",
+        }
+    }
+}
+
+fn zero_u32(n: &u32) -> bool {
+    *n == 0
+}
+
+/// Uma aba da bancada. Os campos depois de `ativa` são aditivos (`mesas_v2`): a tela do Desktop não os manda e o
+/// servidor os preenche ao listar; ausentes no fio quando vazios, para o APK antigo não ver diferença.
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
 pub struct AbaAbertaTela {
     pub tipo: TipoAbaTela,
     pub titulo: String,
     pub ref_id: String,
     pub ativa: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aba_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc_codigo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversa_uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agente: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub em_andamento: bool,
+    #[serde(default, skip_serializing_if = "zero_u32")]
+    pub pendencias: u32,
 }
 
 #[derive(Clone, Debug, serde::Deserialize)]
@@ -2084,6 +2120,10 @@ pub struct MesaAbertaTela {
 struct TelaEstruturada {
     janelas: std::collections::HashSet<uuid::Uuid>,
     por_workspace: std::collections::HashMap<String, (Option<uuid::Uuid>, Vec<MesaAbertaTela>)>,
+    /// A última foto não vazia de cada Workspace (RFC 3339 + bancadas). Sobrevive ao fechar a janela e ao trocar
+    /// de Workspace: o Companion a mostra como "última foto" quando a tela não está ao vivo.
+    #[cfg_attr(not(feature = "rede"), allow(dead_code))]
+    ultima_foto: std::collections::HashMap<String, (String, Vec<MesaAbertaTela>)>,
 }
 
 fn tela_estruturado() -> &'static Mutex<TelaEstruturada> {
@@ -2096,6 +2136,48 @@ pub(crate) fn mesas_abertas_na_tela(caminho: &str) -> Vec<MesaAbertaTela> {
     let Some(raiz) = crate::terminal::caminho_canonico(caminho) else { return Vec::new() };
     tela_estruturado().lock().unwrap_or_else(|e| e.into_inner())
         .por_workspace.get(&raiz).map(|(_, mesas)| mesas.clone()).unwrap_or_default()
+}
+
+/// A foto ao vivo da tela deste Workspace (`None` = nenhuma janela mostrando) com a hora em que foi tirada.
+#[cfg(feature = "rede")]
+pub(crate) fn foto_viva_da_tela(caminho: &str) -> Option<(String, Vec<MesaAbertaTela>)> {
+    let raiz = crate::terminal::caminho_canonico(caminho)?;
+    let tela = tela_estruturado().lock().unwrap_or_else(|e| e.into_inner());
+    let (_, mesas) = tela.por_workspace.get(&raiz)?;
+    let em = tela
+        .ultima_foto
+        .get(&raiz)
+        .map_or_else(agora_rfc3339, |(em, _)| em.clone());
+    Some((em, mesas.clone()))
+}
+
+/// A última foto não vazia que a tela mandou deste Workspace, mesmo depois de a janela fechar.
+#[cfg(feature = "rede")]
+pub(crate) fn ultima_foto_da_tela(caminho: &str) -> Option<(String, Vec<MesaAbertaTela>)> {
+    let raiz = crate::terminal::caminho_canonico(caminho)?;
+    tela_estruturado()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .ultima_foto
+        .get(&raiz)
+        .cloned()
+}
+
+/// Esquece a foto da tela (viva e a última) de um Workspace removido ou esquecido neste PC: o Companion não deve
+/// mais ver bancadas de um Workspace que já não existe aqui.
+#[cfg(feature = "rede")]
+pub(crate) fn esquecer_foto_da_tela(caminho: &str) {
+    let raiz = crate::terminal::caminho_canonico(caminho);
+    let mut tela = tela_estruturado().lock().unwrap_or_else(|e| e.into_inner());
+    let casa = |k: &String| {
+        raiz.as_deref() == Some(k.as_str()) || workspace::mesmo_caminho(k, caminho)
+    };
+    tela.ultima_foto.retain(|k, _| !casa(k));
+    tela.por_workspace.retain(|k, _| !casa(k));
+}
+
+fn agora_rfc3339() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
 /// O snapshot de uma janela sai junto com o WebSocket de eventos dela.
@@ -2122,6 +2204,9 @@ async fn tela_estado(State(b): State<Banco>, Json(mut d): Json<Value>) -> R {
             if janela.is_some() {
                 // A janela principal pode trocar de Workspace mantendo o mesmo WebSocket.
                 tela.por_workspace.retain(|_, (dona, _)| *dona != janela);
+            }
+            if !mesas.is_empty() {
+                tela.ultima_foto.insert(raiz.clone(), (agora_rfc3339(), mesas.clone()));
             }
             tela.por_workspace.insert(raiz, (janela, mesas));
         }
@@ -2854,6 +2939,7 @@ async fn remover_workspace(State(b): State<Banco>, Json(d): Json<Value>) -> R {
             .unwrap_or_else(|e| e.into_inner())
             .retain(|k, _| !workspace::mesmo_caminho(k, &caminho));
         b.rede.desativar_workspace_se_ativo(&caminho);
+        esquecer_foto_da_tela(&caminho);
     }
     crate::conversa::chat::workspaces_mudaram();
     Ok(Json(json!({ "ok": true })))
@@ -3644,5 +3730,35 @@ mod testes_rotas_v2 {
         servidor.abort();
         let _ = servidor.await;
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(all(test, feature = "rede"))]
+mod testes_foto_da_tela {
+    use super::*;
+
+    #[test]
+    fn esquecer_workspace_limpa_a_ultima_foto_e_a_foto_viva() {
+        let dir = std::env::temp_dir().join(format!("atelier-foto-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let caminho = dir.to_string_lossy().into_owned();
+        let raiz = crate::terminal::caminho_canonico(&caminho).unwrap();
+        let mesa = MesaAbertaTela {
+            chave: "geral".into(),
+            titulo: "Geral".into(),
+            doc_codigo: None,
+            ativa: true,
+            abas: Vec::new(),
+        };
+        {
+            let mut tela = tela_estruturado().lock().unwrap();
+            tela.ultima_foto.insert(raiz.clone(), (agora_rfc3339(), vec![mesa.clone()]));
+            tela.por_workspace.insert(raiz, (None, vec![mesa]));
+        }
+        assert!(ultima_foto_da_tela(&caminho).is_some() && foto_viva_da_tela(&caminho).is_some());
+        esquecer_foto_da_tela(&caminho);
+        assert!(ultima_foto_da_tela(&caminho).is_none(), "a última foto não sobrevive ao workspace removido");
+        assert!(foto_viva_da_tela(&caminho).is_none());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

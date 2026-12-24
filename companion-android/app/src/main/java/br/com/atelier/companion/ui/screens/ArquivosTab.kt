@@ -25,10 +25,11 @@ fun ArquivosTab(
     sessao: Sessao,
     conversa: ConversaResumo,
     visivel: Boolean,
+    somenteAlterados: Boolean,
     abrir: (String) -> Unit,
     chat: () -> Unit,
 ) {
-    if (!conversa.temPastaTrabalho) {
+    if (!conversa.temPastaTrabalho && !somenteAlterados) {
         Text(
             "Esta conversa ainda não tem pasta de trabalho (arquivos).",
             Modifier.padding(margem),
@@ -37,19 +38,21 @@ fun ArquivosTab(
         return
     }
     val repo = sessao.repo
-    var pasta by rememberSaveable { mutableStateOf("") }
+    var pasta by rememberSaveable(somenteAlterados) { mutableStateOf("") }
     val alterados by repo.alterados.collectAsState()
     val carga by repo.transferencia.collectAsState()
     val raiz = pasta.isEmpty()
     val entradas by
-        produceState(emptyList<EntradaPastaTrabalho>(), pasta) { value = repo.listarPasta(pasta) }
+        produceState(emptyList<EntradaPastaTrabalho>(), pasta, somenteAlterados) {
+            if (conversa.temPastaTrabalho) value = repo.listarPasta(pasta)
+        }
     BackHandler(visivel && !raiz) { pasta = pasta.substringBeforeLast('/', "") }
     key(pasta) {
         LazyColumn(
             Modifier.fillMaxSize().testTag("aba_conteudo_arquivos"),
             contentPadding = PaddingValues(horizontal = margem, vertical = 8.dp),
         ) {
-            if (raiz) {
+            if (somenteAlterados) {
                 item { Secao("Alterados nesta conversa") }
                 items(alterados) { a ->
                     Linha(
@@ -62,8 +65,9 @@ fun ArquivosTab(
                         abrir(a.caminho)
                     }
                 }
-                item { HorizontalDivider(Modifier.padding(top = 10.dp)) }
-            } else
+                if (alterados.isEmpty()) item { Text("Nenhum arquivo alterado.") }
+                return@LazyColumn
+            } else if (!raiz)
                 item {
                     Row(
                         Modifier.fillMaxWidth(),

@@ -2,6 +2,7 @@ package br.com.atelier.companion
 
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasTestTag
@@ -13,6 +14,9 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
+import androidx.lifecycle.ViewModelProvider
+import br.com.atelier.companion.data.PreviewCompanionRepository
+import br.com.atelier.companion.model.TipoPendencia
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.FileInputStream
@@ -59,7 +63,7 @@ class CompanionFluxosTest {
     }
 
     @Test
-    fun fluxo1_pareamentoEntraNaPreviaERenderizaTresAbas() {
+    fun fluxo1_pareamentoEntraNaPreviaComFaixaUnica() {
         composeRule.onNodeWithTag("tela_pareamento").assertIsDisplayed()
         composeRule.onNodeWithText("Seu workspace, de perto.").assertIsDisplayed()
         capturarSeAtivado("01-pareamento.png")
@@ -68,9 +72,9 @@ class CompanionFluxosTest {
         composeRule.waitForIdle()
 
         composeRule.onNodeWithTag("tela_conversa_host").assertIsDisplayed()
-        composeRule.onNodeWithTag("aba_conversa").assertIsDisplayed()
-        composeRule.onNodeWithTag("aba_arquivos").assertIsDisplayed()
-        composeRule.onNodeWithTag("aba_tarefas").assertIsDisplayed()
+        composeRule.onNodeWithTag("faixa_abas").assertIsDisplayed()
+        composeRule.onNodeWithTag("btn_abas_bancada").assertIsDisplayed()
+        composeRule.onNodeWithTag("btn_ferramentas").assertIsDisplayed()
         composeRule
             .onNodeWithTag("titulo_conversa_topo")
             .assertIsDisplayed()
@@ -87,19 +91,20 @@ class CompanionFluxosTest {
             .assertIsDisplayed()
             .assertTextEquals("Painel de custos")
 
-        composeRule.onNodeWithTag("aba_arquivos").performClick()
+        composeRule.onNodeWithTag("btn_ferramentas").performClick()
+        composeRule.onNodeWithText("Alterados").performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("aba_conteudo_arquivos").assertIsDisplayed()
         composeRule.onNodeWithText("ALTERADOS NESTA CONVERSA").assertIsDisplayed()
         capturarSeAtivado("03-arquivos.png")
 
-        composeRule.onNodeWithTag("aba_tarefas").performClick()
+        composeRule.onNodeWithText("Plano").performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("aba_conteudo_tarefas").assertIsDisplayed()
         composeRule.onNodeWithText("2 de 5 etapas concluídas").assertIsDisplayed()
         capturarSeAtivado("05-tarefas.png")
 
-        composeRule.onNodeWithTag("aba_conversa").performClick()
+        voltar()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("aba_conteudo_conversa").assertIsDisplayed()
         composeRule
@@ -112,7 +117,8 @@ class CompanionFluxosTest {
     fun fluxo3_arquivosAbreDiffAlternaVisualizacaoENavegaPastaAutorizada() {
         entrarNaPrevia()
 
-        composeRule.onNodeWithTag("aba_arquivos").performClick()
+        composeRule.onNodeWithTag("btn_ferramentas").performClick()
+        composeRule.onNodeWithText("Alterados").performClick()
         composeRule.waitForIdle()
 
         // Abrir diff de custos.sql dentro da aba Arquivos
@@ -133,11 +139,12 @@ class CompanionFluxosTest {
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("unified_diff_viewer").assertIsDisplayed()
 
-        // Voltar à aba Arquivos
+        // O visualizador fecha a folha. Voltar retorna à conversa.
         composeRule.onNodeWithTag("btn_voltar_topo").performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithTag("aba_conteudo_arquivos").assertIsDisplayed()
-
+        composeRule.onNodeWithTag("aba_conteudo_arquivos").assertDoesNotExist()
+        composeRule.onNodeWithTag("btn_ferramentas").performClick()
+        composeRule.onNodeWithText("Pasta").performClick()
         // Navegar na pasta Artefatos e voltar à raiz autorizada
         composeRule
             .onNodeWithTag("aba_conteudo_arquivos")
@@ -148,32 +155,25 @@ class CompanionFluxosTest {
         composeRule.onNodeWithText("despesas.png").assertIsDisplayed()
 
         composeRule.onNodeWithTag("btn_pasta_raiz").performClick()
-        composeRule.waitForIdle()
-        composeRule.onNodeWithText("ALTERADOS NESTA CONVERSA").assertIsDisplayed()
+        composeRule.onNodeWithText("Artefatos").assertIsDisplayed()
     }
 
     @Test
     fun fluxo4_conversaRespondeQuestionCardEPendenciaSomeDaFila() {
         entrarNaPrevia()
 
-        // Rolar até o QuestionCard e escolher "Mês anterior"
-        composeRule
-            .onNodeWithTag("lista_conversa")
-            .performScrollToNode(hasTestTag("cartao_pergunta"))
-        composeRule
-            .onNodeWithTag("lista_conversa")
-            .performScrollToNode(hasText("Mês anterior"))
-        composeRule
-            .onNode(hasText("Mês anterior") and hasAnyAncestor(hasTestTag("cartao_pergunta")))
-            .performClick()
-        composeRule.waitForIdle()
-
-        // Conferir na gaveta que "Escolher período" saiu da fila de pendências
         composeRule.onNodeWithTag("btn_abrir_gaveta").performClick()
-        composeRule.waitForIdle()
-        composeRule.onNodeWithTag("gaveta_contexto").assertIsDisplayed()
+        composeRule.onNodeWithText("Geral").performClick()
+        composeRule.onNodeWithTag("aba_bancada_0").performClick()
+        composeRule.onNodeWithTag("aba_conteudo_documento").assertIsDisplayed()
+        composeRule.onNodeWithTag("btn_ferramentas").assertDoesNotExist()
+        composeRule.onNodeWithTag("btn_atencao").performClick()
+        composeRule.onNodeWithTag("folha_atencao").performScrollToNode(hasText("Mês anterior"))
+        composeRule.onNodeWithText("Mês anterior").performClick()
         composeRule.onAllNodesWithText("Escolher período").assertCountEquals(0)
         composeRule.onNodeWithText("Validar consulta SQL").assertIsDisplayed()
+        voltar()
+        composeRule.onNodeWithTag("aba_conteudo_documento").assertIsDisplayed()
     }
 
     @Test
@@ -183,11 +183,11 @@ class CompanionFluxosTest {
         composeRule.onNodeWithTag("btn_abrir_gaveta").performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("gaveta_contexto").assertIsDisplayed()
-        composeRule.onNodeWithText("PRECISANDO DE VOCÊ AGORA").assertIsDisplayed()
+        composeRule.onNodeWithText("BANCADAS ABERTAS").assertIsDisplayed()
         capturarSeAtivado("06-gaveta.png")
 
-        // Abrir #arquitetura diretamente pela pendência de ajuda
-        composeRule.onNodeWithText("Decidir nível de detalhe").performClick()
+        composeRule.onNodeWithText("Swarm").performClick()
+        composeRule.onNodeWithText("#arquitetura").performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("tela_swarm").assertIsDisplayed()
         composeRule
@@ -209,7 +209,8 @@ class CompanionFluxosTest {
     fun fluxo6_folhaConexaoAlternaTemaClaroEEscuroSemPerderEstado() {
         entrarNaPrevia()
 
-        composeRule.onNodeWithTag("pill_conexao").performClick()
+        composeRule.onNodeWithTag("btn_abrir_gaveta").performClick()
+        composeRule.onNodeWithTag("btn_preferencias").performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("folha_conexao").assertIsDisplayed()
 
@@ -228,11 +229,128 @@ class CompanionFluxosTest {
         capturarSeAtivado("08-tema-claro.png")
 
         // Reabrir folha e voltar para Tema Escuro
-        composeRule.onNodeWithTag("pill_conexao").performClick()
+        composeRule.onNodeWithTag("btn_abrir_gaveta").performClick()
+        composeRule.onNodeWithTag("btn_preferencias").performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("folha_conexao").assertIsDisplayed()
         composeRule.onNodeWithTag("tema_escuro").performScrollTo().performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("tema_escuro").assertIsDisplayed()
+    }
+
+    private fun voltar() {
+        InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
+        composeRule.waitForIdle()
+    }
+
+    @Test
+    fun leitorNaoCriaAbaAteOPedidoExplicito() {
+        entrarNaPrevia()
+        composeRule.onNodeWithTag("btn_abrir_gaveta").performClick()
+        composeRule.onNodeWithText("Documentos").performClick()
+        composeRule.onNodeWithText("Ata da reunião").performClick()
+        composeRule.onNodeWithTag("faixa_abas").assertDoesNotExist()
+        composeRule.onNodeWithText("Abrir como aba").performClick()
+        composeRule.onNodeWithTag("aba_conteudo_documento").assertIsDisplayed()
+        composeRule.onNodeWithText("A equipe decidiu manter o histórico mensal.").assertIsDisplayed()
+        composeRule.onNodeWithText("▣ 6").assertIsDisplayed()
+    }
+
+    private fun alterarPrevia(alterar: PreviewCompanionRepository.() -> Unit) {
+        composeRule.runOnIdle {
+            val sessao = ViewModelProvider(composeRule.activity)[Sessao::class.java]
+            (sessao.repo as PreviewCompanionRepository).alterar()
+        }
+    }
+
+    @Test
+    fun ultimaPendenciaFechaFolhaSemTrocarDeAba() {
+        entrarNaPrevia()
+        alterarPrevia { pendencias.value = pendencias.value.filter { it.tipo == TipoPendencia.PERGUNTA } }
+        composeRule.onNodeWithTag("btn_abrir_gaveta").performClick()
+        composeRule.onNodeWithText("Geral").performClick()
+        composeRule.onNodeWithTag("aba_bancada_0").performClick()
+        composeRule.onNodeWithTag("aba_conteudo_documento").assertIsDisplayed()
+        composeRule.onNodeWithTag("btn_atencao").performClick()
+        composeRule.onNodeWithText("Ir para a conversa").assertIsDisplayed()
+        composeRule.onNodeWithText("Mês anterior").performClick()
+        composeRule.onNodeWithTag("folha_atencao").assertDoesNotExist()
+        composeRule.onNodeWithTag("aba_conteudo_documento").assertIsDisplayed()
+    }
+
+    @Test
+    fun somenteLeituraBloqueiaEnvioEAjudaNoSwarm() {
+        entrarNaPrevia()
+        alterarPrevia { somenteLeitura.value = true }
+        composeRule.onNodeWithTag("campo_mensagem").assertDoesNotExist()
+        composeRule.onNodeWithTag("btn_ferramentas").assertIsDisplayed()
+        composeRule.onNodeWithTag("btn_abrir_gaveta").performClick()
+        composeRule.onNodeWithText("Swarm").performClick()
+        composeRule.onNodeWithText("#arquitetura").performClick()
+        composeRule.onNodeWithTag("campo_mensagem").assertDoesNotExist()
+        composeRule.onNodeWithText("Consolidado mensal").assertIsNotEnabled()
+        composeRule.onNodeWithText("Lançamentos diários").assertIsNotEnabled()
+    }
+
+    @Test
+    fun terminalDaFotoSemIdOfereceNovaSessao() {
+        entrarNaPrevia()
+        alterarPrevia {
+            mesas.value = mesas.value.map { mesa ->
+                mesa.copy(abas = mesa.abas.map {
+                    if (it.tipo == "terminal") it.copy(refId = it.terminalId, terminalId = null) else it
+                })
+            }
+        }
+        composeRule.onNodeWithTag("btn_abas_bancada").performClick()
+        composeRule.onNodeWithText("bash · custos").performClick()
+        composeRule.onNodeWithText("Sessão de terminal encerrada no PC").assertIsDisplayed()
+        composeRule.onNodeWithTag("aba_conteudo_terminal").assertDoesNotExist()
+        composeRule.onNodeWithText("Novo terminal bash").performClick()
+        composeRule.onNodeWithTag("aba_conteudo_terminal").assertIsDisplayed()
+    }
+
+    @Test
+    fun terminalNasceComoAba() {
+        entrarNaPrevia()
+        composeRule.onNodeWithTag("btn_abrir_aba").performClick()
+        composeRule.onNodeWithText("Novo terminal bash").performClick()
+        composeRule.onNodeWithTag("aba_conteudo_terminal").assertIsDisplayed()
+        composeRule.onNodeWithTag("btn_ferramentas").assertDoesNotExist()
+        composeRule.onNodeWithText("Ctrl+C").assertIsDisplayed()
+    }
+
+    @Test
+    fun historicoVoltaAoCatalogoEAoVivoSelecionaAbaNaGeral() {
+        entrarNaPrevia()
+        composeRule.onNodeWithTag("btn_abrir_gaveta").performClick()
+        composeRule.onNodeWithText("Conversas").performClick()
+        composeRule.onNodeWithText("Caderno de decisões").performClick()
+        composeRule.onNodeWithTag("faixa_abas").assertDoesNotExist()
+        composeRule.onNodeWithTag("campo_mensagem").assertIsDisplayed()
+        composeRule.onNodeWithTag("btn_voltar_topo").performClick()
+        composeRule.onNodeWithText("Rotina de ingestão").performClick()
+        composeRule.onNodeWithTag("titulo_conversa_topo").assertTextEquals("Geral")
+        composeRule.onNodeWithTag("aba_conteudo_conversa").assertIsDisplayed()
+        composeRule.onNodeWithTag("btn_ferramentas").assertDoesNotExist()
+        composeRule.onNodeWithTag("btn_abas_bancada").assertDoesNotExist()
+    }
+
+    @Test
+    fun seletorIncluiVisaoEGuardadasMostramFotoOuVazio() {
+        entrarNaPrevia()
+        composeRule.onNodeWithTag("btn_abas_bancada").performClick()
+        composeRule.onNodeWithTag("folha_abas_bancada").performScrollToNode(hasText("Despesas"))
+        composeRule.onNodeWithText("Despesas").performClick()
+        composeRule.onNodeWithText("Ver tela do Arch").assertIsDisplayed()
+        composeRule.onNodeWithTag("btn_abrir_gaveta").performClick()
+        composeRule.onNodeWithText("Planejamento").assertDoesNotExist()
+        composeRule.onNodeWithText("Guardadas (2)").performClick()
+        composeRule.onNodeWithText("Planejamento").performClick()
+        composeRule.onNodeWithText("Última foto de", substring = true).assertIsDisplayed()
+        composeRule.onNodeWithTag("btn_abrir_gaveta").performClick()
+        composeRule.onNodeWithText("Pesquisa").performClick()
+        composeRule.onNodeWithText("+ Abrir nesta bancada").assertIsDisplayed()
+        composeRule.onNodeWithTag("aba_bancada_0").assertDoesNotExist()
     }
 }

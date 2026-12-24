@@ -33,31 +33,19 @@ import kotlinx.coroutines.launch
 @Composable
 fun TerminalTab(
     sessao: Sessao,
-    mesaChave: String,
-    visivel: Boolean,
+    terminalId: String,
 ) {
     val repo = sessao.repo
-    val terminais by repo.terminais.collectAsState()
     val terminalAtivo by repo.terminalAtivo.collectAsState()
     val saida by repo.saidaTerminal.collectAsState()
     val encerrado by repo.terminalEncerrado.collectAsState()
     val somenteLeitura by repo.somenteLeitura.collectAsState()
-    var comando by rememberSaveable(mesaChave) { mutableStateOf("") }
+    var comando by rememberSaveable(terminalId) { mutableStateOf("") }
     val scrollSaida = rememberScrollState()
     var seguirFim by remember(terminalAtivo) { mutableStateOf(true) }
     val escopo = rememberCoroutineScope()
 
-    LaunchedEffect(visivel, mesaChave) {
-        if (visivel) {
-            repo.atualizarTerminais(mesaChave)
-        }
-    }
-
-    LaunchedEffect(visivel, terminais, terminalAtivo) {
-        if (visivel && terminalAtivo == null && terminais.isNotEmpty()) {
-            repo.assinarTerminal(terminais.first().terminalId)
-        }
-    }
+    LaunchedEffect(terminalId) { repo.assinarTerminal(terminalId) }
 
     LaunchedEffect(scrollSaida) {
         snapshotFlow { Triple(scrollSaida.isScrollInProgress, scrollSaida.value, scrollSaida.maxValue) }
@@ -68,22 +56,23 @@ fun TerminalTab(
             }
     }
 
-    LaunchedEffect(saida, terminalAtivo) {
-        if (seguirFim) {
-            scrollSaida.scrollTo(scrollSaida.maxValue)
+    // O limite também cresce quando o teclado reduz o espaço para a saída.
+    LaunchedEffect(scrollSaida, terminalAtivo) {
+        snapshotFlow { scrollSaida.maxValue }.collect { max ->
+            if (seguirFim && max != Int.MAX_VALUE && !scrollSaida.isScrollInProgress) scrollSaida.scrollTo(max)
         }
     }
 
     fun enviarComando() {
         val texto = comando
-        if (somenteLeitura || terminalAtivo == null || encerrado) return
+        if (somenteLeitura || terminalAtivo != terminalId || encerrado) return
         comando = ""
         seguirFim = true
         sessao.executar { escreverTerminal("$texto\r".toByteArray(Charsets.UTF_8)) }
     }
 
     fun enviarBytes(bytes: ByteArray) {
-        if (somenteLeitura || terminalAtivo == null || encerrado) return
+        if (somenteLeitura || terminalAtivo != terminalId || encerrado) return
         seguirFim = true
         sessao.executar { escreverTerminal(bytes) }
     }
@@ -94,111 +83,8 @@ fun TerminalTab(
             .testTag("aba_conteudo_terminal"),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        // Barra superior compacta: seletor de terminais + Novo bash + Fechar
-        Row(
-            Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Row(
-                Modifier.weight(1f).horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                terminais.forEach { t ->
-                    val selecionado = t.terminalId == terminalAtivo
-                    FilterChip(
-                        selected = selecionado,
-                        onClick = { sessao.executar { assinarTerminal(t.terminalId) } },
-                        label = {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                Box(
-                                    Modifier.size(7.dp)
-                                        .clip(CircleShape)
-                                        .background(
-                                            if (t.ativo) cores.sobreSucesso else cores.textSecondary
-                                        )
-                                )
-                                Text(
-                                    t.titulo.ifBlank { "bash" },
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    style = tipos.labelMedium,
-                                )
-                            }
-                        },
-                        modifier = Modifier.testTag("chip_terminal_${t.terminalId}"),
-                    )
-                }
-                AssistChip(
-                    onClick = { sessao.executar { abrirTerminal(mesaChave) } },
-                    enabled = !somenteLeitura,
-                    label = { Text("+ Novo bash", style = tipos.labelMedium, maxLines = 1) },
-                    modifier = Modifier.testTag("btn_novo_bash"),
-                )
-            }
-            if (terminalAtivo != null && !somenteLeitura) {
-                IconButton(
-                    onClick = {
-                        val alvo = terminalAtivo ?: return@IconButton
-                        sessao.executar { fecharTerminal(alvo) }
-                    },
-                    modifier = Modifier.size(36.dp).testTag("btn_fechar_terminal"),
-                ) {
-                    Icon(
-                        Icons.Outlined.Close,
-                        "Fechar terminal",
-                        Modifier.size(18.dp),
-                        tint = cores.textSecondary,
-                    )
-                }
-            }
-        }
-
-        // Visor de saída ou estado vazio
-        if (terminais.isEmpty() && terminalAtivo == null) {
-            Column(
-                Modifier.weight(1f)
-                    .fillMaxWidth()
-                    .clip(formas.medium)
-                    .background(cores.surfaceInset)
-                    .border(1.dp, cores.outline, formas.medium)
-                    .padding(20.dp),
-                verticalArrangement = Arrangement.Center,
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                Icon(
-                    Icons.Outlined.Terminal,
-                    null,
-                    Modifier.size(32.dp),
-                    tint = cores.textSecondary,
-                )
-                Spacer(Modifier.height(10.dp))
-                Text(
-                    "Nenhum terminal aberto nesta bancada",
-                    style = tipos.titleSmall,
-                )
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    "Você pode acompanhar terminais abertos no PC ou iniciar uma sessão bash direto daqui.",
-                    style = tipos.bodyMedium,
-                    color = cores.textSecondary,
-                )
-                if (!somenteLeitura) {
-                    Spacer(Modifier.height(14.dp))
-                    Button(
-                        onClick = { sessao.executar { abrirTerminal(mesaChave) } },
-                        modifier = Modifier.testTag("btn_novo_bash_vazio"),
-                    ) {
-                        Icon(Icons.Outlined.Add, null, Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Novo bash")
-                    }
-                }
-            }
+        if (terminalAtivo != terminalId) {
+            LinearProgressIndicator(Modifier.fillMaxWidth())
         } else {
             Box(
                 Modifier.weight(1f)
@@ -272,12 +158,12 @@ fun TerminalTab(
                         tint = cores.textSecondary,
                     )
                     Text(
-                        "Sessão encerrada",
+                        "Sessão de terminal encerrada no PC",
                         style = tipos.labelMedium,
                         color = cores.textSecondary,
                     )
                 }
-            } else if (terminalAtivo != null) {
+            } else {
                 if (somenteLeitura) {
                     Row(
                         Modifier.fillMaxWidth()
@@ -311,6 +197,8 @@ fun TerminalTab(
                         TeclaRapida("↑") { enviarBytes("\u001b[A".toByteArray(Charsets.UTF_8)) }
                         TeclaRapida("↓") { enviarBytes("\u001b[B".toByteArray(Charsets.UTF_8)) }
                         TeclaRapida("Esc") { enviarBytes("\u001b".toByteArray(Charsets.UTF_8)) }
+                        TeclaRapida("←") { enviarBytes("\u001b[D".toByteArray()) }
+                        TeclaRapida("→") { enviarBytes("\u001b[C".toByteArray()) }
                         TeclaRapida("Clear") { enviarBytes("clear\r".toByteArray(Charsets.UTF_8)) }
                     }
                     // Campo de comando + botão Enviar

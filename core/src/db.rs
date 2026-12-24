@@ -2970,6 +2970,56 @@ pub(crate) fn contagens_dependem_do_instante(filtros: &[(i64, Value)]) -> bool {
     filtros.iter().any(|(_, v)| filtro_contagem_dinamica(v))
 }
 
+type ArgsSql = Vec<Box<dyn rusqlite::ToSql>>;
+
+/// O WHERE de uma visão salva (o de /itens mais o recorte de visivelNaVisao): `select` escolhe o começo do SQL a
+/// partir do filtro (que já diz se a visão é de consulta). Serve à contagem e à lista de documentos da visão.
+fn sql_da_visao(
+    v: &Value,
+    hoje: chrono::NaiveDate,
+    historicos: &[(i64, i64, Vec<String>)],
+    agora: f64,
+    select: impl FnOnce(&Filtro) -> String,
+) -> (Filtro, String, ArgsSql) {
+    let mut f = filtro_visao_salva(v, hoje);
+    if !f.livres.is_empty() {
+        f.concluidos = historicos.to_vec();
+    }
+    let mut sql = select(&f);
+    let mut args: ArgsSql = vec![];
+    sql_filtro(&f, &mut sql, &mut args);
+    if let Some(dias) = v["recentes_dias"].as_f64().filter(|n| *n != 0.0) {
+        sql.push_str(" AND COALESCE(unixepoch(itens.atualizado_em, 'subsec') >= ?, 1)");
+        args.push(Box::new(agora - dias * 86_400.0));
+    }
+    let abertos = v["abertos"] == true;
+    if (abertos || v["esconder_historico"] == true) && !historicos.is_empty() {
+        let mut historico = Vec::new();
+        for (tipo, prop, nomes) in historicos {
+            historico.push(format!(
+                "(itens.tipo_id = ? AND json_extract(itens.props, '$.\"{prop}\"') IN ({}))",
+                vec!["?"; nomes.len()].join(",")
+            ));
+            args.push(Box::new(*tipo));
+            args.extend(nomes.iter().map(|n| Box::new(n.clone()) as Box<dyn rusqlite::ToSql>));
+        }
+        sql.push_str(&format!(" AND (NOT COALESCE(({}), 0)", historico.join(" OR ")));
+        if !abertos {
+            for (prop, valores) in f.props.iter().filter(|(_, valores)| !valores.is_empty()) {
+                sql.push_str(&format!(
+                    " OR (EXISTS (SELECT 1 FROM propriedades WHERE id = ? AND especie = 'status') \
+                     AND COALESCE(json_extract(itens.props, '$.\"{prop}\"'), '') IN ({}))",
+                    vec!["?"; valores.len()].join(",")
+                ));
+                args.push(Box::new(*prop));
+                args.extend(valores.iter().map(|n| Box::new(n.clone()) as Box<dyn rusqlite::ToSql>));
+            }
+        }
+        sql.push(')');
+    }
+    (f, sql, args)
+}
+
 /// Reaproveita o WHERE de /itens e aplica o recorte de visivelNaVisao antes de contar.
 /// Só visões de consulta precisam ler os códigos dos candidatos (a consulta decide a interseção).
 pub(crate) fn contar_visoes(
@@ -2981,46 +3031,13 @@ pub(crate) fn contar_visoes(
     let mut contagens = std::collections::BTreeMap::new();
     let agora = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
     for (id, v) in filtros {
-        let mut f = filtro_visao_salva(v, hoje);
-        if !f.livres.is_empty() {
-            f.concluidos.clone_from(&historicos);
-        }
-        let mut sql = if f.sql.is_some() {
-            String::from("SELECT codigo FROM itens WHERE 1=1")
-        } else {
-            String::from("SELECT COUNT(*) FROM itens WHERE 1=1")
-        };
-        let mut args: Vec<Box<dyn rusqlite::ToSql>> = vec![];
-        sql_filtro(&f, &mut sql, &mut args);
-        if let Some(dias) = v["recentes_dias"].as_f64().filter(|n| *n != 0.0) {
-            sql.push_str(" AND COALESCE(unixepoch(itens.atualizado_em, 'subsec') >= ?, 1)");
-            args.push(Box::new(agora - dias * 86_400.0));
-        }
-        let abertos = v["abertos"] == true;
-        if (abertos || v["esconder_historico"] == true) && !historicos.is_empty() {
-            let mut historico = Vec::new();
-            for (tipo, prop, nomes) in &historicos {
-                historico.push(format!(
-                    "(itens.tipo_id = ? AND json_extract(itens.props, '$.\"{prop}\"') IN ({}))",
-                    vec!["?"; nomes.len()].join(",")
-                ));
-                args.push(Box::new(*tipo));
-                args.extend(nomes.iter().map(|n| Box::new(n.clone()) as Box<dyn rusqlite::ToSql>));
+        let (f, sql, args) = sql_da_visao(v, hoje, &historicos, agora, |f| {
+            if f.sql.is_some() {
+                String::from("SELECT codigo FROM itens WHERE 1=1")
+            } else {
+                String::from("SELECT COUNT(*) FROM itens WHERE 1=1")
             }
-            sql.push_str(&format!(" AND (NOT COALESCE(({}), 0)", historico.join(" OR ")));
-            if !abertos {
-                for (prop, valores) in f.props.iter().filter(|(_, valores)| !valores.is_empty()) {
-                    sql.push_str(&format!(
-                        " OR (EXISTS (SELECT 1 FROM propriedades WHERE id = ? AND especie = 'status') \
-                         AND COALESCE(json_extract(itens.props, '$.\"{prop}\"'), '') IN ({}))",
-                        vec!["?"; valores.len()].join(",")
-                    ));
-                    args.push(Box::new(*prop));
-                    args.extend(valores.iter().map(|n| Box::new(n.clone()) as Box<dyn rusqlite::ToSql>));
-                }
-            }
-            sql.push(')');
-        }
+        });
         let params = rusqlite::params_from_iter(args.iter().map(|b| b.as_ref()));
         let total = if let Some(consulta) = &f.sql {
             // Uma consulta salva inválida não impede as outras visões de mostrarem a contagem.
@@ -3041,6 +3058,82 @@ pub(crate) fn contar_visoes(
         contagens.insert(*id, total);
     }
     Ok(contagens)
+}
+
+/// Um documento do catálogo enxuto do Companion (`companion_documentos_listar`).
+#[cfg(feature = "rede")]
+pub(crate) struct DocumentoCatalogo {
+    pub id: i64,
+    pub codigo: String,
+    pub titulo: String,
+    pub tipo_nome: Option<String>,
+    pub tipo_icone: Option<String>,
+    pub favorito: bool,
+    pub atualizado_em: String,
+}
+
+/// Os documentos (fora da lixeira) de uma visão salva, ou de todo o workspace com `visao = None`, com busca de texto
+/// e favoritos opcionais: o mesmo WHERE da contagem das visões e da lista da tela. Mais recentes primeiro (uma visão de
+/// consulta mantém a ordem da consulta). Só lê.
+///
+/// Devolve só `limite` documentos a partir de `deslocamento`. Numa visão comum o `LIMIT`/`OFFSET` vai no próprio SQL;
+/// numa visão de consulta salva a interseção com a consulta é em memória, então a página sai depois dela.
+#[cfg(feature = "rede")]
+pub(crate) fn listar_documentos_catalogo(
+    conn: &Connection,
+    visao: Option<&Value>,
+    busca: Option<&str>,
+    somente_favoritos: bool,
+    hoje: chrono::NaiveDate,
+    limite: usize,
+    deslocamento: usize,
+) -> Res<Vec<DocumentoCatalogo>> {
+    let historicos = concluidos(conn)?;
+    let agora = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
+    let vazio = Value::Object(Default::default());
+    let (f, mut sql, mut args) = sql_da_visao(visao.unwrap_or(&vazio), hoje, &historicos, agora, |_| {
+        String::from(
+            "SELECT itens.id, COALESCE(itens.codigo, ''), itens.titulo, tp_cat.nome, tp_cat.icone, itens.favorito, \
+             itens.atualizado_em FROM itens LEFT JOIN tipos tp_cat ON tp_cat.id = itens.tipo_id WHERE 1=1",
+        )
+    });
+    let extra = Filtro {
+        texto: busca.map(str::to_owned),
+        favoritos: somente_favoritos,
+        ..Default::default()
+    };
+    sql_filtro(&extra, &mut sql, &mut args);
+    sql.push_str(" ORDER BY itens.atualizado_em DESC, itens.id DESC");
+    let em_memoria = f.sql.is_some();
+    if !em_memoria {
+        sql.push_str(" LIMIT ? OFFSET ?");
+        args.push(Box::new(limite.min(i64::MAX as usize) as i64));
+        args.push(Box::new(deslocamento.min(i64::MAX as usize) as i64));
+    }
+    let mut st = conn.prepare(&sql)?;
+    let mut docs: Vec<DocumentoCatalogo> = st
+        .query_map(rusqlite::params_from_iter(args.iter().map(|b| b.as_ref())), |r| {
+            Ok(DocumentoCatalogo {
+                id: r.get(0)?,
+                codigo: r.get(1)?,
+                titulo: r.get(2)?,
+                tipo_nome: r.get(3)?,
+                tipo_icone: r.get(4)?,
+                favorito: r.get::<_, i64>(5)? != 0,
+                atualizado_em: r.get(6)?,
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    if let Some(consulta) = f.sql.as_deref() {
+        // consulta salva inválida: a visão fica vazia, sem derrubar a lista
+        let codigos = crate::consultas::codigos(conn, consulta).unwrap_or_default();
+        let pos: std::collections::HashMap<&str, usize> =
+            codigos.iter().enumerate().map(|(i, c)| (c.as_str(), i)).collect();
+        docs.retain(|d| pos.contains_key(d.codigo.as_str()));
+        docs.sort_by_key(|d| pos[d.codigo.as_str()]);
+        docs = docs.into_iter().skip(deslocamento).take(limite).collect();
+    }
+    Ok(docs)
 }
 
 pub fn listar_itens(conn: &Connection, f: &Filtro) -> Res<Vec<Item>> {

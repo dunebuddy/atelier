@@ -30,9 +30,10 @@ fun PermissionCard(
     habilitada: Boolean,
     aprovar: (ByteArray?) -> Unit,
     recusar: () -> Unit,
+    previa: Boolean = false,
 ) {
     val contexto = LocalContext.current
-    var confirmar by remember { mutableStateOf(false) }
+    var confirmar by remember(cartao) { mutableStateOf(false) }
     var aviso by remember(cartao) { mutableStateOf<String?>(null) }
     val chave = remember { ChaveBiometricaPermissao() }
     var sinalAtivo by remember(cartao) { mutableStateOf<CancellationSignal?>(null) }
@@ -61,7 +62,6 @@ fun PermissionCard(
                 color = cores.sobreAtencao,
             )
         }
-        Text("Validar a consulta no Arch", style = tipos.bodyLarge)
         Text(
             cartao.comando,
             Modifier.fillMaxWidth().background(cores.code, formas.small).padding(12.dp),
@@ -75,7 +75,7 @@ fun PermissionCard(
         if (cartao.opcao != null) {
             Text(
                 when (cartao.opcao) {
-                    "allow_once" -> "Autorizada uma vez · prévia"
+                    "allow_once" -> "Autorizada uma vez"
                     "expirada" -> "Permissão expirada"
                     else -> "Permissão recusada"
                 },
@@ -140,7 +140,8 @@ fun PermissionCard(
                                     }
                                 },
                             )
-                    } else if (BuildConfig.DEBUG) confirmar = true
+                    } else if (previa && BuildConfig.DEBUG) confirmar = true
+                    else aviso = "Biometria forte indisponível neste aparelho."
                 },
                 Modifier.fillMaxWidth().heightIn(min = 48.dp),
                 shape = formas.medium,
@@ -154,7 +155,7 @@ fun PermissionCard(
             }
         }
     }
-    if (confirmar && cartao.opcao == null && BuildConfig.DEBUG) {
+    if (confirmar && cartao.opcao == null && previa && BuildConfig.DEBUG) {
         AlertDialog(
             onDismissRequest = { confirmar = false },
             title = { Text("Simular autorização?", style = tipos.headlineSmall) },

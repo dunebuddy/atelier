@@ -1,333 +1,146 @@
 package br.com.atelier.companion.ui.components
 
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
+import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.HelpOutline
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import br.com.atelier.companion.Sessao
 import br.com.atelier.companion.data.CompanionRepository
 import br.com.atelier.companion.model.*
 import br.com.atelier.companion.theme.*
+import androidx.compose.foundation.shape.CircleShape
 
+enum class Destino(val titulo: String) {
+    BANCADA("Bancada"), DOCUMENTOS("Documentos"), CONVERSAS("Conversas"), SWARM("Swarm")
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun GavetaContexto(
     repo: CompanionRepository,
-    atual: String,
-    abrir: (String) -> Unit,
-    atender: (PendenciaAtencao) -> Unit,
-    swarm: (String) -> Unit,
-    trocarWorkspace: (String) -> Unit = {},
-    selecionarMesa: (String) -> Unit = {},
-    pcConectadoNome: String? = null,
-    aoVerTela: (() -> Unit)? = null,
+    estado: EstadoConexao,
+    destino: Destino,
+    escolher: (Destino) -> Unit,
+    selecionarMesa: (String) -> Unit,
+    trocarWorkspace: (String) -> Unit,
+    conectar: (String) -> Unit,
+    aoVerTela: () -> Unit,
     preferencias: () -> Unit,
 ) {
-    var busca by rememberSaveable { mutableStateOf("") }
-    var outros by rememberSaveable { mutableStateOf(false) }
-    val conversas by repo.conversas.collectAsState()
+    val ids by repo.workspacesAutorizados.collectAsState()
+    val detalhes by repo.escoposDetalhe.collectAsState()
+    val atual by repo.workspaceAtivo.collectAsState()
+    val nome = rotuloWorkspace(atual, ids, detalhes)
     val mesas by repo.mesas.collectAsState()
-    val mesaAtiva by repo.mesaAtiva.collectAsState()
-    val pendencias by repo.pendencias.collectAsState()
+    val ativa by repo.mesaAtiva.collectAsState()
     val canais by repo.canais.collectAsState()
-    val workspaces by repo.workspacesAutorizados.collectAsState()
-    val workspaceAtivo by repo.workspaceAtivo.collectAsState()
-    val filtradas =
-        conversas.filter { it.titulo.contains(busca, true) || it.id.contains(busca, true) }
-    val mesasFiltradas =
-        mesas.filter { m ->
-            busca.isBlank() ||
-                m.titulo.contains(busca, true) ||
-                m.chave.contains(busca, true) ||
-                (m.documentoCodigo?.contains(busca, true) == true) ||
-                (m.documentoTipo?.contains(busca, true) == true) ||
-                m.abas.any { it.titulo.contains(busca, true) }
-        }
-    val atencao =
-        pendencias.filter { p ->
-            p.titulo.contains(busca, true) ||
-                p.destino.contains(busca, true) ||
-                filtradas.any { it.id == p.destino }
-        }
-    LazyColumn(
-        Modifier.fillMaxHeight().testTag("gaveta_contexto"),
-        contentPadding = PaddingValues(horizontal = margem, vertical = 12.dp),
-    ) {
-        item {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                AtelierMark(38.dp)
-                Text(
-                    "Atelier",
-                    Modifier.weight(1f).padding(start = 8.dp),
-                    style = tipos.headlineSmall,
-                )
-                IconButton(preferencias, Modifier.testTag("btn_gaveta_preferencias")) {
-                    Icon(Icons.Outlined.Settings, "Conexão e preferências")
-                }
+    val pares by repo.paresRede.collectAsState()
+    val (abertas, guardadas) = mesas.separarBancadas()
+    var expandir by remember(atual) { mutableStateOf(false) }
+    var workspaces by remember { mutableStateOf(false) }
+    var computadores by remember { mutableStateOf(false) }
+    val pc = estado.mandatario
+    Column(Modifier.fillMaxHeight().padding(horizontal = margem).testTag("gaveta_contexto")) {
+        Row(Modifier.fillMaxWidth().clickable { workspaces = true }.padding(vertical = 16.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Box(Modifier.size(40.dp).background(cores.primary, CircleShape), Alignment.Center) {
+                Text(nome.take(1).uppercase(), style = tipos.titleMedium, color = cores.onPrimary)
             }
-            Spacer(Modifier.height(12.dp))
-            if (aoVerTela != null) {
-                Linha(
-                    Icons.Outlined.DesktopWindows,
-                    "Ver tela",
-                    pcConectadoNome,
-                    destaque = false,
-                    modifier = Modifier.testTag("btn_gaveta_ver_tela"),
-                    aoTocar = aoVerTela,
-                )
-                Spacer(Modifier.height(6.dp))
-            }
-            if (workspaces.isNotEmpty()) {
-                SeletorWorkspace(workspaces, workspaceAtivo, trocarWorkspace)
-                Spacer(Modifier.height(12.dp))
-            }
-            OutlinedTextField(
-                busca,
-                { busca = it },
-                Modifier.fillMaxWidth().testTag("campo_busca_gaveta"),
-                singleLine = true,
-                shape = formas.medium,
-                leadingIcon = { Icon(Icons.Outlined.Search, null) },
-                placeholder = { Text("Buscar no workspace") },
-            )
-            Secao("Precisando de você agora", atencao.size)
-            if (atencao.isEmpty())
-                Text("Nenhuma pendência", color = cores.textSecondary, style = tipos.bodyMedium)
+            Text(nome, Modifier.weight(1f), style = tipos.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Icon(Icons.Outlined.ExpandMore, "Trocar Workspace")
         }
-        items(atencao.sortedBy { it.tipo.ordinal }) { p ->
-            Linha(
-                when (p.tipo) {
-                    TipoPendencia.PERMISSAO -> Icons.Outlined.Shield
-                    TipoPendencia.PERGUNTA -> Icons.AutoMirrored.Outlined.HelpOutline
-                    TipoPendencia.AJUDA -> Icons.Outlined.Forum
-                },
-                p.titulo,
-                conversas.find { it.id == p.destino }?.titulo ?: "#${p.destino}",
-                true,
-            ) {
-                atender(p)
+        HorizontalDivider()
+        LazyColumn(Modifier.weight(1f)) {
+            item { Secao("Bancadas abertas") }
+            items(abertas) { mesa ->
+                LinhaBancada(mesa, destino == Destino.BANCADA && ativa == mesa.chave, selecionarMesa)
             }
-        }
-        if (mesas.isNotEmpty()) {
-            item { Secao("Bancadas", mesasFiltradas.size) }
-            if (mesasFiltradas.isEmpty()) {
+            if (guardadas.isNotEmpty()) {
                 item {
-                    Text(
-                        "Nenhuma bancada encontrada",
-                        color = cores.textSecondary,
-                        style = tipos.bodyMedium,
-                    )
+                    Linha(if (expandir) Icons.Outlined.ExpandMore else Icons.Outlined.ChevronRight,
+                        "Guardadas (${guardadas.size})") { expandir = !expandir }
+                }
+                if (expandir) items(guardadas) { mesa ->
+                    LinhaBancada(mesa, destino == Destino.BANCADA && ativa == mesa.chave, selecionarMesa)
                 }
             }
-            items(mesasFiltradas, key = { "mesa_${it.chave}" }) { mesa ->
-                val selecionada = mesa.chave == mesaAtiva
-                val modLinha =
-                    Modifier.testTag("mesa_${mesa.chave}")
-                        .then(
-                            if (selecionada)
-                                Modifier.clip(formas.small)
-                                    .background(cores.surfaceInset)
-                                    .border(1.dp, cores.link.copy(alpha = 0.45f), formas.small)
-                            else Modifier
-                        )
-                Linha(
-                    icone =
-                        if (mesa.documentoCodigo != null) Icons.Outlined.Description
-                        else Icons.Outlined.SpaceDashboard,
-                    titulo = mesa.titulo,
-                    detalhe = detalheDaMesa(mesa),
-                    destaque = selecionada,
-                    modifier = modLinha,
-                    fim = {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            if (mesa.conversasAtivas > 0) {
-                                Box(
-                                    Modifier.size(8.dp)
-                                        .clip(CircleShape)
-                                        .background(cores.sobreSucesso)
-                                        .testTag("mesa_ativa_indicador_${mesa.chave}")
-                                )
-                            }
-                            if (mesa.pendencias > 0) {
-                                Badge(
-                                    containerColor = cores.primary,
-                                    contentColor = cores.onPrimary,
-                                ) {
-                                    Text("${mesa.pendencias}")
-                                }
+            item { Secao("Workspace") }
+            items(listOf(Destino.DOCUMENTOS, Destino.CONVERSAS, Destino.SWARM)) { tela ->
+                val icone = when (tela) {
+                    Destino.CONVERSAS -> Icons.Outlined.ChatBubbleOutline
+                    Destino.SWARM -> Icons.Outlined.Hive
+                    else -> Icons.Outlined.Description
+                }
+                Linha(icone, tela.titulo, destaque = destino == tela, fim = {
+                    val novas = canais.sumOf { it.novas }
+                    if (tela == Destino.SWARM && novas > 0) Badge(containerColor = cores.primary,
+                        contentColor = cores.onPrimary) { Text("$novas") }
+                }) { escolher(tela) }
+            }
+        }
+        HorizontalDivider()
+        Row(Modifier.fillMaxWidth().padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.weight(1f).clickable { computadores = true }.height(48.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                PontoConexao(!estado.reconectando)
+                Text(pc.nome, Modifier.weight(1f, false), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Icon(Icons.Outlined.ChevronRight, "Computadores da Rede Pessoal")
+            }
+            OutlinedButton(aoVerTela, contentPadding = PaddingValues(horizontal = 12.dp)) {
+                Icon(Icons.Outlined.DesktopWindows, null, Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Ver tela")
+            }
+            IconButton(preferencias, Modifier.testTag("btn_preferencias")) {
+                Icon(Icons.Outlined.Settings, "Conexão e preferências")
+            }
+        }
+    }
+    if (workspaces || computadores) {
+        ModalBottomSheet(onDismissRequest = { workspaces = false; computadores = false },
+            containerColor = cores.surfaceRaised) {
+            LazyColumn(contentPadding = PaddingValues(margem)) {
+                item { Text(if (workspaces) "Workspaces" else "Computadores da Rede Pessoal", style = tipos.titleLarge) }
+                if (workspaces) {
+                    items(ids) { id ->
+                        Linha(if (id == atual) Icons.Outlined.Check else Icons.Outlined.Folder,
+                            rotuloWorkspace(id, ids, detalhes), destaque = id == atual) {
+                            workspaces = false
+                            trocarWorkspace(id)
+                        }
+                    }
+                } else {
+                    items(pares.ifEmpty { listOf(ParRede(pc.deviceId, pc.nome, emptyList(), !estado.reconectando, ids, true)) }) { par ->
+                        val online = if (par.atual) !estado.reconectando else par.online
+                        Linha(Icons.Outlined.Computer, par.nome,
+                            if (!online) "Offline" else if (par.atual) "Online · conectado" else "Online",
+                            fim = { PontoConexao(online) }) {
+                            if (online && !par.atual) {
+                                computadores = false
+                                conectar(par.deviceId)
                             }
                         }
-                    },
-                ) {
-                    selecionarMesa(mesa.chave)
-                }
-            }
-        } else {
-            // Fallback gracioso para servidores antigos que ainda não enviam `mesas`:
-            val ativas =
-                filtradas
-                    .filter { it.ativa }
-                    .sortedWith(
-                        compareByDescending<ConversaResumo> { c ->
-                                pendencias.any { it.destino == c.id }
-                            }
-                            .thenByDescending { it.emAndamento }
-                    )
-            item { Secao("Conversas ativas", ativas.size) }
-            if (ativas.isEmpty())
-                item {
-                    Text(
-                        "Nenhuma conversa ativa no PC",
-                        color = cores.textSecondary,
-                        style = tipos.bodyMedium,
-                    )
-                }
-            items(ativas, key = { "ativa_${it.id}" }) { c ->
-                val esperando = pendencias.any { it.destino == c.id }
-                Linha(
-                    if (c.id == atual) Icons.Outlined.RadioButtonChecked
-                    else Icons.Outlined.ChatBubbleOutline,
-                    c.titulo,
-                    detalheDaConversa(c, esperando),
-                    destaque = c.id == atual,
-                    marca =
-                        c.agente?.let { ag ->
-                            {
-                                Box(
-                                    Modifier.size(22.dp)
-                                        .then(
-                                            if (c.id == atual)
-                                                Modifier.border(1.5.dp, cores.link, CircleShape)
-                                            else Modifier
-                                        ),
-                                    Alignment.Center,
-                                ) {
-                                    IconeAgente(ag, tamanho = 18.dp)
-                                }
-                            }
-                        },
-                    fim = {
-                        if (c.emAndamento)
-                            CircularProgressIndicator(
-                                Modifier.size(16.dp).testTag("indicador_respondendo"),
-                                strokeWidth = 2.dp,
-                                color = cores.link,
-                            )
-                    },
-                ) {
-                    abrir(c.id)
-                }
-            }
-            // Recentes só existe quando há conversa fechada no PC (não ativa).
-            val recentes = filtradas.filter { !it.ativa }
-            if (recentes.isNotEmpty()) {
-                item { Secao("Recentes", recentes.size) }
-                items(
-                    if (busca.isNotBlank()) recentes else recentes.take(LIMITE_RECENTES),
-                    key = { "recente_${it.id}" },
-                ) { c ->
-                    Linha(
-                        if (c.id == atual) Icons.Outlined.RadioButtonChecked
-                        else Icons.Outlined.ChatBubbleOutline,
-                        c.titulo,
-                        c.agente?.let(NomeAgente::formatar),
-                        destaque = c.id == atual,
-                    ) {
-                        abrir(c.id)
-                    }
-                }
-            }
-        }
-        item {
-            TextButton({ outros = true }) { Text("Outros documentos…") }
-            Secao("Swarm")
-            listOf(false, true).forEach { direta ->
-                val titulo = if (direta) "Conversas diretas" else "Canais"
-                val grupo = canais.filter { it.direta == direta }
-                if (titulo.contains(busca, true) || grupo.any { it.nome.contains(busca, true) }) {
-                    val totalNovas = grupo.sumOf { it.novas }
-                    Linha(
-                        if (direta) Icons.Outlined.AlternateEmail else Icons.Outlined.Tag,
-                        titulo,
-                        fim = {
-                            if (totalNovas > 0) Text(totalNovas.toString(), color = cores.link)
-                        },
-                    ) {
-                        swarm(if (direta) "diretas" else "canais")
                     }
                 }
             }
         }
     }
-    if (outros)
-        BuscaDocumentos(conversas, { outros = false }) {
-            outros = false
-            abrir(it)
-        }
 }
 
-private const val LIMITE_RECENTES = 10
-
-/** Troca de Workspace com um toque: uma pastilha por Workspace liberado pelo PC. */
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun SeletorWorkspace(workspaces: List<String>, ativo: String?, trocar: (String) -> Unit) {
-    Column(Modifier.testTag("seletor_workspace"), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Text("Workspaces", style = tipos.labelMedium, color = cores.textSecondary)
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            workspaces.forEach { id ->
-                FilterChip(
-                    selected = id == ativo,
-                    onClick = { if (id != ativo) trocar(id) },
-                    label = { Text(rotuloWorkspace(id, workspaces)) },
-                    modifier = Modifier.testTag("chip_workspace_$id"),
-                )
-            }
-        }
-    }
-}
-
-/** Subtítulo da conversa ativa: `Antigravity · respondendo` / `· aguardando você` / `· ativa`. */
-internal fun detalheDaConversa(c: ConversaResumo, esperando: Boolean): String =
-    listOfNotNull(
-            c.agente?.let(NomeAgente::formatar),
-            when {
-                c.emAndamento -> "respondendo"
-                esperando -> "aguardando você"
-                else -> "ativa"
-            },
-        )
-        .joinToString(" · ")
-
-/** Subtítulo da Bancada: `#4bbbee3 · Horizonte · 2 chats · 1 bash` ou `ativa`. */
-internal fun detalheDaMesa(m: MesaResumo): String {
-    val partes = mutableListOf<String>()
-    m.documentoTipo?.takeIf { it.isNotBlank() }?.let(partes::add)
-    m.documentoCodigo?.takeIf { it.isNotBlank() }?.let { partes.add("#$it") }
-    if (m.totalConversas > 0) {
-        partes.add(if (m.totalConversas == 1) "1 chat" else "${m.totalConversas} chats")
-    }
-    if (m.terminaisAtivos > 0) {
-        partes.add(if (m.terminaisAtivos == 1) "1 bash" else "${m.terminaisAtivos} bash")
-    }
-    if (partes.isEmpty() && (m.conversasAtivas > 0 || m.aberta)) {
-        partes.add("ativa")
-    }
-    return partes.joinToString(" · ")
+private fun LinhaBancada(mesa: MesaResumo, atual: Boolean, selecionar: (String) -> Unit) {
+    Linha(if (mesa.chave == "geral") Icons.Outlined.Home else Icons.Outlined.Dashboard,
+        mesa.titulo, destaque = atual, maxLinhas = 1,
+        modifier = if (atual) Modifier.background(cores.primary.copy(alpha = .12f), formas.small) else Modifier,
+        fim = { Text("${mesa.abas.size}", style = tipos.labelLarge, color = cores.textSecondary) },
+    ) { selecionar(mesa.chave) }
 }

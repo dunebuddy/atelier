@@ -14481,6 +14481,7 @@ impl RedeGerente {
             m @ (MensagemRpc::CompanionHello { .. }
             | MensagemRpc::CompanionMesasListarReq { .. }
             | MensagemRpc::CompanionDocumentoLerReq { .. }
+            | MensagemRpc::CompanionDocumentosListarReq(_)
             | MensagemRpc::CompanionTerminalListarReq { .. }
             | MensagemRpc::CompanionTerminalAbrirReq { .. }
             | MensagemRpc::CompanionTerminalEscreverReq { .. }
@@ -14503,6 +14504,7 @@ impl RedeGerente {
             | MensagemRpc::CompanionEstadoRede { .. }
             | MensagemRpc::CompanionMesasListarResp { .. }
             | MensagemRpc::CompanionDocumentoLerResp { .. }
+            | MensagemRpc::CompanionDocumentosListarResp(_)
             | MensagemRpc::CompanionTerminalListarResp { .. }
             | MensagemRpc::CompanionTerminalAbrirResp { .. }
             | MensagemRpc::CompanionTerminalEscreverResp { .. }

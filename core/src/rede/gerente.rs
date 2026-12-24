@@ -1954,6 +1954,46 @@ impl RedeGerente {
         }
     }
 
+    /// Par `(segurança, estado_ui)` de gerações; muda sempre que autorizações/estado são invalidados.
+    fn geracao_estado_companion(&self) -> (u64, u64) {
+        (
+            self.geracao_cache_seguranca.load(Ordering::SeqCst),
+            self.geracao_estado_ui.load(Ordering::SeqCst),
+        )
+    }
+
+    /// Como `cancelar_recursos_companion_se`, mas só age se a geração ainda é a do snapshot que
+    /// originou `revogado` (evita abortar assinaturas recém-criadas com uma lista obsoleta).
+    /// Devolve `false` (sem cancelar o restante) quando a geração mudou.
+    fn cancelar_recursos_companion_se_geracao_igual(
+        &self,
+        par_pub: &[u8; 32],
+        geracao_esperada: (u64, u64),
+        revogado: impl Fn(&str) -> bool,
+    ) -> bool {
+        {
+            let mut mapa = self
+                .assinaturas_rpc
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if self.geracao_estado_companion() != geracao_esperada {
+                return false;
+            }
+            mapa.retain(|(pk, wid, _), (_, tarefa)| {
+                if pk == par_pub && revogado(wid) {
+                    tarefa.abort();
+                    return false;
+                }
+                true
+            });
+        }
+        if self.geracao_estado_companion() != geracao_esperada {
+            return false;
+        }
+        self.companion.cancelar_recursos_workspace_se(par_pub, &revogado);
+        true
+    }
+
     fn cancelar_recursos_companion_se(&self, par_pub: &[u8; 32], revogado: impl Fn(&str) -> bool) {
         self.assinaturas_rpc
             .lock()
@@ -3353,6 +3393,7 @@ impl RedeGerente {
 
             workspace::salvar_em(&self.caminho_config(), &cfg)
                 .map_err(|e| ErroRede::Io(e.to_string()))?;
+            self.invalidar_cache_estado();
 
             let ativa = cfg.preferencias.rede.estado == "ativa";
             (cfg.preferencias.rede.clone(), ativa && mudou_transporte)
@@ -8638,21 +8679,36 @@ impl RedeGerente {
         for (pk, tx) in self.conexoes_urgentes_companions() {
             let g = Arc::clone(self);
             let Ok(Ok(msg)) = tokio::task::spawn_blocking(move || {
+                let geracao_antes = g.geracao_estado_companion();
                 let msg = g.montar_estado_rede_companion_sync(pk)?;
-                if let MensagemRpc::CompanionEstadoRede { workspaces_autorizados, .. } = &msg {
-                    g.cancelar_recursos_companion_se(&pk, |wid| {
-                        !workspaces_autorizados.iter().any(|id| id == wid)
-                    });
+                if g.geracao_estado_companion() != geracao_antes {
+                    g.estado_rede_notify.notify_one();
+                    return Ok(None);
                 }
-                Ok::<_, companion_rpc::ErroCompanion>(msg)
+                if let MensagemRpc::CompanionEstadoRede { workspaces_autorizados, .. } = &msg
+                    && !g.cancelar_recursos_companion_se_geracao_igual(&pk, geracao_antes, |wid| {
+                        !workspaces_autorizados.iter().any(|id| id == wid)
+                    })
+                {
+                    g.estado_rede_notify.notify_one();
+                    return Ok(None);
+                }
+                Ok::<_, companion_rpc::ErroCompanion>(Some((msg, geracao_antes)))
             })
             .await
             else {
                 continue;
             };
+            let Some((msg, geracao_antes)) = msg else {
+                continue;
+            };
             let Ok(bytes) = serde_json::to_vec(&msg) else {
                 continue;
             };
+            if self.geracao_estado_companion() != geracao_antes {
+                self.estado_rede_notify.notify_one();
+                continue;
+            }
             if !self.companion.registrar_estado_rede_enviado(pk, &bytes) {
                 continue;
             }
@@ -20378,6 +20434,62 @@ mod testes {
                 panic!("com rede pausada deveria retornar 202 rede_inativa");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn cancelar_recursos_companion_se_geracao_igual_respeita_geracao() {
+        let tmp = PastaTemp::nova("companion-geracao-igual");
+        let (tx, _rx) = broadcast::channel(32);
+        let gerente = RedeGerente::novo(
+            tmp.0.clone(),
+            Arc::new(ChaveiroMemoria::novo()),
+            Arc::new(RwLock::new(Config::default())),
+            tx,
+        );
+        let par = [0x11u8; 32];
+        let inserir = |wid: &str, tid: &str| {
+            let jh = tokio::spawn(std::future::pending::<()>());
+            gerente.assinaturas_rpc.lock().unwrap().insert(
+                (par, wid.to_string(), AlvoAssinaturaRpc::Terminal(tid.to_string())),
+                (1, jh.abort_handle()),
+            );
+            jh
+        };
+
+        // Geração igual: aborta só a do workspace revogado.
+        let revogada = inserir("ws-revogado", "t1");
+        let mantida = inserir("ws-ok", "t2");
+        let g0 = gerente.geracao_estado_companion();
+        assert!(gerente.cancelar_recursos_companion_se_geracao_igual(&par, g0, |w| w == "ws-revogado"));
+        assert!(revogada.await.unwrap_err().is_cancelled());
+        assert_eq!(gerente.assinaturas_rpc.lock().unwrap().len(), 1);
+        assert!(!mantida.is_finished());
+
+        // Geração avançou (segurança ou estado): nada é abortado.
+        for seguranca in [true, false] {
+            let nova = inserir("ws-revogado", "t3");
+            let g = gerente.geracao_estado_companion();
+            if seguranca {
+                gerente.invalidar_cache_seguranca_carga();
+            } else {
+                gerente.invalidar_cache_estado();
+            }
+            assert!(!gerente.cancelar_recursos_companion_se_geracao_igual(&par, g, |w| w == "ws-revogado"));
+            tokio::task::yield_now().await;
+            assert!(!nova.is_finished(), "assinatura recém-criada não pode ser abortada");
+            assert!(gerente.assinaturas_rpc.lock().unwrap().contains_key(&(
+                par,
+                "ws-revogado".to_string(),
+                AlvoAssinaturaRpc::Terminal("t3".into())
+            )));
+            nova.abort();
+            gerente.assinaturas_rpc.lock().unwrap().remove(&(
+                par,
+                "ws-revogado".to_string(),
+                AlvoAssinaturaRpc::Terminal("t3".into()),
+            ));
+        }
+        mantida.abort();
     }
 
     #[tokio::test]

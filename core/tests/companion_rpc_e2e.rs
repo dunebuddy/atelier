@@ -3538,7 +3538,12 @@ async fn assinar_terminal(cli: &mut Cli, bid: &str, tid: &str) -> Value {
     .await;
     cli.esperar(
         Duration::from_secs(5),
-        |v| v["tipo"] == "companion_terminal_saida" && v["terminal_id"] == tid,
+        |v| {
+            if v["tipo"] == "erro_controle" {
+                panic!("erro ao assinar terminal {tid}: {v}");
+            }
+            v["tipo"] == "companion_terminal_saida" && v["terminal_id"] == tid
+        },
         "histórico inicial do PTY",
     )
     .await

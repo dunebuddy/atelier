@@ -7,6 +7,7 @@ import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
@@ -20,6 +21,7 @@ import br.com.atelier.companion.model.TipoPendencia
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.FileInputStream
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.RuleChain
@@ -73,6 +75,10 @@ class CompanionFluxosTest {
 
         composeRule.onNodeWithTag("tela_conversa_host").assertIsDisplayed()
         composeRule.onNodeWithTag("faixa_abas").assertIsDisplayed()
+        // A faixa fica no topo (abaixo da Top Bar), acima do conteúdo e do compositor.
+        val faixa = composeRule.onNodeWithTag("faixa_abas").getUnclippedBoundsInRoot()
+        val ferramentas = composeRule.onNodeWithTag("btn_ferramentas").getUnclippedBoundsInRoot()
+        assertTrue("faixa de abas deve ficar acima do compositor", faixa.bottom < ferramentas.top)
         composeRule.onNodeWithTag("btn_abas_bancada").assertIsDisplayed()
         composeRule.onNodeWithTag("btn_ferramentas").assertIsDisplayed()
         composeRule

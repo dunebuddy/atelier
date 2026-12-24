@@ -34,7 +34,6 @@ fun FaixaAbas(mesa: MesaResumo, ativa: AbaMesa?, selecionar: (AbaMesa) -> Unit, 
         }
         if (indice >= 0 && !visivel) lista.scrollToItem(indice)
     }
-    HorizontalDivider(color = cores.outline)
     Row(Modifier.fillMaxWidth().background(cores.frame).testTag("faixa_abas"),
         verticalAlignment = Alignment.CenterVertically) {
         LazyRow(Modifier.weight(1f), state = lista, contentPadding = PaddingValues(4.dp),
@@ -63,6 +62,7 @@ fun FaixaAbas(mesa: MesaResumo, ativa: AbaMesa?, selecionar: (AbaMesa) -> Unit, 
             Text("▣ ${mesa.abas.size}")
         }
     }
+    HorizontalDivider(color = cores.outline)
     if (todas) ModalBottomSheet(onDismissRequest = { todas = false }, containerColor = cores.surfaceRaised) {
         LazyColumn(Modifier.testTag("folha_abas_bancada"), contentPadding = PaddingValues(margem)) {
             item { Text("Abas de ${mesa.titulo}", style = tipos.titleLarge) }

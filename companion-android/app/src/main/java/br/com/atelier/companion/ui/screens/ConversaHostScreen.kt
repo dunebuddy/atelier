@@ -177,6 +177,9 @@ private fun NavegacaoCompanion(sessao: Sessao, estado: EstadoConexao, workspace:
             val seta = leitor || canal.isNotEmpty()
             AtelierTopBar(titulo, nome, pc.nome, !estado.reconectando, pendencias.size, seta,
                 { if (seta) voltar() else escopo.launch { gaveta.open() } }, { atencao = true }, acoes)
+            if (destino == Destino.BANCADA && mesa != null) {
+                FaixaAbas(mesa, aba, { selecoes = selecoes + (mesa.chave to it.identidade) }) { adicionar = true }
+            }
             if (destino == Destino.BANCADA && mesa != null) AvisoFoto(mesa)
             Box(Modifier.weight(1f)) {
                 when {
@@ -235,9 +238,6 @@ private fun NavegacaoCompanion(sessao: Sessao, estado: EstadoConexao, workspace:
                         }
                     }
                 }
-            }
-            if (destino == Destino.BANCADA && mesa != null) {
-                FaixaAbas(mesa, aba, { selecoes = selecoes + (mesa.chave to it.identidade) }) { adicionar = true }
             }
         }
     }

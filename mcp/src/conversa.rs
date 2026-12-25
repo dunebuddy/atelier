@@ -12,8 +12,8 @@ const MANUAL: &str = include_str!("componentes.md");
 const INSTRUCOES: &str = "Ferramentas da conversa do atelier em que você está (o chat que o Paulo vê). `plano`: a lista de \
 tarefas ao lado do chat. `mostrar`: desenha componentes ricos no chat (gráficos, tabelas, formulários, cartões) a partir de \
 um programa OpenUI Lang; use para números, comparações, passo a passo e formulários, sem esperar o pedido; leia `como_mostrar` uma vez antes do primeiro uso. `perguntar`: pergunta com opções (várias de uma vez em `perguntas`); o chat desenha na ordem em que chega, então escreva o contexto antes de chamar (nunca depois) e, ao retornar, encerre o turno escrevendo apenas `[nada a dizer]` (a tela oculta esse texto sozinha depois do cartão da pergunta; turno com saída vazia dá erro no Antigravity/Gemini); a resposta \
-chega como a próxima mensagem. `dispensar_pergunta`: recolhe uma pergunta sua ainda aberta que a mensagem do Paulo já respondeu ou tornou irrelevante (só depois de uma nova mensagem dele). `conversas`, `ler_conversa`, `buscar_conversas`: as outras conversas da árvore desta bancada (`todas: true`: as do workspace inteiro). `modelos`, `despachar`, `tarefas`, `parar_tarefa`, `entregar_tarefa`, `avaliar_tarefa`: só no modo Orquestrar, para passar \
-tarefas a outros modelos; `esperando`, também só nele, mostra ao Paulo o que você aguarda de fora. `chat`, `falar`: o Swarm — os outros agentes do atelier, cada um na conversa dele, com endereço `workspace/número` (o que `chat` mostra, nunca o nome). \
+chega como a próxima mensagem. `dispensar_pergunta`: recolhe uma pergunta sua ainda aberta que a mensagem do Paulo já respondeu ou tornou irrelevante (só depois de uma nova mensagem dele). `sugerir_assunto`: sugere dividir a conversa em um novo assunto quando houver mudança clara de frente independente (não interrompe o turno). `conversas`, `ler_conversa` (aceita `assunto` e `listar_assuntos`), `buscar_conversas`: as outras conversas da árvore desta bancada (`todas: true`: as do workspace inteiro). `esperando`: funciona em qualquer conversa-raiz (não só no modo Orquestrar) para registrar o que você aguarda de fora (espera manual, vigia automático de GitHub Actions ou timer/acordar com `acordar_em_seg`/`acordar_em_min` para o atelier acordar esta conversa sozinho depois). `modelos`, `despachar`, `tarefas`, `parar_tarefa`, `entregar_tarefa`, `avaliar_tarefa`: só no modo Orquestrar, para passar \
+tarefas a outros modelos. `chat`, `falar`: o Swarm — os outros agentes do atelier, cada um na conversa dele, com endereço `workspace/número` (o que `chat` mostra, nunca o nome). \
 WORKSPACE e BANCADA: workspace é o contêiner de fora (banco/projeto); bancada é a mesa de abas de dentro, onde esta conversa está. \
 Nota de vocabulário (v0.8.0): Workspace (contêiner/banco/pasta) e Bancada (mesa interna de abas/documento) foram invertidos em relação à v0.7.x; notas, documentos e históricos anteriores podem usar os nomes antigos.";
 
@@ -85,18 +85,29 @@ fn ferramentas() -> Value {
             }, "required": ["evento"] }
         },
         {
+            "name": "sugerir_assunto",
+            "description": "Sugere ao Paulo dividir a conversa em um novo assunto (sessão limpa) quando houver mudança clara de frente ou tema independente. Não interrompe o turno atual nem abre sessão nova sozinho: o Paulo decide na tela se aceita ou continua junto. Nunca sugira para correções, dúvidas pontuais ou assuntos já recusados.",
+            "inputSchema": { "type": "object", "properties": {
+                "conversa": conversa,
+                "nome": { "type": "string", "description": "nome curto e claro do novo assunto (até 80 caracteres)" },
+                "motivo": { "type": "string", "description": "opcional: frase curta explicando por que faz sentido separar" }
+            }, "required": ["nome"] }
+        },
+        {
             "name": "conversas",
             "description": "As conversas da árvore desta bancada (o documento, o pai, os filhos, os irmãos), com título, agente, documento e data. `todas: true`: as do workspace inteiro.",
             "inputSchema": { "type": "object", "properties": { "conversa": conversa, "todas": { "type": "boolean" }, "arquivadas": { "type": "boolean" } } }
         },
         {
             "name": "ler_conversa",
-            "description": "Lê uma conversa em markdown (mensagens do Paulo e dos agentes, ferramentas em uma linha). Longa: vem em partes; chame de novo com `desde`.",
+            "description": "Lê uma conversa em markdown (mensagens do Paulo e dos agentes, ferramentas em uma linha). Longa: vem em partes; chame de novo com `desde`. Em conversas divididas por assunto, passe `listar_assuntos: true` para listar os assuntos ou `assunto` (número 1-based ou nome/trecho) para ler apenas aquele assunto.",
             "inputSchema": { "type": "object", "properties": {
                 "conversa": conversa,
                 "id": { "type": "integer", "description": "a conversa a ler (sem: esta)" },
                 "desde": { "type": "integer" },
-                "max": { "type": "integer", "description": "caracteres por parte (padrão 60000)" }
+                "max": { "type": "integer", "description": "caracteres por parte (padrão 60000)" },
+                "assunto": { "oneOf": [{ "type": "string" }, { "type": "integer" }], "description": "opcional: número 1-based ou nome/trecho do assunto a ler" },
+                "listar_assuntos": { "type": "boolean", "description": "se true, devolve a lista de assuntos desta conversa em vez da transcrição" }
             } }
         },
         {
@@ -147,14 +158,20 @@ fn ferramentas() -> Value {
         },
         {
             "name": "esperando",
-            "description": "Só no modo Orquestrar: mostra ao Paulo, no card Orquestração, o que você está esperando de fora (um build no GitHub, os instaladores de uma versão, um comando demorado em segundo plano). Para registrar: `o_que` (e `link`, `tipico_min` se souber); volta um id. Links de runs do GitHub Actions (`https://github.com/<owner>/<repo>/actions/runs/<id>`) são vigiados automaticamente pelo atelier em segundo plano: a tela mostra o progresso ao vivo e o orquestrador é acordado sozinho quando o run terminar (não rode `gh run watch` nem crie worker vigia). Para outros links, a espera segue manual: quando souber o resultado, encerre com `id` e `fim`. Sem o fim, vira \"sem notícia\" em 2 h (no dobro do tempo típico, se for mais) e sai.",
+            "description": "Funciona em qualquer conversa-raiz (não só no modo Orquestrar): registra o que você está esperando de fora — um build no GitHub, um comando demorado ou um timer agendado para o atelier acordar esta conversa sozinho depois. Para registrar (`acao: \"registrar\"` ou omitido): informe `o_que` (e opcionalmente `link`, `tipico_min`, ou um timer com `acordar_em_seg` entre 10 e 86400 ou `acordar_em_min`, `mensagem`, `repetir_cada_min` >= 1, `max_vezes` 1..=12). Com timer ou com link de run do GitHub Actions (`https://github.com/<owner>/<repo>/actions/runs/<id>`), pode encerrar o turno: o atelier acorda esta conversa automaticamente quando vencer/concluir. Para encerrar manualmente (`acao: \"encerrar\"` ou omitido): informe `id` e `fim` (`ok`, `falhou` ou `cancelado`). Para cancelar um timer ou espera aberta: `acao: \"cancelar\"` com `id`.",
             "inputSchema": { "type": "object", "properties": {
                 "conversa": conversa,
-                "o_que": { "type": "string", "description": "registrar: o que se espera, numa frase curta" },
+                "acao": { "type": "string", "enum": ["registrar", "encerrar", "cancelar"], "description": "opcional: \"registrar\" (padrão sem id), \"encerrar\" (com id e fim) ou \"cancelar\" (com id)" },
+                "o_que": { "type": "string", "description": "registrar: o que se espera ou motivo do timer, numa frase curta" },
                 "link": { "type": "string", "description": "registrar: endereço http(s) para acompanhar" },
                 "tipico_min": { "type": "integer", "description": "registrar: quantos minutos costuma levar" },
-                "id": { "type": "integer", "description": "encerrar: o número que voltou ao registrar" },
-                "fim": { "type": "string", "enum": ["ok", "falhou"], "description": "encerrar: o resultado" }
+                "acordar_em_seg": { "type": "integer", "minimum": 10, "maximum": 86400, "description": "timer: daqui a quantos segundos acordar esta conversa (10..=86400; não combine com acordar_em_min)" },
+                "acordar_em_min": { "type": "number", "description": "timer: daqui a quantos minutos acordar esta conversa (entre 10/60 e 1440; não combine com acordar_em_seg)" },
+                "mensagem": { "type": "string", "description": "timer: recado que o atelier devolve a você quando o timer disparar (padrão: o_que)" },
+                "repetir_cada_min": { "type": "number", "minimum": 1, "description": "timer recorrente: intervalo em minutos entre disparos (>= 1)" },
+                "max_vezes": { "type": "integer", "minimum": 1, "maximum": 12, "description": "timer recorrente: número máximo de disparos (1..=12)" },
+                "id": { "type": "integer", "description": "encerrar/cancelar: o número que voltou ao registrar" },
+                "fim": { "type": "string", "enum": ["ok", "falhou", "cancelado"], "description": "encerrar: o resultado" }
             } }
         },
         {
@@ -324,5 +341,27 @@ mod testes {
         assert_eq!(de_quem(2, &json!({ "conversa": 11 })), 2, "11 é o canal, ou a conversa de outro");
         assert_eq!(de_quem(2, &json!({})), 2);
         assert_eq!(de_quem(0, &json!({ "conversa": 3 })), 3);
+    }
+
+    #[test]
+    fn esperando_sugerir_assunto_e_ler_conversa_publicam_novos_esquemas() {
+        let l = ferramentas();
+        let esp = tool(&l, "esperando");
+        let esp_desc = esp["description"].as_str().unwrap();
+        assert!(esp_desc.contains("qualquer conversa-raiz"), "{esp_desc}");
+        assert!(INSTRUCOES.contains("qualquer conversa-raiz"));
+        let props = &esp["inputSchema"]["properties"];
+        assert_eq!(props["acao"]["enum"], json!(["registrar", "encerrar", "cancelar"]));
+        for campo in ["acordar_em_seg", "acordar_em_min", "mensagem", "repetir_cada_min", "max_vezes", "o_que", "link", "tipico_min", "id", "fim"] {
+            assert!(props.get(campo).is_some(), "campo {campo} ausente em esperando");
+        }
+
+        let sug = tool(&l, "sugerir_assunto");
+        assert_eq!(sug["inputSchema"]["required"], json!(["nome"]));
+        assert!(sug["inputSchema"]["properties"].get("motivo").is_some());
+
+        let ler = tool(&l, "ler_conversa");
+        assert!(ler["inputSchema"]["properties"].get("assunto").is_some());
+        assert_eq!(ler["inputSchema"]["properties"]["listar_assuntos"]["type"], "boolean");
     }
 }

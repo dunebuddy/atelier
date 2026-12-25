@@ -61,6 +61,12 @@ jobs:
         run: bun scripts/teste-janela-eventos.mjs
       - name: Teste do streaming Markdown e coalescedor de Long Tasks
         run: bun scripts/teste-streaming-markdown.mjs
+      - name: Teste do renderizador Markdown
+        run: bun scripts/teste-markdown.mjs
+      - name: Teste da atenção de tela
+        run: bun scripts/teste-tela-atencao.mjs
+      - name: Teste do ditado
+        run: bun scripts/teste-ditado.mjs
       - run: node_modules/.bin/tsc --noEmit -p .
 
   # Há código que só existe no Windows e que o Linux nem lê: sem este job, o erro só aparece depois da tag, no

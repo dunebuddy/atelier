@@ -129,6 +129,7 @@ impl Estado {
             crate::conversa::avisar_sync_por(Arc::new(move |caminho: &str| {
                 r_cb.notificar_workspace_sujo(caminho);
             }));
+            crate::conversa::registrar_rede(r.clone());
             r
         };
         Ok(Arc::new(Estado {
@@ -272,6 +273,7 @@ impl Estado {
                 None => {
                     let c = Arc::new(Mutex::new(db::abrir(&workspace::banco_da(&cam_str))?));
                     outras.insert(chave, c.clone());
+                    crate::conversa::esperas::iniciar_scheduler_workspace(cam_str.to_string());
                     c
                 }
             }
@@ -392,6 +394,7 @@ fn com_no_workspace<T>(
                     None => {
                         let c = Arc::new(Mutex::new(db::abrir(&workspace::banco_da(&alvo.caminho))?));
                         outras.insert(chave, c.clone());
+                        crate::conversa::esperas::iniciar_scheduler_workspace(alvo.caminho.clone());
                         c
                     }
                 }
@@ -528,6 +531,9 @@ pub fn rotas(banco: Banco) -> Router {
         .route("/api/conversas/importaveis", get(crate::conversa::importaveis))
         .route("/api/conversas/importar", post(crate::conversa::importar))
         .route("/api/conversas/{id}", patch(crate::conversa::mudar).delete(crate::conversa::apagar))
+        .route("/api/conversas/{id}/aposentar/analise", get(crate::conversa::analisar_aposentar))
+        .route("/api/conversas/{id}/aposentar", post(crate::conversa::aposentar_rota))
+        .route("/api/conversas/{id}/restaurar", post(crate::conversa::restaurar_rota))
         .route("/api/conversas/{id}/markdown", get(crate::conversa::markdown))
         .route("/api/conversas/{id}/encerrar", post(crate::conversa::encerrar))
         .route("/api/conversas/{id}/aba-fechada", post(crate::conversa::aba_fechada))
@@ -626,7 +632,9 @@ pub fn rotas(banco: Banco) -> Router {
         .route("/api/telemetria/eventos", post(crate::telemetria::eventos));
 
     #[cfg(feature = "rede")]
-    let app = app.merge(crate::rede::api::rotas(banco.clone()));
+    let app = app
+        .merge(crate::rede::api::rotas(banco.clone()))
+        .merge(rotas_detector_tela(banco.clone()));
 
     app
         .layer(axum::middleware::from_fn(crate::telemetria::medir_rota))
@@ -737,6 +745,9 @@ async fn vigiar_banco(b: Banco) {
 }
 
 pub async fn servir(banco: Banco) {
+    if let Some(ws) = banco.workspace_ativo() {
+        crate::conversa::esperas::iniciar_scheduler_workspace(ws.caminho);
+    }
     tokio::spawn(manutencao(banco.clone()));
     tokio::spawn(vigiar_banco(banco.clone()));
     #[cfg(feature = "rede")]
@@ -785,7 +796,7 @@ async fn tamanho_workspace(State(b): State<Banco>) -> R {
     Ok(Json(json!({ "bytes": n })))
 }
 
-fn notificar_sync_workspace(b: &Banco) {
+pub(crate) fn notificar_sync_workspace(b: &Banco) {
     #[cfg(feature = "rede")]
     if let Some(banc) = b.workspace_ativo() {
         b.rede.notificar_workspace_sujo(&banc.caminho);
@@ -794,11 +805,69 @@ fn notificar_sync_workspace(b: &Banco) {
     let _ = b;
 }
 
-fn notificar_sync_caminho(b: &Banco, caminho: &str) {
+pub(crate) fn notificar_sync_caminho(b: &Banco, caminho: &str) {
     #[cfg(feature = "rede")]
     b.rede.notificar_workspace_sujo(caminho);
     #[cfg(not(feature = "rede"))]
     let _ = (b, caminho);
+}
+
+#[cfg(feature = "rede")]
+fn rotas_detector_tela(estado: Banco) -> Router<Banco> {
+    async fn exigir_token_detector(
+        State(b): State<Banco>,
+        req: axum::extract::Request,
+        next: axum::middleware::Next,
+    ) -> Response {
+        let recebido = req
+            .headers()
+            .get(crate::rede::api::HEADER_TOKEN_REDE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim);
+        let esperado = b.rede.token_sessao_janela();
+        let valido = recebido.is_some_and(|tok| {
+            crate::rede::transporte::igual_tempo_constante(tok.as_bytes(), esperado.as_bytes())
+        });
+        if !valido {
+            return crate::rede::api::ErroApiRede(crate::rede::tipos::ErroRede::NaoAutorizado(
+                "token de sessão da janela (x-atelier-rede-token) ausente ou inválido".into(),
+            ))
+            .into_response();
+        }
+        next.run(req).await
+    }
+
+    async fn obter_detector_tela(
+        State(b): State<Banco>,
+    ) -> Result<Json<crate::rede::tela_detector::ConfigDetectorTela>, crate::rede::api::ErroApiRede> {
+        let rede = Arc::clone(&b.rede);
+        let cfg = tokio::task::spawn_blocking(move || rede.config_detector_tela())
+            .await
+            .map_err(|e| crate::rede::tipos::ErroRede::Io(format!("falha ao ler detector de tela: {e}")))?;
+        Ok(Json(cfg))
+    }
+
+    async fn salvar_detector_tela(
+        State(b): State<Banco>,
+        Json(cfg): Json<crate::rede::tela_detector::ConfigDetectorTela>,
+    ) -> Result<Json<crate::rede::tela_detector::ConfigDetectorTela>, crate::rede::api::ErroApiRede> {
+        let rede = Arc::clone(&b.rede);
+        let salva = tokio::task::spawn_blocking(move || rede.salvar_config_detector_tela(cfg))
+            .await
+            .map_err(|e| crate::rede::tipos::ErroRede::Io(format!("falha ao salvar detector de tela: {e}")))?
+            .map_err(crate::rede::tipos::ErroRede::Invalido)?;
+        Ok(Json(salva))
+    }
+
+    Router::new()
+        .route(
+            "/api/rede/tela/detector",
+            get(obter_detector_tela).put(salvar_detector_tela),
+        )
+        .route_layer(axum::middleware::from_fn_with_state(
+            estado,
+            exigir_token_detector,
+        ))
 }
 
 fn notificar_sync_novo_workspace(b: &Banco, caminho: &str, banco_novo: bool) {
@@ -3008,6 +3077,7 @@ async fn criar_ou_abrir_workspace(b: &Banco, d: &Value, alocar: bool) -> R {
     })
     .await
     .map_err(|e| Erro::Invalido(format!("criar workspace: {e}")))??;
+    crate::conversa::esperas::iniciar_scheduler_workspace(nova.caminho.clone());
     if d.get("ativar").and_then(|v| v.as_bool()).unwrap_or(false) {
         ativar(b, &nova.caminho).await?;
     }
@@ -3058,6 +3128,7 @@ async fn ativar(b: &Banco, caminho: &str) -> db::Res<Workspace> {
     })
     .await
     .map_err(|e| Erro::Invalido(format!("abrir workspace: {e}")))??;
+    crate::conversa::esperas::iniciar_scheduler_workspace(alvo.caminho.clone());
     let _ = b.tela.send(json!({ "acao": "workspace_ativo", "caminho": alvo.caminho }).to_string());
     Ok(alvo)
 }
@@ -4171,6 +4242,158 @@ mod testes_rotas_v2 {
         }
 
         drop(ws);
+        servidor.abort();
+        let _ = servidor.await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn rotas_aposentar_conversa_ler_conversa_assunto_e_detector_tela() {
+        let dir = std::env::temp_dir().join(format!("atelier-api-wt8-{}", uuid::Uuid::new_v4()));
+        let principal = dir.join("principal").to_string_lossy().into_owned();
+        let mut cfg = Config::default();
+        cfg.acrescentar("Principal", &principal).unwrap();
+        cfg.ativa = Some(principal.clone());
+        let conn = db::abrir(&workspace::banco_da(&principal)).unwrap();
+
+        // Cria conversa com eventos em 2 assuntos + arquivo na pasta da conversa
+        let cid = crate::conversa::banco::criar(&conn, None, "claude", Some(&principal), "Conversa WT8", &json!({})).unwrap();
+        let cuuid = crate::conversa::banco::uuid_da_conversa(&conn, cid).unwrap();
+        crate::conversa::banco::gravar_evento(&conn, cid, 0, &json!({ "tipo": "usuario", "texto": "assunto um msg", "hora": "2026-12-25T10:00:00Z" })).unwrap();
+        crate::conversa::banco::gravar_evento(&conn, cid, 1, &json!({ "tipo": "texto", "agente": "claude", "texto": "resposta um", "hora": "2026-12-25T10:00:05Z" })).unwrap();
+        crate::conversa::banco::gravar_evento(&conn, cid, 2, &json!({ "tipo": "assunto", "nome": "Frente B", "hora": "2026-12-25T10:05:00Z", "desfeito": false })).unwrap();
+        crate::conversa::banco::gravar_evento(&conn, cid, 3, &json!({ "tipo": "usuario", "texto": "assunto dois msg", "hora": "2026-12-25T10:06:00Z" })).unwrap();
+
+        let pasta_conv = std::path::Path::new(&principal).join("conversas").join(&cuuid);
+        std::fs::create_dir_all(&pasta_conv).unwrap();
+        std::fs::write(pasta_conv.join("nota.txt"), b"conteudo importante").unwrap();
+
+        let cfg = Arc::new(std::sync::RwLock::new(cfg));
+        let tela = tokio::sync::broadcast::channel(16).0;
+        let rede = Arc::new(crate::rede::gerente::RedeGerente::novo(
+            dir.clone(),
+            Arc::new(crate::rede::chaveiro::ChaveiroMemoria::novo()),
+            cfg.clone(),
+            tokio::sync::broadcast::channel(16).0,
+        ));
+        let token = rede.token_sessao_janela().to_string();
+        let router = rotas(Estado::com_rede_para_teste(conn, cfg, tela, rede));
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let servidor = tokio::spawn(async move { axum::serve(socket, router).await.unwrap() });
+
+        // 1) ler_conversa com listar_assuntos e filtro por assunto
+        let (st, _, lista_as) = pedir(
+            addr,
+            "POST",
+            &format!("/api/conversas/{cid}/ferramenta"),
+            "",
+            json!({ "nome": "ler_conversa", "args": { "id": cid, "listar_assuntos": true } }),
+        )
+        .await;
+        assert_eq!(st, 200, "{lista_as}");
+        assert_eq!(lista_as["ok"], true);
+        assert_eq!(lista_as["resultado"]["assuntos"].as_array().unwrap().len(), 2);
+        assert_eq!(lista_as["resultado"]["assuntos"][1]["nome"], "Frente B");
+
+        let (st, _, ler_b) = pedir(
+            addr,
+            "POST",
+            &format!("/api/conversas/{cid}/ferramenta"),
+            "",
+            json!({ "nome": "ler_conversa", "args": { "id": cid, "assunto": "Frente B" } }),
+        )
+        .await;
+        assert_eq!(st, 200, "{ler_b}");
+        let txt_b = ler_b["resultado"].as_str().unwrap();
+        assert!(txt_b.contains("assunto dois msg"), "{txt_b}");
+        assert!(!txt_b.contains("assunto um msg"), "{txt_b}");
+
+        // 2) Rotas HTTP #76: /aposentar/analise -> /aposentar -> bloqueio WS -> /restaurar
+        let (st, _, analise) = pedir(addr, "GET", &format!("/api/conversas/{cid}/aposentar/analise"), "", Value::Null).await;
+        assert_eq!(st, 200, "{analise}");
+        assert_eq!(analise["total_eventos"], 4);
+        assert_eq!(analise["arquivos"], 1);
+
+        let (st, _, apos) = pedir(
+            addr,
+            "POST",
+            &format!("/api/conversas/{cid}/aposentar"),
+            "",
+            json!({ "descartar_saidas_ferramentas": false, "lixeira_arquivos": [] }),
+        )
+        .await;
+        assert_eq!(st, 200, "{apos}");
+        assert_eq!(apos["aposentada"], true);
+        let zip_rel = apos["zip"].as_str().unwrap();
+        assert!(std::path::Path::new(&principal).join(zip_rel).is_file());
+
+        // Abertura de WS em conversa aposentada retorna 400 orientando restaurar (sem travar)
+        let mut req_ws = format!("ws://{addr}/api/conversas/{cid}/ws").into_client_request().unwrap();
+        req_ws.headers_mut().insert("host", "127.0.0.1".parse().unwrap());
+        req_ws.headers_mut().insert("origin", "http://localhost:1420".parse().unwrap());
+        let err_ws = tokio_tungstenite::connect_async(req_ws).await.expect_err("WS em conversa aposentada deve falhar");
+        match err_ws {
+            tokio_tungstenite::tungstenite::Error::Http(resp) => {
+                assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+                let corpo = String::from_utf8_lossy(resp.body().as_deref().unwrap_or_default()).to_string();
+                assert!(corpo.contains("restaure"), "{corpo}");
+            }
+            outro => panic!("esperava HTTP 400 no WS da conversa aposentada, veio: {outro:?}"),
+        }
+
+        // Restaurar conversa traz eventos e arquivo de volta
+        let (st, _, rest) = pedir(addr, "POST", &format!("/api/conversas/{cid}/restaurar"), "", Value::Null).await;
+        assert_eq!(st, 200, "{rest}");
+        assert_eq!(rest["restaurada"], true);
+        assert_eq!(rest["total_eventos"], 4);
+        assert!(pasta_conv.join("nota.txt").is_file());
+
+        // 3) Rotas HTTP #150 Detector: exigem x-atelier-rede-token
+        let (st, _, sem_tok) = pedir(addr, "GET", "/api/rede/tela/detector", "", Value::Null).await;
+        assert_eq!(st, 403, "{sem_tok}");
+        assert_eq!(sem_tok["codigo"], "nao_autorizado");
+
+        let (st, _, tok_errado) = pedir(
+            addr,
+            "PUT",
+            "/api/rede/tela/detector",
+            "x-atelier-rede-token: invalido\r\n",
+            json!({ "habilitado": false, "silencio_agente_segs": 20, "detectar_urgencia_so": true, "incluir_titulo_janela": false, "regras": [] }),
+        )
+        .await;
+        assert_eq!(st, 403, "{tok_errado}");
+
+        let cab_tok = format!("x-atelier-rede-token: {token}\r\n");
+        let (st, _, cfg_ini) = pedir(addr, "GET", "/api/rede/tela/detector", &cab_tok, Value::Null).await;
+        assert_eq!(st, 200, "{cfg_ini}");
+        assert_eq!(cfg_ini["habilitado"], true);
+        assert_eq!(cfg_ini["silencio_agente_segs"], 12);
+        assert_eq!(cfg_ini["incluir_titulo_janela"], false);
+
+        let (st, _, cfg_salva) = pedir(
+            addr,
+            "PUT",
+            "/api/rede/tela/detector",
+            &cab_tok,
+            json!({
+                "habilitado": true,
+                "silencio_agente_segs": 25,
+                "detectar_urgencia_so": false,
+                "incluir_titulo_janela": false,
+                "regras": [{ "nome": "Dialogo", "app_contem": "pinentry", "so_durante_turno_ativo": true }]
+            }),
+        )
+        .await;
+        assert_eq!(st, 200, "{cfg_salva}");
+        assert_eq!(cfg_salva["silencio_agente_segs"], 25);
+        assert_eq!(cfg_salva["detectar_urgencia_so"], false);
+        assert_eq!(cfg_salva["regras"].as_array().unwrap().len(), 1);
+
+        let (st, _, cfg_lida) = pedir(addr, "GET", "/api/rede/tela/detector", &cab_tok, Value::Null).await;
+        assert_eq!(st, 200, "{cfg_lida}");
+        assert_eq!(cfg_lida, cfg_salva);
+
         servidor.abort();
         let _ = servidor.await;
         std::fs::remove_dir_all(dir).unwrap();

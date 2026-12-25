@@ -412,15 +412,26 @@ interface RespostaEmCache {
   dados: unknown;
 }
 
+const MAX_CACHE_LEITURAS = 64;
+
 let cacheDeLeituras = new Map<string, RespostaEmCache>();
 
 export function limparCacheDeLeituras() {
   cacheDeLeituras = new Map();
 }
 
+function registrarNoCache(cache: Map<string, RespostaEmCache>, chave: string, entrada: RespostaEmCache) {
+  cache.delete(chave);
+  cache.set(chave, entrada);
+  if (cache.size > MAX_CACHE_LEITURAS) {
+    const maisAntiga = cache.keys().next().value;
+    if (maisAntiga !== undefined) cache.delete(maisAntiga);
+  }
+}
+
 async function reqComCache<T>(rota: string, query = ""): Promise<T> {
   const cache = cacheDeLeituras;
-  const chave = JSON.stringify([WORKSPACE_DA_JANELA, rota]);
+  const chave = JSON.stringify([WORKSPACE_DA_JANELA, rota, query]);
   const anterior = cache.get(chave);
   const url = BASE + rota + query;
   let r = await fetch(url, {
@@ -430,6 +441,7 @@ async function reqComCache<T>(rota: string, query = ""): Promise<T> {
   if (r.status === 304) {
     if (anterior && r.headers.get("x-atelier-workspace") === anterior.workspace) {
       if (cache !== cacheDeLeituras) return reqComCache(rota, query);
+      registrarNoCache(cache, chave, anterior);
       return anterior.dados as T;
     }
     // A janela principal pode seguir outro workspace antes de receber workspace_ativo.
@@ -442,8 +454,11 @@ async function reqComCache<T>(rota: string, query = ""): Promise<T> {
   const workspace = r.headers.get("x-atelier-workspace");
   const atual = cache.get(chave);
   if (etag && workspace) {
-    if (atual?.etag === etag && atual.workspace === workspace) return atual.dados as T;
-    if (atual === anterior) cache.set(chave, { workspace, etag, dados });
+    if (atual?.etag === etag && atual.workspace === workspace) {
+      registrarNoCache(cache, chave, atual);
+      return atual.dados as T;
+    }
+    if (atual === anterior) registrarNoCache(cache, chave, { workspace, etag, dados });
   } else if (atual === anterior) {
     cache.delete(chave);
   }
@@ -574,7 +589,7 @@ export interface AvaliacaoPauloOrq {
 export const api = {
   esquema: () => reqComCache<Esquema>("/esquema"),
 
-  bancadas: () => req<BancadaRemota[]>("GET", "/v2/bancadas"),
+  bancadas: () => reqComCache<BancadaRemota[]>("/v2/bancadas"),
   salvarBancada: (entrada: EntradaBancadaSync) => req<{ ok: boolean; mudou: boolean }>("PUT", "/v2/bancadas", entrada),
   sincronizarBancadas: (bancadas: EntradaBancadaSync[]) =>
     req<BancadaRemota[]>("POST", "/v2/bancadas/sincronizar", { bancadas }),
@@ -596,12 +611,13 @@ export const api = {
   atualizarModelo: (id: number, d: Partial<Modelo>) => req("PATCH", `/modelos/${id}`, d),
   apagarModelo: (id: number) => req("DELETE", `/modelos/${id}`),
 
-  itens: (f: { tipo?: number | null; q?: string; props?: Record<number, string> } = {}) => {
+  itens: (f: { tipo?: number | null; q?: string; props?: Record<number, string>; formulas?: number[] } = {}) => {
     const p = new URLSearchParams();
     if (f.tipo != null) p.set("tipo", String(f.tipo));
     if (f.q) p.set("q", f.q);
     for (const [k, v] of Object.entries(f.props ?? {})) p.set(`p.${k}`, v);
-    return req<Item[]>("GET", `/itens?${p}`);
+    aplicarParamFormulas(p, f.formulas);
+    return reqComCache<Item[]>("/itens", p.size ? `?${p}` : "");
   },
   item: (id: number) => req<Item>("GET", `/itens/${id}`),
   criarItem: (d: { titulo?: string; tipo_id?: number | null; modelo_id?: number | null; props?: Props; corpo?: string }) =>
@@ -741,7 +757,7 @@ export const api = {
   colarArquivo: (id: number, nome: string, base64: string) => req<{ caminho: string }>("POST", `/itens/${id}/colar`, { nome, base64 }),
   salvarRelatorio: (nome: string, conteudo: string) => req<{ caminho: string }>("POST", "/relatorios", { nome, conteudo }),
 
-  workspaces: () => req<Workspaces>("GET", "/v2/workspaces"),
+  workspaces: () => reqComCache<Workspaces>("/v2/workspaces"),
   /** inicio: "vazia" (sem tipos) ou "trabalho" (Task, Dívida, Pendência...). Só vale para workspace novo. */
   /** Sem `caminho`, o núcleo escolhe a pasta livre em `~/atelier/workspaces/` (sem colidir com `bancadas/`). Com `ativar`, o
    *  núcleo avisa a tela (`workspace_ativo`): quem chama roda o `aposTrocarWorkspace` uma vez só, e o eco é ignorado. */
@@ -796,8 +812,10 @@ export const api = {
   tamanhoDoWorkspace: () => req<{ bytes: number }>("GET", "/v2/workspaces/tamanho"),
   /** esquece as medidas guardadas (valem 5 minutos): a próxima é feita na hora */
   esquecerTamanhos: () => req<{ ok: boolean }>("DELETE", "/v2/workspaces/tamanho"),
-  itensDaVisao: (f: FiltroVisao, periodo: { de: string; ate: string } | null, q?: string) =>
-    req<Item[]>("GET", `/itens?${queryFiltro(f, periodo, q)}`),
+  itensDaVisao: (f: FiltroVisao, periodo: { de: string; ate: string } | null, q?: string, formulas?: number[]) => {
+    const query = queryFiltro(f, periodo, q, formulas);
+    return reqComCache<Item[]>("/itens", query ? `?${query}` : "");
+  },
   linha: (de: string, ate: string, f: FiltroVisao) => req<Evento[]>("GET", `/linha?${queryFiltro(f, { de, ate })}`),
 
   integracoes: () => req<Integracoes>("GET", "/integracoes"),
@@ -1049,7 +1067,16 @@ export function intervaloData(fd: FiltroData): string {
   }
 }
 
-function queryFiltro(f: FiltroVisao, periodo: { de: string; ate: string } | null, q?: string) {
+function aplicarParamFormulas(p: URLSearchParams, formulas?: number[]) {
+  if (formulas === undefined) return;
+  if (formulas.length === 0) {
+    p.set("formulas", "nenhuma");
+  } else {
+    p.set("formulas", [...new Set(formulas)].sort((a, b) => a - b).join(","));
+  }
+}
+
+function queryFiltro(f: FiltroVisao, periodo: { de: string; ate: string } | null, q?: string, formulas?: number[]) {
   const p = new URLSearchParams();
   if (f.tipos?.length) p.set("tipos", f.tipos.join(","));
   if (f.sem_tipo) p.set("sem_tipo", "1");
@@ -1061,6 +1088,7 @@ function queryFiltro(f: FiltroVisao, periodo: { de: string; ate: string } | null
   if (texto) p.set("q", texto);
   if (periodo) { p.set("de", periodo.de); p.set("ate", periodo.ate); }
   for (const [pid, fd] of Object.entries(f.datas ?? {})) p.set(`d.${pid}`, intervaloData(fd));
+  aplicarParamFormulas(p, formulas);
   return p.toString();
 }
 

@@ -127,9 +127,29 @@ pub struct Amostra {
     pub cpu_total: f32,
 }
 
+/// Atualiza a lista de processos preservando o delta de CPU desde a amostra anterior.
+/// No Linux, o `sysinfo` atualiza `old_utime`/`utime` em toda chamada a `refresh_processes_specifics`, mesmo sem
+/// `with_cpu()`: fazer `All` com `nothing()` seguido de `Some` com `with_cpu()` zerava o delta em 100% das amostras.
+/// Lá, `with_cpu()` já vai na passada `All` (sem syscalls extras além de `/proc/<pid>/stat` e `/proc/stat`) e a segunda
+/// passada lê só a memória dos processos do app. No Windows, `All` com `nothing()` não mexe nos tempos nem abre handles
+/// de terceiros, então CPU e memória ficam na segunda passada (`Some`).
+fn atualizar_arvore(sys: &mut System) {
+    #[cfg(not(windows))]
+    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing().without_tasks().with_cpu());
+    #[cfg(windows)]
+    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing().without_tasks());
+}
+
+fn atualizar_detalhes(sys: &mut System, pids: &[Pid]) {
+    #[cfg(not(windows))]
+    sys.refresh_processes_specifics(ProcessesToUpdate::Some(pids), false, ProcessRefreshKind::nothing().without_tasks().with_memory());
+    #[cfg(windows)]
+    sys.refresh_processes_specifics(ProcessesToUpdate::Some(pids), false, ProcessRefreshKind::nothing().without_tasks().with_memory().with_cpu());
+}
+
 /// `sys` é de quem chama: a conta de CPU é a média desde a amostra anterior dele, sem mexer na da barra de status.
 pub fn amostrar(sys: &mut System) -> Amostra {
-    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing().without_tasks());
+    atualizar_arvore(sys);
     let filhos = filhos_de(sys);
     let eu = sysinfo::get_current_pid().ok();
     let tudo = eu.map(|e| arvore(&filhos, e)).unwrap_or_default();
@@ -145,7 +165,7 @@ pub fn amostrar(sys: &mut System) -> Amostra {
     }
     app.sort();
     app.dedup();
-    sys.refresh_processes_specifics(ProcessesToUpdate::Some(&total), false, ProcessRefreshKind::nothing().without_tasks().with_memory().with_cpu());
+    atualizar_detalhes(sys, &total);
     let nucleos = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1) as f32;
     let soma = |pids: &[Pid]| -> (u64, f32) {
         pids.iter().filter_map(|p| sys.process(*p)).fold((0, 0.0), |(m, c), p| (m + memoria(p), c + p.cpu_usage()))
@@ -160,10 +180,10 @@ pub fn medir() -> Value {
     let Some(sys) = sistema() else { return json!({ "erro": "medição indisponível neste sistema" }) };
     let mut sys = sys.lock().unwrap_or_else(|e| e.into_inner());
     sys.refresh_memory();
-    // primeiro só a lista (nome e pai, baratos); memória e CPU só dos processos do app, não da máquina inteira.
+    // primeiro só a lista (e CPU no Linux, para não zerar o delta); memória (e CPU no Windows) só dos processos do app.
     // Sem as threads: no Linux o sysinfo lista cada thread como um processo filho, com a memória e a CPU do processo
     // inteiro, e a soma contava o app uma vez por thread (32 GB e 3600% de CPU)
-    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing().without_tasks());
+    atualizar_arvore(&mut sys);
     let nucleos = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1) as f32;
     let filhos = filhos_de(&sys);
     let eu = sysinfo::get_current_pid().ok();
@@ -174,7 +194,7 @@ pub fn medir() -> Value {
     }
     nossos.sort();
     nossos.dedup();
-    sys.refresh_processes_specifics(ProcessesToUpdate::Some(&nossos), false, ProcessRefreshKind::nothing().without_tasks().with_memory().with_cpu());
+    atualizar_detalhes(&mut sys, &nossos);
     let soma = |pids: &[Pid]| -> (u64, f32) {
         pids.iter().filter_map(|p| sys.process(*p)).fold((0, 0.0), |(m, c), p| (m + memoria(p), c + p.cpu_usage()))
     };
@@ -421,6 +441,30 @@ mod testes {
         assert!(super::medir()["sessoes"]["7"].is_object(), "outro pid não apaga");
         super::esquecer_sessao(7, std::process::id());
         assert!(super::medir()["sessoes"]["7"].is_null());
+    }
+
+    #[test]
+    fn amostrar_mede_cpu_maior_que_zero_apos_trabalho() {
+        let queimar = |ms: u64| {
+            let inicio = std::time::Instant::now();
+            let mut acc = 0u64;
+            while inicio.elapsed() < std::time::Duration::from_millis(ms) {
+                for i in 0..10_000u64 {
+                    acc = acc.wrapping_add(std::hint::black_box(i).wrapping_mul(31));
+                }
+            }
+            std::hint::black_box(acc);
+        };
+        // garante >= 1 tick de CPU acumulado antes da primeira amostra (sysinfo ignora quando old_utime == 0 && old_stime == 0)
+        queimar(30);
+        let mut sys = sysinfo::System::new().unwrap();
+        let _primeira = super::amostrar(&mut sys);
+        // queima CPU por ~250 ms (acima de sysinfo::MINIMUM_CPU_UPDATE_INTERVAL = 200 ms)
+        queimar(250);
+        let segunda = super::amostrar(&mut sys);
+        assert!(segunda.ram > 0);
+        assert!(segunda.cpu > 0.0 && segunda.cpu <= 100.0, "cpu inesperada: {}", segunda.cpu);
+        assert!(segunda.cpu_total > 0.0 && segunda.cpu_total <= 100.0, "cpu_total inesperada: {}", segunda.cpu_total);
     }
 
 

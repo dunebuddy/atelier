@@ -14,6 +14,8 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 atelier-core = { path = "../core", features = ["rede"] }
+# alocador Rust (sem `override`: só o heap Rust, sem interceptar malloc C do WebKitGTK/SQLite/ONNX/Vulkan)
+mimalloc = { version = "0.1", default-features = false }
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-opener = "2"
 tauri-plugin-dialog = "2"

@@ -13,6 +13,9 @@ use rusqlite::Connection;
 use serde_json::{json, Map, Value};
 use std::io::{BufRead, Write};
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 const VERSAO_PROTOCOLO: &str = "2025-06-18";
 
 mod conversa;
@@ -52,6 +55,8 @@ fn tipo_da_notificacao() -> Option<String> {
 }
 
 fn main() {
+    // antes de criar qualquer thread/Tokio: limita arenas do glibc para bibliotecas C (SQLite, transcribe.cpp)
+    atelier_core::sistema::poupar_memoria();
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("hook") {
         let evento = args.get(2).map(String::as_str).unwrap_or("");

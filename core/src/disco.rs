@@ -7,7 +7,17 @@ use std::time::{Duration, Instant};
 
 /// Medir uma pasta grande (com `node_modules`, `.git`...) leva tempo: o resultado vale por 5 minutos.
 const VALIDADE: Duration = Duration::from_secs(300);
+/// Teto de entradas no cache em memória, para não crescer indefinidamente ao alternar entre workspaces.
+const MAX_ENTRADAS: usize = 256;
 static GUARDADO: Mutex<Option<HashMap<PathBuf, (u64, Instant)>>> = Mutex::new(None);
+
+fn podar(m: &mut HashMap<PathBuf, (u64, Instant)>, limite: Duration, max: usize) {
+    m.retain(|_, (_, quando)| quando.elapsed() < limite);
+    while m.len() > max {
+        let Some(velha) = m.iter().min_by_key(|(_, (_, q))| *q).map(|(k, _)| k.clone()) else { break };
+        m.remove(&velha);
+    }
+}
 
 /// Esquece o que foi medido: a próxima medida é feita de novo (o botão de medir na hora).
 pub fn esquecer() {
@@ -17,15 +27,21 @@ pub fn esquecer() {
 /// Bytes de uma pasta e de tudo dentro dela, sem seguir atalhos e links (que apontariam para fora ou em ciclo).
 pub fn tamanho(p: &Path) -> u64 {
     {
-        let g = GUARDADO.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((n, quando)) = g.as_ref().and_then(|m| m.get(p)) {
-            if quando.elapsed() < VALIDADE {
-                return *n;
+        let mut g = GUARDADO.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(m) = g.as_mut() {
+            if let Some(&(n, quando)) = m.get(p) {
+                if quando.elapsed() < VALIDADE {
+                    return n;
+                }
+                m.remove(p);
             }
         }
     }
     let n = somar(p);
-    GUARDADO.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(p.to_path_buf(), (n, Instant::now()));
+    let mut g = GUARDADO.lock().unwrap_or_else(|e| e.into_inner());
+    let m = g.get_or_insert_with(HashMap::new);
+    m.insert(p.to_path_buf(), (n, Instant::now()));
+    podar(m, VALIDADE, MAX_ENTRADAS);
     n
 }
 
@@ -84,5 +100,27 @@ mod testes {
         esquecer();
         assert_eq!(somar_pastas([raiz.join("a")]), 180);
         let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    #[test]
+    fn poda_expirados_e_respeita_teto_de_entradas() {
+        let mut m = HashMap::new();
+        let agora = Instant::now();
+        let expirado = agora.checked_sub(Duration::from_secs(600)).unwrap();
+        m.insert(PathBuf::from("/expirado"), (10, expirado));
+        for i in 0..5u64 {
+            let t = agora.checked_sub(Duration::from_secs(10 - i)).unwrap();
+            m.insert(PathBuf::from(format!("/p{i}")), (i * 100, t));
+        }
+
+        podar(&mut m, VALIDADE, 3);
+        assert!(!m.contains_key(&PathBuf::from("/expirado")), "entrada expirada deve sair");
+        assert_eq!(m.len(), 3, "deve respeitar o teto");
+        // as 3 mais recentes (/p2, /p3, /p4) permanecem
+        assert!(!m.contains_key(&PathBuf::from("/p0")));
+        assert!(!m.contains_key(&PathBuf::from("/p1")));
+        assert!(m.contains_key(&PathBuf::from("/p2")));
+        assert!(m.contains_key(&PathBuf::from("/p3")));
+        assert!(m.contains_key(&PathBuf::from("/p4")));
     }
 }

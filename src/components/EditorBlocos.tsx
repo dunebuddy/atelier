@@ -11,7 +11,7 @@ import TableHeader from "@tiptap/extension-table-header";
 import TableCell from "@tiptap/extension-table-cell";
 import Image, { ImageOptions } from "@tiptap/extension-image";
 import CodeBlockLowlight, { CodeBlockLowlightOptions } from "@tiptap/extension-code-block-lowlight";
-import { common, createLowlight } from "lowlight";
+import { lowlight } from "./conversa/componentes/lowlightCompartilhado";
 import { api, Esquema, Item, Propriedade, urlDoArquivo } from "../api";
 import { abrir } from "../ui";
 import { desenharMermaid } from "../mermaid";
@@ -186,8 +186,6 @@ export const TarefasCompactas = Extension.create({
     };
   },
 });
-
-const lowlight = createLowlight(common);
 
 /** Bloco de código com cores; o de linguagem `mermaid` mostra o diagrama desenhado e o código fica a um clique. */
 export const BlocoCodigo = CodeBlockLowlight.extend<CodeBlockLowlightOptions & { codigo: () => string | undefined }>({

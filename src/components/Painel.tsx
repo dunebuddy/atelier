@@ -25,8 +25,10 @@ import { PaginaItem } from "./PaginaItem";
 import { BotaoTerminal, TerminalJanela } from "./Terminal";
 import { Chat } from "./chat/Chat";
 import { AbaConversa } from "./conversa/AbaConversa";
+import { abaConversaProtegida, assinarAtividadeConversas, DORMIR_CONVERSA_MS } from "./conversa/cacheConversa";
 import { BotaoConversa } from "./conversa/Botao";
 import { notificarAbaConversaFechada } from "./conversa/daConversa";
+import { assinarBandeja, estaNaBandeja } from "../bandeja";
 import { itemDa } from "../bancadas";
 import { desmarcarNaoLida, ehNaoLida, estadoDaSessao, marcarNaoLida, pendenciasDe } from "../agentes";
 import { VisaoTela } from "./Visao";
@@ -121,9 +123,18 @@ function IconeJanela({ j }: { j: Janela }) {
 /** Quanto tempo uma bancada fica escondida antes de as janelas dela dormirem (trocar e voltar logo não recarrega). */
 const DORMIR_MS = 5 * 60_000;
 
+function conversaJanelaProtegida(abaId: string, conversaId: number): boolean {
+  if (abaConversaProtegida(abaId)) return true;
+  const sessao = -conversaId;
+  const estado = estadoDaSessao(sessao);
+  return estado === "trabalhando" || estado === "esperando" || pendenciasDe(sessao) > 0;
+}
+
 /** `ativo`: é a bancada que está na tela (as outras ficam montadas por trás). */
 export function PainelTrabalho({ estado, mudar, ctx, ativo, bancada }: { estado: EstadoPainel; mudar: Mudar; ctx: Contexto; ativo: boolean; bancada?: string }) {
   const caixa = useRef<HTMLDivElement>(null);
+  const [emBandeja, setEmBandeja] = useState(estaNaBandeja);
+  useEffect(() => assinarBandeja(setEmBandeja), []);
   // bancada escondida há um tempo: as janelas dormem (saem da memória) e acordam quando você volta. O terminal
   // nunca dorme (o agente continua lá), nem janela com mudança não salva (`data-pendente`). Dormindo = o conjunto das
   // que ficam acordadas; null = acordado.
@@ -138,6 +149,20 @@ export function PainelTrabalho({ estado, mudar, ctx, ativo, bancada }: { estado:
     }, DORMIR_MS);
     return () => window.clearTimeout(t);
   }, [ativo]);
+  // conversas paradas dormem após 2 min com a bancada inativa ou imediatamente quando o app vai para a bandeja
+  const [conversasDormindo, setConversasDormindo] = useState(false);
+  useEffect(() => {
+    if (emBandeja) {
+      setConversasDormindo(true);
+      return;
+    }
+    if (ativo) {
+      setConversasDormindo(false);
+      return;
+    }
+    const t = window.setTimeout(() => setConversasDormindo(true), DORMIR_CONVERSA_MS);
+    return () => window.clearTimeout(t);
+  }, [ativo, emBandeja]);
   // o campo em que você estava (terminal, caixa da conversa, editor): ao voltar à bancada, o foco volta para ele,
   // e o painel dele volta a ser o painel com foco
   const ultimoFoco = useRef<HTMLElement | null>(null);
@@ -446,7 +471,11 @@ export function PainelTrabalho({ estado, mudar, ctx, ativo, bancada }: { estado:
   useEffect(() => {
     const f = () => setAgentesTick((n) => n + 1);
     window.addEventListener("atelier:agentes", f);
-    return () => window.removeEventListener("atelier:agentes", f);
+    const desassinar = assinarAtividadeConversas(f);
+    return () => {
+      window.removeEventListener("atelier:agentes", f);
+      desassinar();
+    };
   }, []);
   // o rótulo da janela (aba ou cabeçalho do tile/fita): vira um campo quando se renomeia um terminal
   const rotuloDaJanela = (j: Janela) => renomeando === j.id && rotaDe(j).v === "terminal" ? (
@@ -604,12 +633,14 @@ export function PainelTrabalho({ estado, mudar, ctx, ativo, bancada }: { estado:
           left: Math.max(0, corpo.x - l.r.x),
         };
         const ativa = m.ativa === j.id && estado.foco === mi;
-        // terminal e conversa não dormem: o processo e os avisos continuam vivos
-        const dorme = acordadas != null && P.rotaDe(j).v !== "terminal" && P.rotaDe(j).v !== "conversa" && !acordadas.has(j.id);
+        const rotaJ = P.rotaDe(j);
+        // terminal nunca dorme; conversas paradas dormem após 2 min inativas ou na bandeja (preservando rolagem e rascunho)
+        const dormeConversa = conversasDormindo && rotaJ.v === "conversa" && !conversaJanelaProtegida(j.id, rotaJ.id);
+        const dorme = dormeConversa || (acordadas != null && rotaJ.v !== "terminal" && rotaJ.v !== "conversa" && !acordadas.has(j.id));
         const aVista = l.visivel || (m.modo === "fita" && !maxi);
-        // a conversa escondida continua montada e arrumada, invisível e do tamanho que tinha: voltar a ela não refaz a
-        // tela (numa comprida, era o que demorava), e redimensionar o painel não mexe nas que estão atrás
-        const guardada = !aVista && P.rotaDe(j).v === "conversa" && tamanhos.current.has(j.id);
+        // a conversa escondida na mesma bancada sai da árvore de renderização (`display: none` via `.guardada`),
+        // mantendo o último tamanho para voltar sem piscar e restaurando scrollTop ao reaparecer
+        const guardada = !aVista && rotaJ.v === "conversa" && tamanhos.current.has(j.id);
         const r = guardada ? tamanhos.current.get(j.id)! : l.r;
         if (aVista) tamanhos.current.set(j.id, l.r);
         return (

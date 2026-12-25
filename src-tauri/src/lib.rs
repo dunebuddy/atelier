@@ -8,9 +8,10 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, WindowEvent};
 
-/// Esconde na bandeja e pede ao WebView2 para soltar memória enquanto ninguém olha.
+/// Esconde na bandeja, avisa a tela para hibernar conversas paradas e pede ao WebView2 para soltar memória.
 fn esconder(app: &tauri::AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
+        let _ = w.emit("atelier:bandeja", true);
         let _ = w.hide();
         #[cfg(windows)]
         memoria_da_tela(&w, true);
@@ -38,6 +39,7 @@ fn trazer_para_frente(app: &tauri::AppHandle) {
         let _ = w.show();
         let _ = w.unminimize();
         let _ = w.set_focus();
+        let _ = w.emit("atelier:bandeja", false);
     }
 }
 

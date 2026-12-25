@@ -209,7 +209,7 @@ export function consolidarEdicoes(edicoes: EdicaoDiff[], atual?: string | null):
     if (cadeia) {
       const antes = cadeia[0];
       const depois = cadeia[cadeia.length - 1] ?? "";
-      const c = calcularDiffCompleto(antes, depois);
+      const c = contarLinhasDiff(antes, depois);
       return {
         consolidado: true,
         antes,
@@ -227,7 +227,7 @@ export function consolidarEdicoes(edicoes: EdicaoDiff[], atual?: string | null):
   if (frente) {
     const antes = frente[0];
     const depois = frente[frente.length - 1] ?? "";
-    const c = calcularDiffCompleto(antes, depois);
+    const c = contarLinhasDiff(antes, depois);
     return {
       consolidado: true,
       antes,
@@ -244,7 +244,7 @@ export function consolidarEdicoes(edicoes: EdicaoDiff[], atual?: string | null):
   let mais = 0;
   let menos = 0;
   for (const t of trechos) {
-    const c = calcularDiffCompleto(t.antes, t.depois);
+    const c = contarLinhasDiff(t.antes, t.depois);
     mais += c.mais;
     menos += c.menos;
   }
@@ -345,6 +345,75 @@ export function realceIntraLinha(a: string, b: string): [TrechoIntra[], TrechoIn
   if (maxLen > 0 && comuns / maxLen < 0.2) return null;
 
   return [pa, pb];
+}
+
+/**
+ * Conta apenas linhas adicionadas (`mais`) e removidas (`menos`) sem montar `LinhaCompleta[]`,
+ * blocos de mudança nem realce intra-linha, usando O(min(n, m)) de memória.
+ * Ideal para cartões de ferramenta recolhidos e resumos `+N −M`.
+ */
+export function contarLinhasDiff(antes: string | null | undefined, depois: string): { mais: number; menos: number } {
+  if ((antes == null || antes === "") && !depois) {
+    return { mais: 0, menos: 0 };
+  }
+  const b = dividirLinhas(depois);
+  if (antes == null) {
+    return { mais: b.length, menos: 0 };
+  }
+  const a = dividirLinhas(antes);
+
+  let ini = 0;
+  while (ini < a.length && ini < b.length && a[ini] === b[ini]) ini++;
+  let fa = a.length;
+  let fb = b.length;
+  while (fa > ini && fb > ini && a[fa - 1] === b[fb - 1]) {
+    fa--;
+    fb--;
+  }
+
+  const n = fa - ini;
+  const m = fb - ini;
+  if (n === 0 || m === 0 || n * m > 4_000_000) {
+    return { mais: m, menos: n };
+  }
+
+  // Usa o menor lado como largura da linha DP para manter a memória em O(min(n, m))
+  let seq1 = a;
+  let ini1 = ini;
+  let n1 = n;
+  let seq2 = b;
+  let ini2 = ini;
+  let n2 = m;
+  if (n2 > n1) {
+    seq1 = b;
+    ini1 = ini;
+    n1 = m;
+    seq2 = a;
+    ini2 = ini;
+    n2 = n;
+  }
+
+  let prev = new Uint32Array(n2 + 1);
+  let curr = new Uint32Array(n2 + 1);
+  for (let i = n1 - 1; i >= 0; i--) {
+    const linha1 = seq1[ini1 + i];
+    curr[n2] = 0;
+    for (let j = n2 - 1; j >= 0; j--) {
+      if (linha1 === seq2[ini2 + j]) {
+        curr[j] = prev[j + 1] + 1;
+      } else {
+        const baixo = prev[j];
+        const dir = curr[j + 1];
+        curr[j] = baixo >= dir ? baixo : dir;
+      }
+    }
+    const tmp = prev;
+    prev = curr;
+    curr = tmp;
+  }
+
+  const lcs = prev[0];
+  return { mais: m - lcs, menos: n - lcs };
 }
 
 /** Calcula o diff completo por linha com números de linha, blocos de mudança e realce intra-linha. */

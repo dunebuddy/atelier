@@ -30,6 +30,6 @@ export function abrirArquivo(caminho: string) {
   abrir({ v: "arquivos", raiz: partes.join("/") || "/", arquivo: caminho, titulo: nome }, true);
 }
 
-export function Markdown({ texto }: { texto: string }) {
-  return <div className="cvr" onClick={clicarNoMarkdown}><Suspense fallback={<div className="cvr-espera">{texto}</div>}><Texto texto={texto} /></Suspense></div>;
+export function Markdown({ texto, emAndamento }: { texto: string; emAndamento?: boolean }) {
+  return <div className="cvr" onClick={clicarNoMarkdown}><Suspense fallback={<div className="cvr-espera">{texto}</div>}><Texto texto={texto} emAndamento={emAndamento} /></Suspense></div>;
 }

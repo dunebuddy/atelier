@@ -7,6 +7,7 @@ import {
   dividirLinhas,
   parearLadoALado,
   segmentarLinhas,
+  type DiffCompleto,
   type DiffConsolidado,
   type LinhaCompleta,
   type LinhaDiff,
@@ -87,6 +88,8 @@ interface PropsPainel {
   /** força modo externamente (usado nos sub-trechos do fallback) */
   modoForcado?: ModoDiff;
   quebraForcada?: boolean;
+  /** diff já calculado pelo chamador (evita recalcular `calcularDiffCompleto` ao abrir) */
+  diffCalculado?: DiffCompleto;
 }
 
 function PainelDiff({
@@ -101,6 +104,7 @@ function PainelDiff({
   modalCheio,
   modoForcado,
   quebraForcada,
+  diffCalculado,
 }: PropsPainel) {
   const temVersoes = !!(versoes && versoes.length > 2);
   const [idxDe, setIdxDe] = useState(0);
@@ -161,7 +165,11 @@ function PainelDiff({
   const modoEfetivo: ModoDiff = modoForcado ?? (estreito ? "unificado" : modoPref);
   const quebra = quebraForcada ?? quebraLocal;
 
-  const diff = useMemo(() => calcularDiffCompleto(antes, depois), [antes, depois]);
+  const usarPrecalculado = !temVersoes && diffCalculado != null;
+  const diff = useMemo(
+    () => (usarPrecalculado ? diffCalculado : calcularDiffCompleto(antes, depois)),
+    [usarPrecalculado, diffCalculado, antes, depois],
+  );
   const segmentos = useMemo(() => segmentarLinhas(diff.linhas, 3, expandidos), [diff.linhas, expandidos]);
 
   const lang = useMemo(() => linguagemProp ?? linguagemDoArquivo(caminho), [linguagemProp, caminho]);
@@ -428,6 +436,7 @@ export function VistaDiff({
   quebraInicial,
   compacto,
   modalCheio,
+  diffCalculado,
 }: {
   consolidado?: DiffConsolidado;
   antes?: string | null;
@@ -437,6 +446,7 @@ export function VistaDiff({
   quebraInicial?: boolean;
   compacto?: boolean;
   modalCheio?: boolean;
+  diffCalculado?: DiffCompleto;
 }) {
   const [modoFallback, setModoFallback] = useState<ModoDiff>(lerModo);
   const [quebraFallback, setQuebraFallback] = useState<boolean>(() =>
@@ -541,6 +551,7 @@ export function VistaDiff({
       quebraInicial={quebraInicial}
       compacto={compacto}
       modalCheio={modalCheio}
+      diffCalculado={consolidado ? undefined : diffCalculado}
     />
   );
 }

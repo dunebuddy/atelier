@@ -15,7 +15,7 @@
 /* a tela inteira: conversas | papo | (tarefas e arquivos) */
 .cv-aba { position: relative; width: 100%; height: 100%; overflow: hidden; }
 .cv-aba-camada { position: absolute; inset: 0; }
-.cv-aba-camada.guardada { clip-path: inset(100%); z-index: -1; pointer-events: none; }
+.cv-aba-camada.guardada { display: none; }
 .cv-tela { height: 100%; min-height: 0; display: flex; background: var(--bg); color: var(--texto); font-size: 14px; overflow: hidden; }
 :where(.cv-tela) button { font: inherit; color: inherit; background: none; border: none; cursor: pointer; }
 :where(.cv-tela) button:disabled { cursor: default; }
@@ -963,4 +963,29 @@
 .cv-pop-item:disabled {
   opacity: 0.48;
   cursor: not-allowed;
+}
+
+/* janela inicial de eventos longos no fio */
+.cv-anteriores {
+  display: flex;
+  justify-content: center;
+  padding: 2px 0 8px;
+}
+.cv-anteriores-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 13px;
+  border-radius: 999px;
+  border: 1px solid var(--borda);
+  background: var(--bg-fundo);
+  color: var(--texto-2);
+  font-size: 12px;
+  font-weight: 500;
+  transition: background .15s, color .15s, border-color .15s;
+}
+.cv-anteriores-btn:hover {
+  background: var(--hover);
+  color: var(--texto);
+  border-color: var(--borda-forte);
 }

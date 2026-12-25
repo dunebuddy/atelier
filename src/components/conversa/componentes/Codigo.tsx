@@ -1,11 +1,13 @@
-import { createElement, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { createContext, createElement, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { common, createLowlight } from "lowlight";
 import { ListOrdered, Maximize2, WrapText, X } from "lucide-react";
 import { Copiar } from "./Copiar";
 import { dividirEmLinhas, semLinhaFinalVazia, type No } from "./linhasCodigo";
+import { lowlight } from "./lowlightCompartilhado";
 
-const lowlight = createLowlight(common);
+/** Quando `true`, o bloco de código ainda está em streaming: pula `lowlight.highlight()` até estabilizar/fechar. */
+export const CodigoEmStreamingContext = createContext(false);
+
 const desenhar = (n: No, i: number): ReactNode =>
   n.type === "text" ? n.value : createElement("span", { key: i, className: n.properties?.className?.join(" ") }, n.children?.map(desenhar));
 
@@ -78,13 +80,16 @@ function LeituraAmpla({ fechar, ...p }: { fechar: () => void; meta: string } & O
   );
 }
 
-export function Codigo({ linguagem, codigo }: { linguagem?: string; codigo: string }) {
+export function Codigo({ linguagem, codigo, streaming }: { linguagem?: string; codigo: string; streaming?: boolean }) {
   const [modos, setModos] = useState<Modos>({ quebra: false, numeros: false });
   const [aberto, setAberto] = useState(false);
+  const streamingCtx = useContext(CodigoEmStreamingContext);
+  const emStreaming = streaming ?? streamingCtx;
   const nos = useMemo(() => {
+    if (emStreaming) return null;
     const arvore = linguagem && lowlight.registered(linguagem) ? (lowlight.highlight(linguagem, codigo) as unknown as No) : null;
     return arvore ? arvore.children ?? [] : null;
-  }, [linguagem, codigo]);
+  }, [linguagem, codigo, emStreaming]);
   const total = useMemo(() => semLinhaFinalVazia(codigo.split("\n").map((l) => (l ? [l] : []))).length, [codigo]);
   const meta = `${linguagem || "texto"}${total > 1 ? ` · ${total} linhas` : ""}`;
   const mudar = (m: Partial<Modos>) => setModos((a) => ({ ...a, ...m }));

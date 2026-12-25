@@ -1,9 +1,7 @@
-// Realce de sintaxe por linha para a VistaDiff usando o `lowlight` já presente no app,
+// Realce de sintaxe por linha para a VistaDiff usando o `lowlight` compartilhado do app,
 // combinando cores de sintaxe com o realce intra-linha sem perder nenhum dos dois.
-import { common, createLowlight } from "lowlight";
+import { lowlight } from "./componentes/lowlightCompartilhado";
 import type { TrechoIntra } from "./diff";
-
-const lowlight = createLowlight(common);
 
 interface NoHast {
   type: string;

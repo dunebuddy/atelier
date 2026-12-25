@@ -1619,3 +1619,199 @@
   font-size: 12.5px;
   color: var(--texto-2);
 }
+
+/* ---------- Detector de alertas de janela e espera (#150) em ConfigTelaRemota ---------- */
+
+.cfg-det-secao {
+  padding-top: 12px;
+  border-top: 1px solid var(--borda);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.cfg-det-cabeca {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--texto);
+}
+
+.cfg-det-corpo {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.cfg-det-opcoes {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-left: 10px;
+  border-left: 2px solid var(--borda);
+}
+
+.cfg-det-opcoes.inativo {
+  opacity: 0.58;
+}
+
+.cfg-det-campo-linha {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.cfg-det-campo-info {
+  flex: 1;
+  min-width: 180px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.cfg-det-rotulo {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--texto);
+}
+
+.cfg-det-num-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.cfg-det-input {
+  padding: 5px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--borda);
+  background: var(--bg-fundo);
+  color: var(--texto);
+  font-size: 12.5px;
+  min-width: 0;
+}
+
+.cfg-det-input:focus {
+  outline: none;
+  border-color: var(--acento);
+  background: var(--bg-elev);
+}
+
+.cfg-det-num {
+  width: 72px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.cfg-det-unidade {
+  font-size: 12px;
+  color: var(--texto-2);
+}
+
+.cfg-det-privacidade {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.cfg-det-regras {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--borda);
+}
+
+.cfg-det-regras-titulo {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--texto);
+}
+
+.cfg-det-regras-lista {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cfg-det-regra-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--borda);
+  background: var(--bg-elev);
+}
+
+.cfg-det-regra-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.cfg-det-regra-info strong {
+  font-size: 12.5px;
+  color: var(--texto);
+}
+
+.cfg-det-regra-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.cfg-det-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--borda);
+  background: var(--bg-fundo);
+  color: var(--texto-2);
+  font-size: 11px;
+}
+
+.cfg-det-tag code {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--texto);
+}
+
+.cfg-det-tag.turno {
+  background: var(--c-blue);
+  border-color: var(--b-blue);
+  color: var(--t-blue);
+}
+
+.cfg-det-regra-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: 8px;
+  border: 1px solid var(--borda);
+  background: var(--bg-elev);
+}
+
+.cfg-det-regra-grade {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.cfg-det-regra-rodape {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}

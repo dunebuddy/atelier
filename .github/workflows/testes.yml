@@ -53,6 +53,14 @@ jobs:
         run: bun scripts/teste-painel-terminal.mjs
       - name: Teste da normalização das opções de perguntar
         run: bun scripts/teste-normalizar-pergunta.mjs
+      - name: Teste da troca de conversa (cache LRU e hibernação)
+        run: bun scripts/teste-troca-conversa.mjs
+      - name: Teste do diff (reconstrução, recolhimento e contagem sem alocar)
+        run: bun scripts/teste-diff.mjs
+      - name: Teste da janela de eventos da conversa
+        run: bun scripts/teste-janela-eventos.mjs
+      - name: Teste do streaming Markdown e coalescedor de Long Tasks
+        run: bun scripts/teste-streaming-markdown.mjs
       - run: node_modules/.bin/tsc --noEmit -p .
 
   # Há código que só existe no Windows e que o Linux nem lê: sem este job, o erro só aparece depois da tag, no
@@ -74,3 +82,7 @@ jobs:
         run: cargo check -p atelier --locked
       - name: Testes do núcleo (só compilar)
         run: cargo test -p atelier-core --features rede --no-run --locked
+      - name: Agente falso para o teto de memória
+        run: cargo build -p atelier-core --features rede --example agente_falso --locked
+      - name: Teto de memória (Windows)
+        run: cargo test -p atelier-core --features rede --test teto_memoria --locked

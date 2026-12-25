@@ -17,11 +17,11 @@ import { itensDoCodigo } from "../menus";
 import { abrir, falhou } from "../ui";
 import { abrirCodigo } from "./Mencoes";
 import { aoVivo } from "../markdown/aoVivo";
-import { contexto, fimDoCabecalho } from "../markdown/base";
+import { contexto, fimDoCabecalho, texto } from "../markdown/base";
 import { busca } from "../markdown/busca";
 import { comandos, formatarMarkdownArquivo } from "../markdown/comandos";
 import { conflitos, manterMeu, pegarDoAgente, quebra, receber, veioDeFora } from "../markdown/deFora";
-import { abrirLink, barra as normalizarBarra, type DocComPasta, EH_IMAGEM, guardarNoCofre, relativo } from "../markdown/links";
+import { abrirLink, barra as normalizarBarra, type DocComPasta, EH_IMAGEM, guardarNoCofre } from "../markdown/links";
 import { alternar, alternarBloco, Bloco, formatavel, linkNaSelecao, Marca, porLink, temBloco, temMarca, tirarLink } from "../markdown/marcas";
 import { separador } from "../markdown/texto";
 import "../editorMarkdown.css";
@@ -61,10 +61,11 @@ function inserirCaminhosNoView(v: EditorView, caminhos: string[], pasta?: string
     return formatarMarkdownArquivo(tipo, c, pasta) + (tipo === "image" ? "" : " ");
   });
   const textoFinal = partes.join("\n");
+  const insercao = texto(textoFinal);
   v.focus();
   v.dispatch({
-    changes: { from: de, to: ate, insert: v.state.toText(textoFinal) },
-    selection: { anchor: de + textoFinal.length },
+    changes: { from: de, to: ate, insert: insercao },
+    selection: { anchor: de + insercao.length },
     userEvent: "input.drop",
   });
 }
@@ -226,21 +227,23 @@ export function EditorMarkdown({
                   const p = pastaAtualRef.current || undefined;
                   if (imagem) {
                     const nome = caminho.split(/[\\/]/).pop() ?? caminho;
-                    const src = p && normalizarBarra(caminho).toLowerCase().startsWith(normalizarBarra(p).toLowerCase())
-                      ? relativo(p, caminho)
-                      : `insumos/${nome}`;
-                    trechos.push(`![${nome}](${codificarSrc(src)})`);
+                    trechos.push(
+                      p
+                        ? formatarMarkdownArquivo("image", caminho, p)
+                        : `![${nome}](${codificarSrc(`insumos/${nome}`)})`,
+                    );
                   } else {
                     trechos.push(formatarMarkdownArquivo("file", caminho, p) + " ");
                   }
                 }
                 if (!trechos.length || !viewAtual.dom.isConnected) return;
                 const textoFinal = trechos.join("\n");
+                const insercao = texto(textoFinal);
                 const { from, to } = viewAtual.state.selection.main;
                 viewAtual.focus();
                 viewAtual.dispatch({
-                  changes: { from, to, insert: viewAtual.state.toText(textoFinal) },
-                  selection: { anchor: from + textoFinal.length },
+                  changes: { from, to, insert: insercao },
+                  selection: { anchor: from + insercao.length },
                   userEvent: "input.paste",
                 });
               })().catch(falhou);
@@ -397,6 +400,7 @@ export function EditorMarkdown({
         <BarraEditor
           view={view}
           codigo={codigo}
+          habilitarCofre={habilitarCofre}
           aoArquivo={aoEscolherArquivo ? () => {
             retorno.current.aoEscolherArquivo?.()
               .then((cs) => inserirCaminhosNoView(view, cs, pastaAtualRef.current || undefined))
@@ -413,7 +417,7 @@ export function EditorMarkdown({
 }
 
 /** Barra fixa de formatação (opcional, ex.: checklist). */
-function BarraEditor({ view, codigo, aoArquivo }: { view: EditorView; codigo?: string; aoArquivo?: () => void }) {
+function BarraEditor({ view, codigo, habilitarCofre, aoArquivo }: { view: EditorView; codigo?: string; habilitarCofre?: boolean; aoArquivo?: () => void }) {
   const [link, setLink] = useState<string | null>(null);
   const s = view.state;
   const P = { size: 15 };
@@ -468,7 +472,7 @@ function BarraEditor({ view, codigo, aoArquivo }: { view: EditorView; codigo?: s
       <span className="barra-ed-sep" />
       {botao("Link (selecione o texto antes)", !!linkAtual, abrirLinkInput, <Link2 {...P} />)}
       {aoArquivo && botao("Arquivo do computador (vai para insumos/)", false, aoArquivo, <Paperclip {...P} />)}
-      {botao(
+      {habilitarCofre && botao(
         "Guardar no cofre (selecione a senha ou o token antes): o trecho sai do texto e fica um link 🔒",
         false,
         () => guardarNoCofre(view, codigo),

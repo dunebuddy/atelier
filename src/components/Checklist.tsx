@@ -17,6 +17,7 @@ import { Seletor } from "./Seletor";
 // o editor só carrega quando um texto do checklist é editado: import direto puxava ele na abertura do app
 const EditorMarkdown = lazy(() => import("./EditorMarkdown").then((m) => ({ default: m.EditorMarkdown })));
 import type { EditorMd } from "./EditorMarkdown";
+import { srcDaImagem } from "../markdown/links";
 import {
   alvoDe, apagarComentario, apagarPasso, blocos, chaveDeCampo, Checklist, corDaTag, criarComentario, criarPasso, dependeDe, dependentes, donoDaPasta, EstadoPasso,
   escreverChecklist, faltando, feito, juntar, lerChecklist, Link, moverParaSecao, moverPasso, moverSecao, Passo, preencher,
@@ -81,8 +82,7 @@ function limpar(html: string, pasta: string, valores?: Record<string, string>): 
   d.querySelectorAll("img").forEach((img) => {
     const src = img.getAttribute("src") ?? "";
     if (src && !/^(https?:|data:|blob:)/i.test(src)) {
-      const abs = src.startsWith("file:///") ? decodeURI(src.slice(8)) : juntar(pasta, decodeURI(src));
-      img.setAttribute("src", urlDoArquivo(abs));
+      img.setAttribute("src", srcDaImagem(src, pasta));
     }
   });
   d.querySelectorAll("script, style, iframe, object, embed, link, meta, form").forEach((n) => n.remove());

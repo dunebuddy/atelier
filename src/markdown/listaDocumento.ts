@@ -10,7 +10,6 @@ import { abrir } from "../ui";
 import { contexto } from "./base";
 import { lerBlocoLista } from "./links";
 
-let esquemaCache: Promise<Esquema> | null = null;
 const raizes = new WeakMap<HTMLElement, Root>();
 
 interface PropsListaDocumento {
@@ -30,16 +29,19 @@ function ListaDocumento({ texto, codigo, aoAbrir, aoConfigurar, aoMedir }: Props
   const cfg = lerBlocoLista(texto);
 
   useEffect(() => {
-    let vivo = true;
-    (esquemaCache ??= api.esquema())
-      .then((e) => { if (vivo) setEsquema(e); })
-      .catch(() => { esquemaCache = null; });
     const o = ouvirDados(() => setRecarga((n) => n + 1));
     return () => {
-      vivo = false;
       o.parar();
     };
   }, []);
+
+  useEffect(() => {
+    let vivo = true;
+    api.esquema()
+      .then((e) => { if (vivo) setEsquema(e); })
+      .catch(() => {});
+    return () => { vivo = false; };
+  }, [recarga]);
 
   useEffect(() => {
     if (!codigo) return;

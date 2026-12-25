@@ -76,14 +76,35 @@ export function abrirLink(url: string, pasta?: string) {
   abrirNoNavegador(url);
 }
 
-/** O link de um arquivo: relativo se ele mora na pasta do documento (abre em qualquer computador), completo se não. */
+/** Raiz da árvore do documento para `pasta`: pasta `itens/<código>-<nome>` ou o pai de uma subpasta padrão do documento (`artefatos`, `rascunho`, `insumos`). */
+function raizDoDocumento(pasta: string): string {
+  const norm = barra(pasta).replace(/\/+$/, "");
+  const docItem = norm.match(/^(.*\/itens\/[0-9a-f]{7}-[^/]+)(?:\/.*)?$/i);
+  if (docItem) return docItem[1];
+  const subDoc = norm.match(/^(.+)\/(?:artefatos|rascunho|insumos)(?:\/.*)?$/i);
+  if (subDoc && subDoc[1] && !/^[a-z]:$/i.test(subDoc[1])) return subDoc[1];
+  return norm;
+}
+
+function dentroDe(raiz: string, alvoAbs: string): boolean {
+  const r = barra(raiz).replace(/\/+$/, "").toLowerCase();
+  const a = barra(alvoAbs).replace(/\/+$/, "").toLowerCase();
+  return a === r || a.startsWith(r + "/");
+}
+
+/** O link de um arquivo: relativo se ele mora na árvore do documento (abre em qualquer computador), completo se não. */
 export function linkDeArquivo(caminho: string, pasta?: string): string {
   const codificar = (c: string) => encodeURI(c).replace(/[#?]/g, encodeURIComponent);
   const paraFileUrl = (p: string) => (p.startsWith("/") && !p.startsWith("//") ? "file://" : "file:///") + codificar(p);
   const c = barra(caminho);
-  if (!ehAbsoluto(c)) return c.split("/").includes("..") && pasta ? paraFileUrl(juntarCaminho(pasta, c)) : codificar(c);
-  const rel = pasta ? relativo(pasta, c) : c;
-  return ehAbsoluto(rel) || rel.startsWith("../") ? paraFileUrl(c) : codificar(rel);
+  if (!pasta) return ehAbsoluto(c) ? paraFileUrl(c) : codificar(c);
+  const raiz = raizDoDocumento(pasta);
+  const abs = ehAbsoluto(c) ? c : juntarCaminho(pasta, c);
+  if (dentroDe(raiz, abs)) {
+    const rel = relativo(pasta, abs);
+    return ehAbsoluto(rel) ? paraFileUrl(abs) : codificar(rel);
+  }
+  return paraFileUrl(abs);
 }
 
 /** Caminho da imagem como o navegador consegue mostrar: link da web fica; arquivo local passa pela API. */
@@ -91,7 +112,7 @@ export function srcDaImagem(src: string, pasta?: string): string {
   if (!src || /^(https?:|data:|blob:)/i.test(src)) return src;
   const inteiro = /^file:\/\/\//i.test(src);
   let caminho = inteiro ? src.slice(8) : src.replace(/^file:\/\//i, "");
-  try { caminho = decodeURI(caminho); } catch { /* nome com % solto: vai como está */ }
+  try { caminho = decodeURIComponent(caminho); } catch { /* nome com % solto: vai como está */ }
   if (inteiro && !ehAbsoluto(caminho)) caminho = "/" + caminho;
   if (!ehAbsoluto(caminho)) {
     if (!pasta) return src;
@@ -120,6 +141,7 @@ export function guardarNoCofre(view: EditorView, documento?: string) {
     documento,
     valorInicial: valor,
     aoCriar: (id, nome, uuid) => {
+      if (!view.dom.isConnected) return;
       // o texto pode ter mudado enquanto a janelinha estava aberta: só troca se o trecho ainda está lá
       const t = view.state.sliceDoc(from, Math.min(to, view.state.doc.length)).trim();
       if (t !== valor) return;

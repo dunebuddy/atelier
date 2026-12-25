@@ -9,6 +9,7 @@ import { ensureSyntaxTree } from "@codemirror/language";
 import { comBom, decodificar, separador } from "../src/markdown/texto.ts";
 import { juntar, mudancas } from "../src/markdown/juntar.ts";
 import { conflitos, manterMeu, pegarDoAgente, quebra, receber } from "../src/markdown/deFora.ts";
+import { texto as textoCm } from "../src/markdown/base.ts";
 import { alternar, alternarBloco, inserirTabela, porLink, temBloco, tirarLink } from "../src/markdown/marcas.ts";
 import { destacarCodigo, limparCacheCodigoCor } from "../src/markdown/codigoCor.ts";
 
@@ -452,6 +453,87 @@ caso("comandos.ts: novos comandos /, apelidos EN/PT, limite de '..' e formataç�
   assert.equal(podeSubirDiretorio("/home/u/ws", 8), false);
   assert.equal(formatarMarkdownArquivo("image", "insumos/print (1).png", "/home/u/ws"), "![print (1).png](insumos/print%20%281%29.png)");
   assert.equal(formatarMarkdownArquivo("file", "insumos/doc (v2).pdf", "/home/u/ws"), "[doc (v2).pdf](insumos/doc%20%28v2%29.pdf)");
+});
+
+caso("links.ts: checklist em subpasta preserva caminho relativo ../insumos/... sem file:/// e resolve srcDaImagem", () => {
+  // subpasta padrão do documento (artefatos / rascunho / subnível)
+  assert.equal(
+    linkDeArquivo("/home/u/ws/doc/insumos/foto.png", "/home/u/ws/doc/artefatos"),
+    "../insumos/foto.png",
+  );
+  assert.equal(
+    linkDeArquivo("../insumos/foto.png", "/home/u/ws/doc/artefatos"),
+    "../insumos/foto.png",
+  );
+  assert.equal(
+    linkDeArquivo("/home/u/ws/doc/insumos/print #1 (tela).png", "/home/u/ws/doc/rascunho"),
+    "../insumos/print%20%231%20(tela).png",
+  );
+  assert.equal(
+    formatarMarkdownArquivo("image", "/home/u/ws/doc/insumos/foto.png", "/home/u/ws/doc/artefatos"),
+    "![foto.png](../insumos/foto.png)",
+  );
+  assert.equal(
+    formatarMarkdownArquivo("image", "/home/u/ws/doc/insumos/print #1 (tela).png", "/home/u/ws/doc/artefatos"),
+    "![print #1 (tela).png](../insumos/print%20%231%20%28tela%29.png)",
+  );
+  assert.equal(
+    linkDeArquivo("/home/u/ws/doc/insumos/foto.png", "/home/u/ws/doc/artefatos/sub"),
+    "../../insumos/foto.png",
+  );
+  // documento real em itens/<código>-<slug>/...
+  assert.equal(
+    linkDeArquivo("/home/u/ws/itens/a3f9c21-proj/insumos/foto.png", "/home/u/ws/itens/a3f9c21-proj/artefatos"),
+    "../insumos/foto.png",
+  );
+  assert.equal(
+    linkDeArquivo("/home/u/ws/itens/b444444-outro/insumos/foto.png", "/home/u/ws/itens/a3f9c21-proj/artefatos"),
+    "file:///home/u/ws/itens/b444444-outro/insumos/foto.png",
+  );
+  // Windows
+  assert.equal(
+    linkDeArquivo("C:\\Users\\p\\ws\\doc\\insumos\\foto.png", "C:\\Users\\p\\ws\\doc\\artefatos"),
+    "../insumos/foto.png",
+  );
+  assert.equal(
+    linkDeArquivo("../insumos/foto.png", "C:\\Users\\p\\ws\\doc\\artefatos"),
+    "../insumos/foto.png",
+  );
+  assert.equal(
+    linkDeArquivo("C:\\Users\\p\\fora.txt", "C:\\Users\\p\\ws\\doc\\artefatos"),
+    "file:///C:/Users/p/fora.txt",
+  );
+  // preview de imagem com ../insumos/... (inclusive com caracteres codificados)
+  assert.ok(
+    srcDaImagem("../insumos/foto.png", "/home/u/ws/doc/artefatos")
+      .includes(encodeURIComponent("/home/u/ws/doc/insumos/foto.png")),
+  );
+  assert.ok(
+    srcDaImagem("../insumos/print%20%231%20%28tela%29.png", "/home/u/ws/doc/artefatos")
+      .includes(encodeURIComponent("/home/u/ws/doc/insumos/print #1 (tela).png")),
+  );
+  assert.equal(
+    relativo("/home/u/ws/doc/artefatos", "/home/u/ws/doc/insumos/foto.png"),
+    "../insumos/foto.png",
+  );
+});
+
+caso("CRLF: inserção múltipla de arquivos via texto(...) preserva \\r\\n sem injetar \\n cru", () => {
+  const v = tela("inicio\r\nfim\r\n");
+  const pos = v.state.doc.line(1).to;
+  const partes = [
+    formatarMarkdownArquivo("image", "/home/u/ws/doc/insumos/a.png", "/home/u/ws/doc/artefatos"),
+    formatarMarkdownArquivo("file", "/home/u/ws/doc/insumos/b.pdf", "/home/u/ws/doc/artefatos") + " ",
+  ];
+  const insercao = textoCm("\n" + partes.join("\n"));
+  v.dispatch({
+    changes: { from: pos, to: pos, insert: insercao },
+    selection: { anchor: pos + insercao.length },
+  });
+  const final = v.state.sliceDoc();
+  assert.equal(final, "inicio\r\n![a.png](../insumos/a.png)\r\n[b.pdf](../insumos/b.pdf) \r\nfim\r\n");
+  // garante que nenhum \n cru (sem \r imediatamente antes) foi injetado
+  assert.equal(/(^|[^\r])\n/.test(final), false);
 });
 
 console.log(`\n${feitos} casos, todos certos`);

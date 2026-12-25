@@ -268,7 +268,7 @@ export interface InfoArquivo {
 }
 
 export interface RespostaHidratacao202 {
-  status: "baixando" | "par_offline" | "rede_inativa";
+  status: "baixando" | "offline" | "par_offline" | "rede_inativa";
   bancada_id: string;
   arquivo_uuid: string;
   caminho_relativo: string;
@@ -289,6 +289,10 @@ export type ResultadoSyncHidratar =
 export type ResultadoRestaurarPasta =
   | { local: true; restaurada: boolean; arquivos?: number }
   | { local: false; hidratacao: RespostaHidratacao202 };
+
+export type RespostaRestaurarConversa =
+  | { local: false; hidratacao: RespostaHidratacao202 }
+  | ({ local: true } & ResultadoRestaurarConversa);
 
 export interface TransferenciaAtivaUi {
   bancada_id: string;
@@ -946,12 +950,29 @@ export const api = {
       "GET",
       `/conversas/${id}/eventos?antes_de=${encodeURIComponent(String(antesDe))}&limite=${encodeURIComponent(String(limite))}`,
     ),
+  conversa: async (id: number): Promise<ConversaResumo> => {
+    const r = await fetch(BASE + `/conversas/${id}`);
+    const dados = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      const err = new Error(dados.erro ?? `erro ${r.status}`) as Error & { status?: number };
+      err.status = r.status;
+      throw err;
+    }
+    return dados as ConversaResumo;
+  },
   analisarAposentarConversa: (id: number) =>
     req<AnaliseAposentarConversa>("GET", `/conversas/${id}/aposentar/analise`),
   aposentarConversa: (id: number, opcoes: OpcoesAposentarConversa) =>
     req<ResultadoAposentarConversa>("POST", `/conversas/${id}/aposentar`, opcoes),
-  restaurarConversa: (id: number) =>
-    req<ResultadoRestaurarConversa>("POST", `/conversas/${id}/restaurar`),
+  restaurarConversa: async (id: number): Promise<RespostaRestaurarConversa> => {
+    const r = await fetch(BASE + `/conversas/${id}/restaurar`, { method: "POST" });
+    const dados = await r.json().catch(() => ({}));
+    if (r.status === 202) {
+      return { local: false, hidratacao: dados as RespostaHidratacao202 };
+    }
+    if (!r.ok) throw new Error(dados.erro ?? `erro ${r.status}`);
+    return { local: true, ...(dados as ResultadoRestaurarConversa) };
+  },
   redeEnviarHandoff: (dados: { item_id?: number; conversa_id?: number }) =>
     reqRedeMutante<HandoffTelaInfo>("POST", "/rede/handoff", dados),
   redeResolverHandoff: (dados: { bancada_id: string; item_uuid?: string | null; conversa_uuid?: string | null }) =>
@@ -1324,14 +1345,19 @@ export interface ConversaResumo extends ConversaMetaBastao {
   pai_id?: number | null;
   titulo: string;
   agente: string;
+  modelo?: string | null;
   cwd: string | null;
+  pasta?: string | null;
   yolo: boolean;
   arquivada: boolean;
-  atualizada_em: string;
-  mensagens: number;
+  criado_em?: string;
+  atualizado_em?: string;
+  atualizada_em?: string;
+  estado?: Record<string, unknown> | null;
+  mensagens?: number;
   trabalhando?: boolean;
   pendencias?: number;
-  documento: { id: number | null; codigo: string | null; titulo: string | null };
+  documento?: { id: number | null; codigo: string | null; titulo: string | null };
   aposentada_em?: string | null;
   aposentada_zip?: string | null;
 }

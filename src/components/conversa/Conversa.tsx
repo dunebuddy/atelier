@@ -371,7 +371,7 @@ export async function novaConversa(item: number | null, agente: string, nova = t
  *  sincronizadas de outro PC). */
 export async function abrirConversaDaBancada(item: number | null, agente: string) {
   try {
-    const lista = await apiConversa.listar(item, false);
+    const lista = (await apiConversa.listar(item, false)).filter((c) => !c.arquivada && !c.aposentada_em);
     if (lista.length > 0) { abrir({ v: "conversa", id: lista[0].id }, true); return lista[0].id; }
     return await novaConversa(item, agente);
   } catch (e) {
@@ -505,6 +505,7 @@ function useConversa(id: number, visivel: boolean, reconectarSeq = 0) {
   const streamStore = useMemo(() => new StreamTextoStore(), [id]);
   const [conectado, setConectado] = useState(false);
   const [apagada, setApagada] = useState(false);
+  const [erroAbertura, setErroAbertura] = useState<string | null>(null);
   const ws = useRef<WebSocket | null>(null);
   const ouvintes = useRef(new Set<(d: AvisoWs) => void>());
   const eventosLenRef = useRef(0);
@@ -628,9 +629,12 @@ function useConversa(id: number, visivel: boolean, reconectarSeq = 0) {
     let vivo = true;
     let espera = 500;
     let timer = 0;
+    setErroAbertura(null);
+    setApagada(false);
     // telemetria: da abertura até a conversa na tela (as reconexões não contam)
     const medir = cronometro("abrir.conversa", aVista.current);
     const ligar = () => {
+      let recebeuNaTentativa = false;
       const q = WORKSPACE_DA_JANELA ? `?workspace=${encodeURIComponent(WORKSPACE_DA_JANELA)}` : "";
       const s = new WebSocket(`${WS}/conversas/${id}/ws${q}`);
       ws.current = s;
@@ -639,6 +643,8 @@ function useConversa(id: number, visivel: boolean, reconectarSeq = 0) {
         const d = JSON.parse(m.data);
         switch (d.op) {
           case "tudo": {
+            recebeuNaTentativa = true;
+            setErroAbertura(null);
             cancelarFlush();
             pendentesRef.current.clear();
             streamStore.limpar();
@@ -747,6 +753,59 @@ function useConversa(id: number, visivel: boolean, reconectarSeq = 0) {
       s.onclose = () => {
         setConectado(false);
         if (!vivo) return;
+        if (!recebeuNaTentativa) {
+          api.conversa(id)
+            .then((c) => {
+              if (!vivo) return;
+              if (c.aposentada_em) {
+                vivo = false;
+                setErroAbertura(null);
+                const estadoBruto = (c.estado && typeof c.estado === "object" ? c.estado : {}) as Estado;
+                setMeta({
+                  conversa: {
+                    id: c.id,
+                    uuid: c.uuid,
+                    item_id: c.item_id ?? null,
+                    pai_id: c.pai_id ?? null,
+                    titulo: c.titulo ?? "",
+                    agente: (c.agente || "claude") as AgenteId,
+                    cwd: c.cwd ?? c.pasta ?? null,
+                    yolo: Boolean(c.yolo),
+                    arquivada: Boolean(c.arquivada),
+                    mandatario_device_id: c.mandatario_device_id,
+                    mandatario_geracao: c.mandatario_geracao,
+                    mandatario_turno_ativo: c.mandatario_turno_ativo,
+                    mandatario_turno_id: c.mandatario_turno_id,
+                    ultimo_os: c.ultimo_os,
+                    aposentada_em: c.aposentada_em,
+                    aposentada_zip: c.aposentada_zip ?? null,
+                  },
+                  estado: estadoBruto,
+                  trabalhando: false,
+                  iniciando: false,
+                  fila: [],
+                  equipe: [],
+                  pendencias: [],
+                });
+                medir("aposentada");
+                return;
+              }
+              timer = window.setTimeout(ligar, espera);
+              espera = Math.min(espera * 2, 8000);
+            })
+            .catch((err: Error & { status?: number }) => {
+              if (!vivo) return;
+              if (err?.status === 404) {
+                vivo = false;
+                setErroAbertura("Esta conversa não existe mais ou foi apagada.");
+                medir("nao_encontrada");
+                return;
+              }
+              timer = window.setTimeout(ligar, espera);
+              espera = Math.min(espera * 2, 8000);
+            });
+          return;
+        }
         timer = window.setTimeout(ligar, espera);
         espera = Math.min(espera * 2, 8000);
       };
@@ -784,6 +843,8 @@ function useConversa(id: number, visivel: boolean, reconectarSeq = 0) {
           mandatario_geracao: convRem.mandatario_geracao ?? prev.conversa.mandatario_geracao,
           mandatario_turno_ativo: convRem.mandatario_turno_ativo ?? prev.conversa.mandatario_turno_ativo,
           mandatario_turno_id: convRem.mandatario_turno_id !== undefined ? convRem.mandatario_turno_id : prev.conversa.mandatario_turno_id,
+          aposentada_em: convRem.aposentada_em !== undefined ? convRem.aposentada_em : prev.conversa.aposentada_em,
+          aposentada_zip: convRem.aposentada_zip !== undefined ? convRem.aposentada_zip : prev.conversa.aposentada_zip,
         },
         estado: (d.estado as Estado | undefined) ?? prev.estado,
         trabalhando: typeof d.trabalhando === "boolean" ? d.trabalhando : prev.trabalhando,
@@ -792,6 +853,7 @@ function useConversa(id: number, visivel: boolean, reconectarSeq = 0) {
         sugestao: d.sugestao !== undefined ? (d.sugestao as string | null) : prev.sugestao,
         equipe: Array.isArray(d.equipe) ? (d.equipe as Trabalho[]) : prev.equipe,
         pendencias: Array.isArray(d.pendencias) ? (d.pendencias as Pendencia[]) : prev.pendencias,
+        assunto_atual: d.assunto_atual !== undefined ? (d.assunto_atual as Meta["assunto_atual"]) : prev.assunto_atual,
       };
     };
     switch (op) {
@@ -1007,6 +1069,7 @@ function useConversa(id: number, visivel: boolean, reconectarSeq = 0) {
     streamStore,
     conectado,
     apagada,
+    erroAbertura,
     mandar,
     recarregarWs,
     aplicarStreamingRemoto,
@@ -3047,6 +3110,10 @@ function Compositor({ meta, mandar, ouvintes, rascunho, setRascunho, referencias
         avisar("Use /assunto <nome do assunto>");
         return;
       }
+      if (ehRemota) {
+        avisar(MOTIVO_SO_LOCAL);
+        return;
+      }
       mandar({ op: "dividir_assunto", nome: nomeAssunto });
       setRascunho("");
       return;
@@ -3156,7 +3223,22 @@ function Compositor({ meta, mandar, ouvintes, rascunho, setRascunho, referencias
       {sugestoes.length > 0 && (
         <div className="cv-sugestoes">
           {sugestoes.map((c, k) => (
-            <button key={c.nome} ref={k === sel ? (el) => el?.scrollIntoView({ block: "nearest" }) : undefined} className={k === sel ? "atual" : ""} onMouseDown={(e) => { e.preventDefault(); setRascunho(`/${c.nome} `); caixa.current?.focus(); }}>
+            <button
+              key={c.nome}
+              ref={k === sel ? (el) => el?.scrollIntoView({ block: "nearest" }) : undefined}
+              className={k === sel ? "atual" : ""}
+              onMouseDown={(e) => {
+                e.preventDefault();
+                const textoCmd = `/${c.nome} `;
+                setRascunho(textoCmd);
+                setSel(0);
+                requestAnimationFrame(() => {
+                  caixa.current?.focus();
+                  caixa.current?.setSelectionRange(textoCmd.length, textoCmd.length);
+                  setCursor(textoCmd.length);
+                });
+              }}
+            >
               <OrigemComando origem={c.origem} agente={agente} /> <b>{c.uso ?? `/${c.nome}`}</b> <span>{c.descricao}</span>
             </button>
           ))}
@@ -3239,7 +3321,23 @@ function Compositor({ meta, mandar, ouvintes, rascunho, setRascunho, referencias
             const semTecla = !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey;
             const noFim = e.currentTarget.selectionStart === rascunho.length;
             if (semTecla && (e.key === "Tab" || (e.key === "ArrowRight" && noFim))) { e.preventDefault(); setRascunho(`/${nome} `); return; }
-            if (semTecla && e.key === "Enter" && !e.nativeEvent.isComposing) { e.preventDefault(); enviar(`/${nome}`); setSel(0); return; }
+            if (semTecla && e.key === "Enter" && !e.nativeEvent.isComposing) {
+              e.preventDefault();
+              if (nome === "assunto") {
+                const textoAssunto = "/assunto ";
+                setRascunho(textoAssunto);
+                setSel(0);
+                requestAnimationFrame(() => {
+                  caixa.current?.focus();
+                  caixa.current?.setSelectionRange(textoAssunto.length, textoAssunto.length);
+                  setCursor(textoAssunto.length);
+                });
+                return;
+              }
+              enviar(`/${nome}`);
+              setSel(0);
+              return;
+            }
           }
           if (sugerida && (e.key === "Tab" || e.key === "ArrowRight") && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey) { e.preventDefault(); aceitar(); return; }
           // ↑ com a caixa vazia: a última da fila volta para edição
@@ -3559,7 +3657,7 @@ function Lista({ meta, ir, abrirEmNovaAba, abrirAoLado, esconder, largura, arras
   aoSelecionarAposentada: (c: Resumo) => void;
   aoLimparAposentada: () => void;
   aoPedirAposentar: (c: Pick<Resumo, "id" | "titulo">) => void;
-  aoRestaurarAposentada: (c: Pick<Resumo, "id" | "titulo">) => void;
+  aoRestaurarAposentada: (c: Resumo) => void;
 }) {
   const item = meta.conversa.item_id;
   const naTela = useVisivel() && visivel;
@@ -3869,18 +3967,37 @@ function BotaoSelecao({ rolagem, aoResponder }: { rolagem: React.RefObject<HTMLD
   );
 }
 
+interface EstadoRestauracaoConversa {
+  conversaId: number;
+  fase: "restaurando" | "baixando" | "erro";
+  mensagem?: string;
+  arquivoUuid?: string;
+  caminhoRelativo?: string;
+  progressoPct?: number;
+  tamanhoBytes?: number;
+}
+
 /** Cartão exibido no lugar do fio quando o usuário abre ou seleciona uma conversa aposentada (sem abrir WebSocket). */
 function CartaoConversaAposentada({
   conversa,
-  restaurando,
+  estadoRestauracao,
   onRestaurar,
   onVoltar,
 }: {
   conversa: Pick<InfoConversa, "id" | "titulo" | "agente" | "aposentada_em" | "aposentada_zip">;
-  restaurando: boolean;
+  estadoRestauracao?: EstadoRestauracaoConversa | null;
   onRestaurar: () => void;
   onVoltar?: () => void;
 }) {
+  const estado = estadoRestauracao && estadoRestauracao.conversaId === conversa.id ? estadoRestauracao : null;
+  const restaurando = estado?.fase === "restaurando";
+  const baixando = estado?.fase === "baixando";
+  const erro = estado?.fase === "erro" ? estado.mensagem : null;
+  const ocupado = restaurando || baixando;
+  const detalheProgresso =
+    baixando && (estado.tamanhoBytes ?? 0) > 0
+      ? ` (${Math.max(0, Math.min(100, Math.round(estado.progressoPct ?? 0)))}% · ${formatarBytes(estado.tamanhoBytes!)})`
+      : "";
   return (
     <div className="cv-aposentada-tela">
       <div className="cv-aposentada-cartao" role="region" aria-label="Conversa aposentada">
@@ -3898,9 +4015,29 @@ function CartaoConversaAposentada({
             <code>{conversa.aposentada_zip}</code>
           </div>
         )}
+        {baixando && (
+          <div className="cv-aposentada-desc" role="status" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+            <Loader2 size={14} className="cv-gira" />
+            <span>{(estado.mensagem ?? "Baixando arquivo da conversa de outro computador…") + detalheProgresso}</span>
+          </div>
+        )}
+        {erro && (
+          <div className="cv-bastao-alerta erro" role="alert" style={{ textAlign: "left" }}>
+            <AlertTriangle size={14} style={{ flexShrink: 0 }} />
+            <span>{erro}</span>
+          </div>
+        )}
         <div className="cv-aposentada-acoes">
-          <button type="button" className="cv-botao" disabled={restaurando} onClick={onRestaurar}>
-            {restaurando ? <><Loader2 size={14} className="cv-gira" /> Restaurando…</> : <><RotateCw size={14} /> Restaurar conversa</>}
+          <button type="button" className="cv-botao" disabled={ocupado} onClick={onRestaurar}>
+            {baixando ? (
+              <><Loader2 size={14} className="cv-gira" /> Baixando arquivo…</>
+            ) : restaurando ? (
+              <><Loader2 size={14} className="cv-gira" /> Restaurando…</>
+            ) : erro ? (
+              <><RotateCw size={14} /> Tentar novamente</>
+            ) : (
+              <><RotateCw size={14} /> Restaurar conversa</>
+            )}
           </button>
           {onVoltar && (
             <button type="button" className="cv-aviso-botao" disabled={restaurando} onClick={onVoltar}>
@@ -3946,6 +4083,7 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
     streamStore,
     conectado,
     apagada,
+    erroAbertura,
     mandar: mandarWs,
     recarregarWs,
     aplicarStreamingRemoto,
@@ -4334,10 +4472,16 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
   const [renomeando, setRenomeando] = useState(false);
   const [modalAposentar, setModalAposentar] = useState<{ id: number; titulo: string; analise: AnaliseAposentarConversa } | null>(null);
   const [aposentadaSelecionada, setAposentadaSelecionada] = useState<Resumo | null>(null);
-  const [restaurandoAposentada, setRestaurandoAposentada] = useState(false);
+  const [estadoRestauracao, setEstadoRestauracao] = useState<EstadoRestauracaoConversa | null>(null);
+  const montadoRef = useRef(true);
+  useEffect(() => {
+    montadoRef.current = true;
+    return () => { montadoRef.current = false; };
+  }, []);
 
   useEffect(() => {
     setAposentadaSelecionada(null);
+    setEstadoRestauracao(null);
   }, [id]);
 
   const cancelarEspera = useCallback(
@@ -4388,11 +4532,34 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
 
   const restaurarConversaAposentada = useCallback(
     async (alvo: { id: number; titulo?: string }) => {
-      setRestaurandoAposentada(true);
+      setEstadoRestauracao({ conversaId: alvo.id, fase: "restaurando" });
       try {
-        const r = await api.restaurarConversa(alvo.id);
+        const res = await api.restaurarConversa(alvo.id);
+        if (!montadoRef.current) return;
+        if (!res.local) {
+          const h = res.hidratacao;
+          if (h.status === "baixando") {
+            setEstadoRestauracao({
+              conversaId: alvo.id,
+              fase: "baixando",
+              mensagem: "Baixando arquivo da conversa de outro computador…",
+              arquivoUuid: h.arquivo_uuid,
+              caminhoRelativo: h.caminho_relativo,
+              progressoPct: h.progresso_pct,
+              tamanhoBytes: h.tamanho_bytes,
+            });
+          } else {
+            const msg =
+              h.status === "rede_inativa"
+                ? "O arquivo desta conversa está em outro computador e o Warp está inativo. Ative a rede para restaurar."
+                : "O arquivo desta conversa está em outro computador que está offline. Conecte o outro computador e tente novamente.";
+            setEstadoRestauracao({ conversaId: alvo.id, fase: "erro", mensagem: msg });
+          }
+          return;
+        }
+        setEstadoRestauracao(null);
         avisar(
-          `Conversa restaurada (${r.total_eventos} evento${r.total_eventos === 1 ? "" : "s"}${r.arquivos ? `, ${r.arquivos} arquivo${r.arquivos === 1 ? "" : "s"}` : ""}).${r.aviso ? ` ${r.aviso}` : ""}`,
+          `Conversa restaurada (${res.total_eventos} evento${res.total_eventos === 1 ? "" : "s"}${res.arquivos ? `, ${res.arquivos} arquivo${res.arquivos === 1 ? "" : "s"}` : ""}).${res.aviso ? ` ${res.aviso}` : ""}`,
         );
         setAposentadaSelecionada(null);
         setVersaoLista((v) => v + 1);
@@ -4402,13 +4569,78 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
           irPara(alvo.id);
         }
       } catch (e) {
+        if (!montadoRef.current) return;
+        const msg = e instanceof Error ? e.message : String(e);
+        setEstadoRestauracao({ conversaId: alvo.id, fase: "erro", mensagem: msg });
         falhou(e);
-      } finally {
-        setRestaurandoAposentada(false);
       }
     },
     [id, irPara],
   );
+
+  useEffect(() => {
+    if (!estadoRestauracao || estadoRestauracao.fase !== "baixando") return;
+    const { conversaId, arquivoUuid, caminhoRelativo } = estadoRestauracao;
+    let ativo = true;
+    const armarTimeout = () =>
+      window.setTimeout(() => {
+        if (!ativo) return;
+        setEstadoRestauracao((atual) =>
+          atual && atual.conversaId === conversaId && atual.fase === "baixando"
+            ? {
+                conversaId,
+                fase: "erro",
+                mensagem: "O download do arquivo da conversa demorou demais. Verifique o outro computador e tente novamente.",
+              }
+            : atual,
+        );
+      }, 90_000);
+    let timeoutId = armarTimeout();
+
+    const aoRede = (ev: Event) => {
+      if (!ativo) return;
+      const d = (ev as CustomEvent<EventoRedeTela>).detail;
+      if (!d || d.acao !== "rede") return;
+      const bateUuid = Boolean(d.arquivo_uuid && arquivoUuid && d.arquivo_uuid === arquivoUuid);
+      const bateCaminho = Boolean(d.caminho_relativo && caminhoRelativo && d.caminho_relativo === caminhoRelativo);
+      if (!bateUuid && !bateCaminho) return;
+
+      if (d.evento === "arquivo_pronto") {
+        window.clearTimeout(timeoutId);
+        void restaurarConversaAposentada({ id: conversaId });
+        return;
+      }
+      if (d.evento === "arquivo_erro" || d.evento === "transferencia_erro") {
+        window.clearTimeout(timeoutId);
+        setEstadoRestauracao({
+          conversaId,
+          fase: "erro",
+          mensagem: d.erro || "Não foi possível baixar o arquivo da conversa do outro computador. Tente novamente.",
+        });
+        return;
+      }
+      if (typeof d.progresso_pct === "number") {
+        window.clearTimeout(timeoutId);
+        timeoutId = armarTimeout();
+        setEstadoRestauracao((atual) =>
+          atual && atual.conversaId === conversaId && atual.fase === "baixando"
+            ? {
+                ...atual,
+                progressoPct: d.progresso_pct,
+                tamanhoBytes: typeof d.tamanho_bytes === "number" ? d.tamanho_bytes : atual.tamanhoBytes,
+              }
+            : atual,
+        );
+      }
+    };
+
+    window.addEventListener("atelier:rede", aoRede);
+    return () => {
+      ativo = false;
+      window.clearTimeout(timeoutId);
+      window.removeEventListener("atelier:rede", aoRede);
+    };
+  }, [estadoRestauracao?.conversaId, estadoRestauracao?.fase, estadoRestauracao?.arquivoUuid, estadoRestauracao?.caminhoRelativo, restaurarConversaAposentada]);
 
   const recarregarAgentes = useCallback(() => {
     return apiConversa.agentes().then((lista) => {
@@ -4437,7 +4669,7 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
   // título da aba
   const titulo = meta?.conversa.titulo || "Conversa nova";
   useEffect(() => { if (meta) rotular(titulo); }, [titulo, meta != null]); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => { if (meta) setVersaoLista((v) => v + 1); }, [meta?.conversa.titulo, meta?.conversa.agente, meta?.conversa.arquivada]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (meta) setVersaoLista((v) => v + 1); }, [meta?.conversa.titulo, meta?.conversa.agente, meta?.conversa.arquivada, meta?.conversa.aposentada_em]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { if (apagada) fechar(); }, [apagada]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // se você estava no fim, continua no fim, seja qual for o motivo de a altura mudar: mensagem nova, imagem ou gráfico
@@ -4890,6 +5122,15 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
   const fecharMudanca = useCallback(() => setVendo(null), []);
 
   if (!meta) {
+    if (erroAbertura) {
+      return (
+        <div className="cv-tela cv-carregando">
+          <AlertTriangle size={16} />
+          <span>{erroAbertura}</span>
+          <button type="button" className="cv-aviso-botao" onClick={fechar}>Fechar aba</button>
+        </div>
+      );
+    }
     return <div className="cv-tela cv-carregando"><Loader2 size={16} className="cv-gira" /> {conectado ? "abrindo a conversa…" : "conectando…"}</div>;
   }
   const c = meta.conversa;
@@ -5146,7 +5387,10 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
           }}
           aoLimparAposentada={() => setAposentadaSelecionada(null)}
           aoPedirAposentar={(alvo) => { void abrirAposentarConversa(alvo); }}
-          aoRestaurarAposentada={(alvo) => { void restaurarConversaAposentada(alvo); }}
+          aoRestaurarAposentada={(alvo) => {
+            if (alvo.id !== id) setAposentadaSelecionada(alvo);
+            void restaurarConversaAposentada(alvo);
+          }}
         />
       )}
       <div className="cv-meio">
@@ -5170,7 +5414,7 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
             </header>
             <CartaoConversaAposentada
               conversa={conversaAposentadaVisivel}
-              restaurando={restaurandoAposentada}
+              estadoRestauracao={estadoRestauracao}
               onRestaurar={() => { void restaurarConversaAposentada(conversaAposentadaVisivel); }}
               onVoltar={aposentadaSelecionada && !c.aposentada_em ? () => setAposentadaSelecionada(null) : undefined}
             />

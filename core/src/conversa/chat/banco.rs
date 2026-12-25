@@ -838,6 +838,7 @@ mod testes {
             id, uuid: format!("uuid-chat-{id}"), item_id: None, titulo: titulo.into(), titulo_manual: false, agente: "claude".into(), sessao: None, sessao_agente: None, cwd: None, yolo: true,
             estado: serde_json::json!({}), criada_em: "2026-12-16T09:00:00-03:00".into(), atualizada_em: String::new(), arquivada: false, pai_id: None,
             mandatario_device_id: String::new(), mandatario_geracao: 0, mandatario_turno_ativo: "ocioso".into(), mandatario_turno_id: None, ultimo_os: String::new(),
+            aposentada_em: None, aposentada_zip: None,
         }
     }
 

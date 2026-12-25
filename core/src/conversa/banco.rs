@@ -121,6 +121,8 @@ pub struct Linha {
     pub mandatario_turno_ativo: String,
     pub mandatario_turno_id: Option<String>,
     pub ultimo_os: String,
+    pub aposentada_em: Option<String>,
+    pub aposentada_zip: Option<String>,
 }
 
 impl Linha {
@@ -134,11 +136,13 @@ impl Linha {
             "mandatario_turno_ativo": self.mandatario_turno_ativo,
             "mandatario_turno_id": self.mandatario_turno_id,
             "ultimo_os": self.ultimo_os,
+            "aposentada_em": self.aposentada_em,
+            "aposentada_zip": self.aposentada_zip,
         })
     }
 }
 
-const COLUNAS: &str = "id, item_id, titulo, titulo_manual, agente, sessao, sessao_agente, cwd, yolo, estado, criada_em, atualizada_em, arquivada, pai_id, uuid, mandatario_device_id, mandatario_geracao, mandatario_turno_ativo, mandatario_turno_id, ultimo_os";
+const COLUNAS: &str = "id, item_id, titulo, titulo_manual, agente, sessao, sessao_agente, cwd, yolo, estado, criada_em, atualizada_em, arquivada, pai_id, uuid, mandatario_device_id, mandatario_geracao, mandatario_turno_ativo, mandatario_turno_id, ultimo_os, aposentada_em, aposentada_zip";
 
 fn da_linha(r: &rusqlite::Row) -> rusqlite::Result<Linha> {
     let mut estado = serde_json::from_str(&r.get::<_, String>(9)?).unwrap_or(json!({}));
@@ -167,6 +171,8 @@ fn da_linha(r: &rusqlite::Row) -> rusqlite::Result<Linha> {
             .unwrap_or_else(|| "ocioso".into()),
         mandatario_turno_id: r.get(18)?,
         ultimo_os: r.get::<_, Option<String>>(19)?.unwrap_or_default(),
+        aposentada_em: r.get::<_, Option<String>>(20)?.filter(|s| !s.trim().is_empty()),
+        aposentada_zip: r.get::<_, Option<String>>(21)?.filter(|s| !s.trim().is_empty()),
     })
 }
 
@@ -1376,10 +1382,10 @@ fn consulta_listagem(filtro: &str) -> String {
 fn json_da_listagem(r: &rusqlite::Row) -> rusqlite::Result<Value> {
     let l = da_linha(r)?;
     let mut j = l.json();
-    j["documento"] = json!({ "id": l.item_id, "codigo": r.get::<_, Option<String>>(20)?, "titulo": r.get::<_, Option<String>>(21)? });
-    j["mensagens"] = json!(r.get::<_, i64>(22)?);
+    j["documento"] = json!({ "id": l.item_id, "codigo": r.get::<_, Option<String>>(22)?, "titulo": r.get::<_, Option<String>>(23)? });
+    j["mensagens"] = json!(r.get::<_, i64>(24)?);
     // fora da memória só as perguntas esperam; a conversa viva conta o resto (mod.rs, `listar`)
-    j["pendencias"] = json!(r.get::<_, i64>(23)?);
+    j["pendencias"] = json!(r.get::<_, i64>(25)?);
     Ok(j)
 }
 

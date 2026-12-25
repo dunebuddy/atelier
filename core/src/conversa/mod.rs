@@ -21,7 +21,7 @@ pub mod medicao;
 pub mod cross_os;
 pub mod desfazer;
 mod erros;
-mod esperas;
+pub mod esperas;
 mod mcp_login;
 mod mudou;
 pub mod orquestra;
@@ -393,6 +393,7 @@ impl Quadro {
         json!({
             "conversa": self.linha.json(), "estado": estado, "trabalhando": self.trabalhando,
             "iniciando": self.iniciando, "fila": fila, "sugestao": self.sugestao, "equipe": self.equipe, "pendencias": self.pendencias,
+            "assunto_atual": assunto::assunto_atual(&self.eventos),
         })
     }
 
@@ -557,6 +558,22 @@ fn chave(workspace: &str) -> String {
 
 static TELA: std::sync::OnceLock<tokio::sync::broadcast::Sender<String>> = std::sync::OnceLock::new();
 static AVISAR_SYNC: std::sync::OnceLock<Arc<dyn Fn(&str) + Send + Sync>> = std::sync::OnceLock::new();
+#[cfg(feature = "rede")]
+static REDE_GERENTE: std::sync::RwLock<Option<Arc<crate::rede::gerente::RedeGerente>>> =
+    std::sync::RwLock::new(None);
+#[cfg(feature = "rede")]
+static TURNOS_ATIVOS_DETECTOR: AtomicUsize = AtomicUsize::new(0);
+
+/// Registra o `RedeGerente` para que os atores de conversa possam emitir sinais de atenção de tela (#150).
+#[cfg(feature = "rede")]
+pub fn registrar_rede(rede: Arc<crate::rede::gerente::RedeGerente>) {
+    *REDE_GERENTE.write().unwrap_or_else(|e| e.into_inner()) = Some(rede);
+}
+
+#[cfg(feature = "rede")]
+fn rede_gerente() -> Option<Arc<crate::rede::gerente::RedeGerente>> {
+    REDE_GERENTE.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
 
 /// O canal da tela (o mesmo dos hooks dos agentes de terminal): a conversa avisa nele quando trabalha, espera você ou
 /// termina, para a aba e o workspace acenderem como os agentes do terminal. A sessão é `-id` (não colide com terminal).
@@ -696,6 +713,11 @@ fn obter(workspace: &str, id: i64) -> Result<Arc<Viva>, Erro> {
     let conn = conexao_ator(workspace)?;
     let _ = banco::finalizar_eventos_pendentes_sync(&conn, id);
     let linha = banco::ler(&conn, id)?;
+    if linha.aposentada_em.is_some() {
+        return Err(Erro::Invalido(
+            "esta conversa está aposentada; restaure-a antes de abrir ou enviar mensagens".into(),
+        ));
+    }
     let eventos = banco::eventos(&conn, id)?;
     let nota = orquestra::recuperar(workspace, &conn, id, |c| vivas.contains_key(&(chave(workspace), c)));
     // `VIVAS` está presa aqui: a saúde sai de `vivas`, sem travar de novo. Os motivos da fila (outras bancadas vivas) vêm no `rodar`.
@@ -935,6 +957,24 @@ pub enum Cmd {
         conclusao: Option<String>,
         detalhe: Option<String>,
     },
+    /// Timer agendado em `conversa_timers` venceu dentro da janela de tolerância (esperas.rs)
+    TimerVencido {
+        espera_id: u64,
+        motivo: String,
+        mensagem: String,
+        nota_atraso: Option<String>,
+        vez_disparada: i64,
+        max_vezes: i64,
+        proxima_vez: Option<(i64, i64)>,
+    },
+    /// Cancelamento de uma espera/timer pela interface (esperas.rs)
+    CancelarEspera { id: u64 },
+    /// Divide a conversa em um novo assunto (#72)
+    DividirAssunto { nome: String, sugestao_evento: Option<usize> },
+    /// Recusa uma sugestão de divisão de assunto feita pelo agente (#72)
+    RejeitarAssunto { sugestao_evento: usize },
+    /// Desfaz um divisor de assunto marcando `desfeito: true` (#72)
+    DesfazerAssunto { evento: usize },
     Fechar,
 }
 
@@ -963,6 +1003,8 @@ struct Ator {
     quebrar_bloco: bool,
     /// a próxima mensagem leva a conversa inteira (sessão nova depois de troca, ou sem como retomar)
     precisa_historico: bool,
+    /// divisão ou desfazimento de assunto ocorrido durante turno/fila: encerra e zera sessão antes da próxima mensagem
+    reiniciar_sessao_proxima: bool,
     /// recebendo o histórico de uma sessão importada (`session/load`): vira evento
     carregando: bool,
     /// o fluxo que está chegando aos pedaços: (tipo, índice, id da mensagem)
@@ -1038,6 +1080,13 @@ struct Ator {
     /// o que os comandos do agente mudam nos arquivos
     vigia: mudou::Vigia,
     chat: chat::NoAtor,
+    /// Detector universal de turno silencioso com processo externo (#150, Fatia 2)
+    #[cfg(feature = "rede")]
+    monitor_espera: crate::rede::tela_detector::MonitorEsperaAgente,
+    #[cfg(feature = "rede")]
+    workspace_id_cache: Option<String>,
+    #[cfg(feature = "rede")]
+    turno_contado_detector: bool,
 }
 
 async fn receber(e: &mut Option<mpsc::UnboundedReceiver<Entrada>>) -> Option<Entrada> {
@@ -1189,14 +1238,29 @@ impl Ator {
         };
         let uuid = banco::uuid_da_conversa(&conn, id).unwrap_or_else(|_| id.to_string());
         let precisa_historico = tem_retomada_pendente(&workspace, id);
+        #[cfg(feature = "rede")]
+        let workspace_id_cache = conn
+            .query_row(
+                "SELECT valor FROM sync_meta WHERE chave = ?1",
+                [crate::contratos_v1::META_CHAVE_WORKSPACE_ID_SQL],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()
+            .filter(|s| !s.trim().is_empty());
         let mut a = Ator {
             viva, conn, workspace, id, uuid, cliente: None, entrada: None, sessao_viva: None, agente_vivo: agente, yolo_vivo: false, aceita_imagem: true, turno: None, fora_do_turno: false, quebrar_bloco: false,
-            precisa_historico, carregando: false, corrente: None, ferramentas: HashMap::new(), nota, planejar_aplicado: None, formularios: HashMap::new(),
+            precisa_historico, reiniciar_sessao_proxima: false, carregando: false, corrente: None, ferramentas: HashMap::new(), nota, planejar_aplicado: None, formularios: HashMap::new(),
             compactacoes: HashMap::new(), permissoes: HashMap::new(), sujos: BTreeSet::new(), streaming_sem_sync: BTreeSet::new(), linha_suja: false,
             medicao_inicio: None, medicao_uso: Default::default(), medicao_custo_sessao: None, medicao_custo_base: None,
             ultimo_sinal: Instant::now(), enviado_em: None, respondeu: false, partida_fria: false, sem_tela: None, sem_tela_involuntario: None, teve_tela: false, aba_fechada: false, sem_uso: None, soltar_logo: false, falhou_ao_gravar: false, avisado: None, empurrada: None, segundo_plano: vec![], proximo_componente: n as u64 + 1,
             orquestrar_aplicado: false, pai, entregar: None, contou: String::new(), contou_em: Instant::now(), ultima_atividade: Instant::now(), ultima_atividade_iso: db::agora(), alerta_enviado: None, vigia: Default::default(), chat: Default::default(),
             mcp_logins: HashMap::new(), mcp_sem_login: BTreeSet::new(), mudo: None, mcp_fim: None,
+            #[cfg(feature = "rede")]
+            monitor_espera: crate::rede::tela_detector::MonitorEsperaAgente::novo(),
+            #[cfg(feature = "rede")]
+            workspace_id_cache,
+            #[cfg(feature = "rede")]
+            turno_contado_detector: false,
         };
         a.mcp_retomar();
         a.retomar_esperas_vigiadas();
@@ -1234,6 +1298,8 @@ impl Ator {
                     self.gravar();
                     self.cuidar_da_tarefa();
                     self.cuidar_das_esperas();
+                    #[cfg(feature = "rede")]
+                    self.cuidar_detector_tela();
                     self.mcp_vigiar().await;
                     self.cuidar_do_chat().await;
                     self.ver_se_fechou();
@@ -1244,6 +1310,11 @@ impl Ator {
             }
         }
         self.medir_turno(true);
+        #[cfg(feature = "rede")]
+        {
+            self.limpar_detector_espera();
+            self.atualizar_turno_detector(false);
+        }
         self.encerrar_agente();
         self.gravar();
         limpar_permissoes_locais_conversa(self.id);
@@ -1265,6 +1336,7 @@ impl Ator {
             && !(self.filha() && self.entregar.is_some())
             && self.ocupado().is_none()
             && self.nota.is_none()
+            && !self.reiniciar_sessao_proxima
             && !self.em_chamado()
             && !self.falhou_ao_gravar
             && self.q(|q| q.fila.is_empty() && !(self.precisa_historico && q.linha.sessao.is_some()) && !chat::pergunta_aberta(&q.eventos))
@@ -1455,6 +1527,13 @@ impl Ator {
     }
 
     fn marcar_turno_bastao(&mut self, ativo: bool, turno_id: Option<&str>) {
+        #[cfg(feature = "rede")]
+        {
+            self.atualizar_turno_detector(ativo);
+            if !ativo {
+                self.limpar_detector_espera();
+            }
+        }
         if banco::atualizar_turno_bastao(&self.conn, self.id, ativo, turno_id).is_ok() {
             let estado = if ativo { "executando" } else { "ocioso" }.to_string();
             let tid = turno_id.map(String::from);
@@ -1462,6 +1541,81 @@ impl Ator {
                 q.linha.mandatario_turno_ativo = estado;
                 q.linha.mandatario_turno_id = tid;
             });
+        }
+    }
+
+    #[cfg(feature = "rede")]
+    fn atualizar_turno_detector(&mut self, ativo: bool) {
+        if ativo && !self.turno_contado_detector {
+            self.turno_contado_detector = true;
+            let antes = TURNOS_ATIVOS_DETECTOR.fetch_add(1, Ordering::AcqRel);
+            if antes == 0
+                && let Some(r) = rede_gerente()
+            {
+                r.definir_turno_agente_ativo_detector(true);
+            }
+        } else if !ativo && self.turno_contado_detector {
+            self.turno_contado_detector = false;
+            let antes = TURNOS_ATIVOS_DETECTOR.fetch_sub(1, Ordering::AcqRel);
+            if antes <= 1
+                && let Some(r) = rede_gerente()
+            {
+                r.definir_turno_agente_ativo_detector(false);
+            }
+        }
+    }
+
+    #[cfg(feature = "rede")]
+    fn limpar_detector_espera(&mut self) {
+        if let Some(sinal) = self.monitor_espera.encerrar_conversa(&self.uuid)
+            && let Some(rede) = rede_gerente()
+        {
+            rede.notificar_tela_atencao(
+                sinal.workspace_id,
+                sinal.conversa_uuid,
+                sinal.episodio_id,
+                sinal.origem,
+                sinal.resumo,
+                sinal.ativo,
+                sinal.ttl_segs,
+            );
+        }
+    }
+
+    #[cfg(feature = "rede")]
+    fn cuidar_detector_tela(&mut self) {
+        let Some(rede) = rede_gerente() else {
+            return;
+        };
+        let em_turno_local = self.q(|q| q.trabalhando)
+            && self.turno.is_some()
+            && self.verificar_mandatario_local().is_ok();
+        if !em_turno_local {
+            self.limpar_detector_espera();
+            return;
+        }
+        let cfg = rede.config_detector_tela();
+        let pid = self.cliente.as_ref().and_then(|c| c.pid());
+        let silencio = self.ultima_atividade.elapsed().as_secs();
+        let tem_pendencia_acp =
+            !self.permissoes.is_empty() || !self.formularios.is_empty() || !self.mcp_logins.is_empty();
+        if let Some(sinal) = self.monitor_espera.avaliar_turno_silencioso(
+            &self.uuid,
+            self.workspace_id_cache.as_deref(),
+            pid,
+            silencio,
+            tem_pendencia_acp,
+            &cfg,
+        ) {
+            rede.notificar_tela_atencao(
+                sinal.workspace_id,
+                sinal.conversa_uuid,
+                sinal.episodio_id,
+                sinal.origem,
+                sinal.resumo,
+                sinal.ativo,
+                sinal.ttl_segs,
+            );
         }
     }
 
@@ -1525,9 +1679,14 @@ impl Ator {
                 nova_linha.mandatario_geracao.max(0) as u64,
                 false,
             );
-            // O vigia de CI só escreve onde este dispositivo é o mandatário: com o bastão fora, ele para.
-            if !banco::eh_mandatario_local(&nova_linha, &local_dev) {
-                esperas::cancelar_vigias_da_conversa(&self.workspace, self.id);
+            // O vigia de CI e os timers locais só valem onde este dispositivo é o mandatário: com o bastão fora, param.
+            if !banco::eh_mandatario_local(&nova_linha, &local_dev) || nova_linha.arquivada || nova_linha.aposentada_em.is_some() {
+                esperas::cancelar_tudo_da_conversa(&self.workspace, self.id);
+            }
+            #[cfg(feature = "rede")]
+            {
+                self.limpar_detector_espera();
+                self.atualizar_turno_detector(false);
             }
             self.encerrar_agente();
             self.turno = None;
@@ -1582,7 +1741,15 @@ impl Ator {
             q.linha.mandatario_turno_ativo = nova_linha.mandatario_turno_ativo;
             q.linha.mandatario_turno_id = nova_linha.mandatario_turno_id;
             q.linha.ultimo_os = nova_linha.ultimo_os;
+            q.linha.aposentada_em = nova_linha.aposentada_em.clone();
+            q.linha.aposentada_zip = nova_linha.aposentada_zip.clone();
         });
+        if nova_linha.arquivada || nova_linha.aposentada_em.is_some() {
+            esperas::cancelar_tudo_da_conversa(&self.workspace, self.id);
+            if nova_linha.aposentada_em.is_some() {
+                self.encerrar_agente();
+            }
+        }
 
         // 2. Faz flush dos eventos sujos locais para o SQLite (mantendo eventos em andamento em
         //    `streaming_sem_sync` sem emitir sync_op prematura e preservando `self.corrente` e turno ativo).
@@ -1719,7 +1886,7 @@ impl Ator {
 
         // A3: guard RAII garante descongelamento de toda a árvore em qualquer retorno ou erro.
         let _descongelar_guard = orquestra::DescongelarGuard::congelar(&self.workspace, arvore_ids.clone());
-        esperas::cancelar_vigias_da_arvore(&self.workspace, &arvore_ids);
+        esperas::cancelar_tudo_da_arvore(&self.workspace, &arvore_ids);
 
         if forcar_parar {
             orquestra::parar_tarefas_locais(&self.workspace, &arvore_ids);
@@ -2366,6 +2533,11 @@ impl Ator {
     }
 
     fn encerrar_agente(&mut self) {
+        #[cfg(feature = "rede")]
+        {
+            self.limpar_detector_espera();
+            self.atualizar_turno_detector(false);
+        }
         self.mcp_expirar();
         if let Some(c) = self.cliente.take() {
             c.encerrar();
@@ -2458,6 +2630,9 @@ impl Ator {
                     está de pé (assunto paralelo), não mexa nela.\n\
                     \x20 - `conversas`, `ler_conversa`, `buscar_conversas`: as outras conversas da árvore desta bancada (documento pai, \
                     filhos, irmãos). Consulte quando o Paulo citar algo que foi conversado antes.\n\
+                    \x20 - `sugerir_assunto`: ");
+        s.push_str(assunto::regra_prompt_sugerir_assunto());
+        s.push_str("\n\
                     \x20 - Swarm (`chat`, `falar`): os outros agentes do atelier, cada um com o próprio trabalho. O endereço é workspace/número.\n\
                     \x20   - Chame outro só quando o Paulo pedir. Ele não vê esta conversa: diga o contexto, a pergunta e o que precisa de volta. \
                     Depois encerre o turno; a resposta chega sozinha.\n\
@@ -2941,9 +3116,153 @@ impl Ator {
             Cmd::EsperaConcluida { id, fim, resumo, status_externo, conclusao, detalhe } => {
                 self.concluir_espera(id, fim, resumo, status_externo, conclusao, detalhe).await;
             }
+            Cmd::TimerVencido {
+                espera_id,
+                motivo,
+                mensagem,
+                nota_atraso,
+                vez_disparada,
+                max_vezes,
+                proxima_vez,
+            } => {
+                self.processar_timer_vencido(
+                    espera_id,
+                    motivo,
+                    mensagem,
+                    nota_atraso,
+                    vez_disparada,
+                    max_vezes,
+                    proxima_vez,
+                )
+                .await;
+            }
+            Cmd::CancelarEspera { id } => {
+                if let Err(e) = self.cancelar_espera_pela_tela(id) {
+                    self.aviso(&e, "aviso");
+                }
+            }
+            Cmd::DividirAssunto { nome, sugestao_evento } => {
+                self.dividir_assunto(nome, sugestao_evento);
+            }
+            Cmd::RejeitarAssunto { sugestao_evento } => {
+                self.rejeitar_assunto(sugestao_evento);
+            }
+            Cmd::DesfazerAssunto { evento } => {
+                self.desfazer_assunto(evento);
+            }
             Cmd::Chat(p) => self.pedido_do_chat(p).await,
             Cmd::Fechar => {}
         }
+    }
+
+    fn dividir_assunto(&mut self, nome: String, sugestao_evento: Option<usize>) {
+        if let Err(msg) = self.verificar_mandatario_local() {
+            self.aviso(&msg, "aviso");
+            return;
+        }
+        if self.filha() {
+            return;
+        }
+        let nome_norm = assunto::normalizar_nome(&nome);
+        if nome_norm.is_empty() {
+            self.aviso("Informe um nome para o novo assunto.", "aviso");
+            return;
+        }
+        if let Some(ev_idx) = sugestao_evento
+            && self.q(|q| {
+                q.eventos
+                    .get(ev_idx)
+                    .is_some_and(|e| e["tipo"] == "sugestao_assunto")
+            })
+        {
+            self.mudar_evento(ev_idx, |e| e["estado"] = json!("aceita"));
+        }
+        self.corrente = None;
+        self.novo_evento(json!({
+            "tipo": "assunto",
+            "nome": nome_norm,
+            "hora": db::agora(),
+            "desfeito": false,
+        }));
+        let ocioso = self.turno.is_none()
+            && self.q(|q| !q.trabalhando && !q.iniciando && q.fila.is_empty());
+        if ocioso {
+            self.encerrar_agente();
+            self.mudar_linha(|l| {
+                l.sessao = None;
+                l.sessao_agente = None;
+            });
+            self.precisa_historico = true;
+            self.reiniciar_sessao_proxima = false;
+        } else {
+            self.reiniciar_sessao_proxima = true;
+        }
+        self.meta();
+        self.gravar();
+    }
+
+    fn rejeitar_assunto(&mut self, sugestao_evento: usize) {
+        if let Err(msg) = self.verificar_mandatario_local() {
+            self.aviso(&msg, "aviso");
+            return;
+        }
+        let nome = self.q(|q| {
+            q.eventos
+                .get(sugestao_evento)
+                .filter(|e| e["tipo"] == "sugestao_assunto")
+                .and_then(|e| e["nome"].as_str())
+                .map(String::from)
+        });
+        let Some(nome) = nome else {
+            return;
+        };
+        self.mudar_evento(sugestao_evento, |e| e["estado"] = json!("recusada"));
+        let chave = assunto::chave_normalizada(&nome);
+        if !chave.is_empty() {
+            self.mudar_linha(|l| {
+                if !l.estado["assuntos_recusados"].is_array() {
+                    l.estado["assuntos_recusados"] = json!([]);
+                }
+                if let Some(arr) = l.estado["assuntos_recusados"].as_array_mut()
+                    && !arr.iter().any(|v| v.as_str() == Some(chave.as_str()))
+                {
+                    arr.push(json!(chave));
+                }
+            });
+        }
+        self.meta();
+        self.gravar();
+    }
+
+    fn desfazer_assunto(&mut self, evento: usize) {
+        if let Err(msg) = self.verificar_mandatario_local() {
+            self.aviso(&msg, "aviso");
+            return;
+        }
+        let valido = self.q(|q| {
+            q.eventos
+                .get(evento)
+                .is_some_and(|e| e["tipo"] == "assunto" && e["desfeito"] != true)
+        });
+        if !valido {
+            return;
+        }
+        self.mudar_evento(evento, |e| e["desfeito"] = json!(true));
+        let ocioso = self.turno.is_none()
+            && self.q(|q| !q.trabalhando && !q.iniciando && q.fila.is_empty());
+        if ocioso {
+            self.encerrar_agente();
+            self.mudar_linha(|l| {
+                l.sessao = None;
+                l.sessao_agente = None;
+            });
+            self.precisa_historico = true;
+            self.reiniciar_sessao_proxima = false;
+        } else {
+            self.reiniciar_sessao_proxima = true;
+        }
+        self.meta();
+        self.gravar();
     }
 
     /// Para o turno atual: o fim dele manda a primeira da fila. Sem turno (a conversa foi encerrada com a fila cheia),
@@ -2993,6 +3312,10 @@ impl Ator {
     }
 
     async fn enviar_com_referencias(&mut self, texto: String, anexos: Vec<Value>, referencias: Vec<referencias::Referencia>, oculto: bool, retorno: Option<Value>) {
+        if self.q(|q| q.linha.aposentada_em.is_some()) {
+            self.aviso("Esta conversa está aposentada; restaure-a antes de enviar mensagens.", "aviso");
+            return;
+        }
         if let Err(msg) = self.verificar_mandatario_local() {
             self.aviso(&msg, "aviso");
             return;
@@ -3000,6 +3323,15 @@ impl Ator {
         if self.q(|q| q.trabalhando || q.iniciando) {
             self.por_na_fila(texto, anexos, referencias, oculto, None, retorno);
             return;
+        }
+        if self.reiniciar_sessao_proxima {
+            self.encerrar_agente();
+            self.mudar_linha(|l| {
+                l.sessao = None;
+                l.sessao_agente = None;
+            });
+            self.precisa_historico = true;
+            self.reiniciar_sessao_proxima = false;
         }
         self.mcp_turno_acabou();
         let agente = self.q(|q| q.linha.agente.clone());
@@ -3104,7 +3436,7 @@ impl Ator {
         if self.precisa_historico && !compactar && !cru {
             // a mensagem de agora já está no fio, menos a resposta a uma pergunta, que não tem balão
             let ultimo = self.q(|q| q.eventos.len().saturating_sub(!oculto as usize));
-            let historia = self.q(|q| transcricao(&q.eventos[..ultimo]));
+            let historia = self.q(|q| montar_historia_assunto_atual(&q.eventos[..ultimo]));
             let de = self.q(|q| q.eventos.iter().rev().find(|e| e["tipo"] == "troca").and_then(|e| e["de"].as_str().map(String::from)));
             let origem = match de {
                 Some(d) if d != agente => format!("começou com outro agente ({}) e agora continua com você", agentes::nome(&d)),
@@ -3774,8 +4106,46 @@ impl Ator {
                 Ok(json!("Pergunta mostrada ao Paulo. Encerre o turno agora: a resposta dele chega como a próxima mensagem."))
             }
             "dispensar_pergunta" => self.dispensar_pergunta(a),
+            "sugerir_assunto" => {
+                if self.pai.is_some() {
+                    return Err("apenas a conversa principal pode sugerir divisão de assunto".into());
+                }
+                let nome_bruto = a["nome"].as_str().unwrap_or("");
+                let nome_norm = assunto::normalizar_nome(nome_bruto);
+                let motivo = a["motivo"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.chars().take(240).collect::<String>());
+                let validacao = self.q(|q| {
+                    let recusados: Vec<String> = q.linha.estado["assuntos_recusados"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect();
+                    assunto::pode_sugerir(&q.eventos, &recusados, &nome_norm)
+                });
+                validacao.map_err(String::from)?;
+                self.corrente = None;
+                self.novo_evento(json!({
+                    "tipo": "sugestao_assunto",
+                    "agente": agente,
+                    "nome": nome_norm,
+                    "motivo": motivo,
+                    "estado": "aberta",
+                    "hora": db::agora(),
+                }));
+                self.gravar();
+                Ok(json!(format!(
+                    "Sugestão de novo assunto \"{nome_norm}\" mostrada ao Paulo. Continue a resposta normalmente."
+                )))
+            }
             "chat" | "falar" => self.no_chat(nome, a),
-            "esperando" => self.esperando(a),
+            "esperando" => {
+                let norm = normalizar_args_esperando(a)?;
+                self.esperando(&norm)
+            }
             outro => Err(format!("ferramenta desconhecida: {outro}")),
         }
     }
@@ -4150,6 +4520,10 @@ pub fn transcricao(eventos: &[Value]) -> String {
                 "\n--- a conversa passou de {} para {} ---\n",
                 agentes::nome(e["de"].as_str().unwrap_or("")), agentes::nome(e["para"].as_str().unwrap_or(""))
             )),
+            "assunto" if e["desfeito"] != true => s.push_str(&format!(
+                "\n--- assunto: {} ---\n",
+                e["nome"].as_str().unwrap_or("")
+            )),
             "componente" => s.push_str(&format!("- [{}] mostrou ao Paulo: {}\n", ag(e), cortar(&e["spec"].to_string(), 600))),
             "pergunta" => s.push_str(&format!(
                 "- [{}] perguntou: {} → resposta: {}\n", ag(e), e["spec"]["pergunta"].as_str().unwrap_or(""),
@@ -4169,6 +4543,87 @@ pub fn transcricao(eventos: &[Value]) -> String {
         s = format!("(o começo da conversa foi cortado; leia com a ferramenta `ler_conversa`)\n{}", &s[i..]);
     }
     s
+}
+
+/// Monta a história enviada ao agente ao iniciar uma sessão limpa:
+/// fatia apenas o assunto atual (`assunto::intervalo_assunto_atual`) e prefixa o resumo enxuto dos
+/// assuntos anteriores (`assunto::resumo_assuntos_anteriores_prompt`). Sem divisores ativos, equivale a `transcricao`.
+fn montar_historia_assunto_atual(eventos: &[Value]) -> String {
+    let (inicio, anteriores) = assunto::intervalo_assunto_atual(eventos);
+    let resumo_ant = assunto::resumo_assuntos_anteriores_prompt(&anteriores);
+    let trans = transcricao(&eventos[inicio..]);
+    match (resumo_ant.is_empty(), trans.trim().is_empty()) {
+        (true, _) => trans,
+        (false, true) => resumo_ant,
+        (false, false) => format!("{resumo_ant}\n\n{trans}"),
+    }
+}
+
+/// Normaliza os argumentos da tool MCP `esperando` aceitando `acao: "registrar" | "encerrar" | "cancelar"`
+/// antes de encaminhar ao motor `esperas::anotar_com_acao`.
+fn normalizar_args_esperando(a: &Value) -> Result<Value, String> {
+    let Some(acao) = a["acao"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(a.clone());
+    };
+    match acao {
+        "cancelar" => Ok(a.clone()),
+        "registrar" => {
+            let mut copia = a.clone();
+            if let Some(obj) = copia.as_object_mut() {
+                obj.remove("acao");
+                if obj.contains_key("id") && !obj["id"].is_null() {
+                    return Err("para registrar uma espera/timer não informe `id`".into());
+                }
+            }
+            Ok(copia)
+        }
+        "encerrar" => {
+            if a["id"].as_u64().is_none() {
+                return Err("para encerrar uma espera, informe `id` e `fim`".into());
+            }
+            let mut copia = a.clone();
+            if let Some(obj) = copia.as_object_mut() {
+                obj.remove("acao");
+            }
+            Ok(copia)
+        }
+        _ => Err("`acao` inválida: use \"registrar\", \"encerrar\" ou \"cancelar\"".into()),
+    }
+}
+
+/// Verifica se alguma conversa da árvore está em uso em `VIVAS` (tela/assinante, turno, fila, pendência ou equipe ativa).
+fn arvore_em_uso_em_vivas(workspace: &str, arvore_ids: &[i64]) -> bool {
+    for &cid in arvore_ids {
+        if let Some(v) = viva_se_houver(workspace, cid) {
+            if v.tem_assinantes() {
+                return true;
+            }
+            let q = v.quadro.lock().unwrap_or_else(|e| e.into_inner());
+            let equipe_ativa = q.equipe.iter().any(|t| {
+                matches!(t["estado"].as_str(), Some("fila" | "rodando" | "esperando"))
+            });
+            if q.trabalhando || q.iniciando || !q.fila.is_empty() || !q.pendencias.is_empty() || equipe_ativa {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Remove da memória (`VIVAS`) conversas da árvore que estejam paradas/ociosas antes de aposentar.
+/// Retorna quantas foram soltas.
+fn soltar_vivas_ociosas_para_aposentar(workspace: &str, arvore_ids: &[i64]) -> usize {
+    let mut soltas = 0usize;
+    let mut vivas = VIVAS.lock().unwrap_or_else(|e| e.into_inner());
+    for &cid in arvore_ids {
+        let k = (chave(workspace), cid);
+        if let Some(v) = vivas.remove(&k) {
+            let _ = v.cmd.send(Cmd::Fechar);
+            limpar_permissoes_locais_conversa(cid);
+            soltas += 1;
+        }
+    }
+    soltas
 }
 
 // ---------- HTTP e WebSocket ----------
@@ -4239,6 +4694,9 @@ pub async fn mudar(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<Va
     // conversa viva: o ator é dono da linha; muda no quadro dele e grava
     let viva = viva_se_houver(&banc.caminho, id);
     let arquivou = d["arquivada"] == true;
+    if arquivou {
+        esperas::cancelar_tudo_da_conversa(&banc.caminho, id);
+    }
     let aplicar = move |l: &mut Linha| {
         if let Some(t) = d["titulo"].as_str() {
             l.titulo = t.trim().to_string();
@@ -4288,7 +4746,7 @@ pub async fn mudar(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<Va
 
 pub async fn apagar(State(b): State<Banco>, Path(id): Path<i64>) -> R {
     let banc = workspace_de(&b)?;
-    esperas::cancelar_vigias_da_conversa(&banc.caminho, id);
+    esperas::cancelar_tudo_da_conversa(&banc.caminho, id);
     let caminho = banc.caminho.clone();
     bloqueando(move || { orquestra::dispensar(&caminho, &conexao(&caminho)?, id); Ok(()) }).await?;
     if let Some(v) = VIVAS.lock().unwrap_or_else(|e| e.into_inner()).remove(&(chave(&banc.caminho), id)) {
@@ -4300,6 +4758,135 @@ pub async fn apagar(State(b): State<Banco>, Path(id): Path<i64>) -> R {
     tokio::time::sleep(Duration::from_millis(300)).await;
     bloqueando(move || { banco::apagar_e_limpar(&banc.caminho, &conexao(&banc.caminho)?, id)?; chat::conversa_apagada(&banc.caminho, id); Ok(()) }).await?;
     Ok(Json(json!({ "ok": true })))
+}
+
+/// `GET /api/conversas/{id}/aposentar/analise`: calcula a análise prévia antes de aposentar a conversa (#76).
+pub async fn analisar_aposentar(State(b): State<Banco>, Path(id): Path<i64>) -> R {
+    let banc = workspace_de(&b)?;
+    let caminho = banc.caminho.clone();
+    let res = bloqueando(move || {
+        let conn = conexao(&caminho)?;
+        let arvore_ids = banco::arvore_completa_ids(&conn, id).unwrap_or_else(|_| vec![id]);
+        let em_uso = arvore_em_uso_em_vivas(&caminho, &arvore_ids);
+        let analise = aposentar::analisar_conversa_com_estado(
+            &conn,
+            std::path::Path::new(&caminho),
+            id,
+            em_uso,
+        )?;
+        serde_json::to_value(analise).map_err(|e| Erro::Invalido(e.to_string()))
+    })
+    .await?;
+    Ok(Json(res))
+}
+
+/// `POST /api/conversas/{id}/aposentar`: empacota a conversa (e filhas/pasta) em `aposentados/` e limpa eventos locais (#76).
+pub async fn aposentar_rota(State(b): State<Banco>, Path(id): Path<i64>, body: axum::body::Bytes) -> R {
+    let opcoes: aposentar::OpcoesAposentarConversa = if body.iter().all(|x| x.is_ascii_whitespace()) {
+        Default::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|e| Erro::Invalido(format!("opções inválidas para aposentar conversa: {e}")))?
+    };
+    let banc = workspace_de(&b)?;
+    let caminho = banc.caminho.clone();
+    let caminho_arvore = caminho.clone();
+    let (arvore_ids, em_uso) = bloqueando(move || {
+        let conn = conexao(&caminho_arvore)?;
+        let ids = banco::arvore_completa_ids(&conn, id).unwrap_or_else(|_| vec![id]);
+        let em_uso = arvore_em_uso_em_vivas(&caminho_arvore, &ids);
+        Ok((ids, em_uso))
+    })
+    .await?;
+
+    if !em_uso {
+        esperas::cancelar_tudo_da_arvore(&caminho, &arvore_ids);
+        let soltas = soltar_vivas_ociosas_para_aposentar(&caminho, &arvore_ids);
+        if soltas > 0 {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+    }
+
+    let caminho_exec = caminho.clone();
+    let res = bloqueando(move || {
+        let conn = conexao(&caminho_exec)?;
+        let resultado = aposentar::aposentar_conversa_com_estado(
+            &conn,
+            std::path::Path::new(&caminho_exec),
+            id,
+            opcoes,
+            em_uso,
+        )?;
+        chat::agente_mudou(&caminho_exec, id);
+        serde_json::to_value(resultado).map_err(|e| Erro::Invalido(e.to_string()))
+    })
+    .await?;
+    crate::api::notificar_sync_caminho(&b, &banc.caminho);
+    Ok(Json(res))
+}
+
+/// `POST /api/conversas/{id}/restaurar`: restaura uma conversa aposentada, hidratando o `.zip` via Lazy Load quando remoto (#76).
+pub async fn restaurar_rota(State(b): State<Banco>, Path(id): Path<i64>) -> Response {
+    let banc = match workspace_de(&b) {
+        Ok(bc) => bc,
+        Err(e) => return e.into_response(),
+    };
+    let raiz = PathBuf::from(&banc.caminho);
+
+    #[cfg(feature = "rede")]
+    {
+        let caminho_zip = banc.caminho.clone();
+        let zip_rel = match bloqueando(move || {
+            let conn = conexao(&caminho_zip)?;
+            let l = banco::ler(&conn, id)?;
+            Ok(l.aposentada_zip)
+        })
+        .await
+        {
+            Ok(v) => v,
+            Err(e) => return e.into_response(),
+        };
+        if let Some(zip_rel) = zip_rel
+            && !raiz.join(&zip_rel).is_file()
+        {
+            let caminho_man = banc.caminho.clone();
+            let zip_rel_consulta = zip_rel.clone();
+            let no_manifesto = bloqueando(move || {
+                let conn = conexao(&caminho_man)?;
+                crate::sync::arquivos::buscar_ativo_por_caminho(&conn, &zip_rel_consulta)
+            })
+            .await
+            .ok()
+            .flatten()
+            .is_some();
+            if no_manifesto {
+                match crate::explorador::hidratar_relativo_lazy(&b, &raiz, &zip_rel, None).await {
+                    Ok(crate::explorador::ResultadoLazy::Local(_)) => {}
+                    Ok(crate::explorador::ResultadoLazy::Aceito202(payload)) => {
+                        return crate::explorador::resposta_202(payload);
+                    }
+                    Err(e) => return e.into_response(),
+                }
+            }
+        }
+    }
+
+    let caminho_rest = banc.caminho.clone();
+    let raiz_rest = raiz.clone();
+    match bloqueando(move || {
+        let conn = conexao(&caminho_rest)?;
+        let res = aposentar::restaurar_conversa(&conn, &raiz_rest, id)?;
+        chat::agente_mudou(&caminho_rest, id);
+        Ok(res)
+    })
+    .await
+    {
+        Ok(res) => {
+            crate::api::notificar_sync_caminho(&b, &banc.caminho);
+            Json(res).into_response()
+        }
+        Err(e) => e.into_response(),
+    }
 }
 
 /// `GET /api/conversas/{id}/eventos?antes_de=<seq>&limite=<N>`: página anterior de eventos da conversa,
@@ -4831,11 +5418,50 @@ pub async fn ferramenta(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Js
         }
         "ler_conversa" => {
             let alvo = args["id"].as_i64().unwrap_or(id);
+            let listar_assuntos = args["listar_assuntos"] == true;
+            let filtro_assunto = args.get("assunto").filter(|v| !v.is_null()).cloned();
             let r = bloqueando(move || {
                 let conn = conexao(&caminho)?;
                 let l = banco::ler(&conn, alvo)?;
                 let ev = banco::eventos(&conn, alvo)?;
-                let t = transcricao(&ev);
+                if listar_assuntos {
+                    let assuntos = assunto::listar_assuntos(&ev);
+                    return Ok(json!({
+                        "ok": true,
+                        "resultado": {
+                            "conversa": l.id,
+                            "titulo": l.titulo,
+                            "assuntos": assuntos,
+                        }
+                    }));
+                }
+                let (slice, cabecalho_extra): (&[Value], String) = match &filtro_assunto {
+                    Some(filtro) => match assunto::resolver_assunto(&ev, filtro) {
+                        Some(info) => (
+                            &ev[info.inicio_seq..info.fim_seq],
+                            format!(" — Assunto {}: {}", info.indice, info.nome),
+                        ),
+                        None => {
+                            let disponiveis = assunto::listar_assuntos(&ev);
+                            let msg = if disponiveis.is_empty() {
+                                format!("a conversa {} ainda não possui divisão por assunto", l.id)
+                            } else {
+                                let nomes: Vec<String> = disponiveis
+                                    .iter()
+                                    .map(|a| format!("{}: {}", a.indice, a.nome))
+                                    .collect();
+                                format!(
+                                    "assunto não encontrado na conversa {} (disponíveis: {})",
+                                    l.id,
+                                    nomes.join(", ")
+                                )
+                            };
+                            return Ok(json!({ "ok": false, "erro": msg }));
+                        }
+                    },
+                    None => (&ev[..], String::new()),
+                };
+                let t = transcricao(slice);
                 let desde = args["desde"].as_u64().unwrap_or(0) as usize;
                 let max = args["max"].as_u64().unwrap_or(60_000).clamp(2000, 200_000) as usize;
                 let mut ini = desde.min(t.len());
@@ -4847,10 +5473,21 @@ pub async fn ferramenta(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Js
                     fim -= 1;
                 }
                 let mais = (fim < t.len()).then(|| format!("\n\n(continua: chame de novo com desde = {fim})"));
-                Ok(json!(format!("# Conversa {} — {} ({})\n{}{}", l.id, l.titulo, agentes::nome(&l.agente), &t[ini..fim], mais.unwrap_or_default())))
+                Ok(json!({
+                    "ok": true,
+                    "resultado": format!(
+                        "# Conversa {} — {} ({}){}\n{}{}",
+                        l.id,
+                        l.titulo,
+                        agentes::nome(&l.agente),
+                        cabecalho_extra,
+                        &t[ini..fim],
+                        mais.unwrap_or_default()
+                    )
+                }))
             })
             .await?;
-            Ok(Json(json!({ "ok": true, "resultado": r })))
+            Ok(Json(r))
         }
         "buscar_conversas" => {
             let texto = args["texto"].as_str().unwrap_or("").to_string();
@@ -4976,6 +5613,13 @@ async fn ligar(socket: WebSocket, viva: Arc<Viva>) {
             "digitando" => Cmd::Chat(chat::Pedido::Digitando(d["sim"] == true)),
             "enviar_agora" => Cmd::EnviarAgora { id: d["id"].as_u64().unwrap_or(0) },
             "aba_fechada" => Cmd::AbaFechada,
+            "cancelar_espera" => Cmd::CancelarEspera { id: d["id"].as_u64().unwrap_or(0) },
+            "dividir_assunto" => Cmd::DividirAssunto {
+                nome: d["nome"].as_str().unwrap_or("").to_string(),
+                sugestao_evento: d["sugestao_evento"].as_u64().map(|x| x as usize),
+            },
+            "rejeitar_assunto" => Cmd::RejeitarAssunto { sugestao_evento: i("sugestao_evento") },
+            "desfazer_assunto" => Cmd::DesfazerAssunto { evento: i("evento") },
             _ => continue,
         };
         if viva.cmd.send(c).is_err() {
@@ -6635,6 +7279,173 @@ mod testes_paginacao_e_ciclo_de_vida {
         // Mesmo com `sem_uso` recente (None), tarefa filha já entregue sai imediatamente
         assert!(ator.soltar(&rx), "tarefa filha após entrega deve sair de VIVAS sem esperar PARADA");
         assert!(!VIVAS.lock().unwrap().contains_key(&chave_mapa));
+
+        drop(ator);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn dividir_rejeitar_desfazer_assunto_e_transcricao_do_assunto_atual() {
+        let (dir, mut ator, _rx, cid) = preparar_ator_em_disco(2);
+        // Popula assunto inicial com mensagem do usuário e resposta
+        ator.q(|q| {
+            q.eventos = vec![
+                json!({ "tipo": "usuario", "texto": "primeira frente", "hora": "2026-12-25T10:00:00Z" }),
+                json!({ "tipo": "texto", "agente": "claude", "texto": "resposta da primeira frente", "hora": "2026-12-25T10:00:05Z" }),
+            ];
+            q.linha.sessao = Some("sess-antiga".into());
+            q.linha.sessao_agente = Some("claude".into());
+        });
+        assert_eq!(ator.q(|q| q.resumo()["assunto_atual"].clone()), Value::Null);
+
+        // 1) Agente sugere assunto via ferramenta MCP (não interrompe turno)
+        let res_sug = ator
+            .ferramenta("sugerir_assunto", &json!({ "nome": "  Deploy   CI ", "motivo": "Outra frente" }))
+            .unwrap();
+        assert!(res_sug.as_str().unwrap().contains("Deploy CI"));
+        let idx_sug = ator.q(|q| q.eventos.len() - 1);
+        assert_eq!(ator.q(|q| q.eventos[idx_sug]["tipo"].clone()), json!("sugestao_assunto"));
+        assert_eq!(ator.q(|q| q.eventos[idx_sug]["estado"].clone()), json!("aberta"));
+
+        // Duplicata aberta bloqueada
+        assert!(ator.ferramenta("sugerir_assunto", &json!({ "nome": "deploy ci" })).is_err());
+
+        // 2) Usuário rejeita sugestão -> marca recusada e persiste em assuntos_recusados
+        ator.comando(Cmd::RejeitarAssunto { sugestao_evento: idx_sug }).await;
+        assert_eq!(ator.q(|q| q.eventos[idx_sug]["estado"].clone()), json!("recusada"));
+        let linha_db = banco::ler(&ator.conn, cid).unwrap();
+        assert!(
+            linha_db.estado["assuntos_recusados"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("deploy ci"))
+        );
+        // Não pode sugerir novamente o recusado
+        assert!(ator.ferramenta("sugerir_assunto", &json!({ "nome": "Deploy CI" })).is_err());
+
+        // 3) Nova sugestão + divisão estando ocioso -> aceita sugestão, grava divisor e zera sessão
+        ator.ferramenta("sugerir_assunto", &json!({ "nome": "Auth OAuth" })).unwrap();
+        let idx_sug2 = ator.q(|q| q.eventos.len() - 1);
+        ator.comando(Cmd::DividirAssunto {
+            nome: "Auth OAuth".into(),
+            sugestao_evento: Some(idx_sug2),
+        })
+        .await;
+        assert_eq!(ator.q(|q| q.eventos[idx_sug2]["estado"].clone()), json!("aceita"));
+        let idx_div = ator.q(|q| q.eventos.len() - 1);
+        assert_eq!(ator.q(|q| q.eventos[idx_div]["tipo"].clone()), json!("assunto"));
+        assert_eq!(ator.q(|q| q.eventos[idx_div]["desfeito"].clone()), json!(false));
+        assert!(ator.precisa_historico);
+        assert!(!ator.reiniciar_sessao_proxima);
+        assert_eq!(ator.q(|q| q.linha.sessao.clone()), None);
+        assert_eq!(ator.q(|q| q.resumo()["assunto_atual"]["nome"].clone()), json!("Auth OAuth"));
+
+        // Adiciona mensagem no novo assunto e confere que a história para o agente só traz o assunto atual
+        ator.q(|q| {
+            q.eventos.push(json!({ "tipo": "usuario", "texto": "configurar oauth", "hora": "2026-12-25T10:10:00Z" }));
+        });
+        let historia = ator.q(|q| montar_historia_assunto_atual(&q.eventos));
+        assert!(historia.contains("Assuntos anteriores"), "{historia}");
+        assert!(historia.contains("Assunto inicial"), "{historia}");
+        assert!(historia.contains("configurar oauth"), "{historia}");
+        assert!(!historia.contains("primeira frente"), "assunto anterior não deve vazar: {historia}");
+
+        // 4) Divisão enquanto ocupado -> NÃO mata turno nem perde fila, apenas marca reiniciar_sessao_proxima
+        ator.q(|q| {
+            q.trabalhando = true;
+            q.fila.push(json!({ "id": 1, "texto": "na fila" }));
+            q.linha.sessao = Some("sess-ocupada".into());
+        });
+        ator.comando(Cmd::DividirAssunto { nome: "Terceira Frente".into(), sugestao_evento: None }).await;
+        assert!(ator.reiniciar_sessao_proxima);
+        assert_eq!(ator.q(|q| q.fila.len()), 1);
+        assert_eq!(ator.q(|q| q.linha.sessao.clone()), Some("sess-ocupada".into()));
+        let idx_div2 = ator.q(|q| q.eventos.len() - 1);
+        assert_eq!(ator.q(|q| q.resumo()["assunto_atual"]["nome"].clone()), json!("Terceira Frente"));
+
+        // 5) Desfazer assunto -> marca desfeito=true (sem deletar) e volta assunto anterior
+        ator.q(|q| {
+            q.trabalhando = false;
+            q.fila.clear();
+        });
+        ator.comando(Cmd::DesfazerAssunto { evento: idx_div2 }).await;
+        assert_eq!(ator.q(|q| q.eventos[idx_div2]["desfeito"].clone()), json!(true));
+        assert_eq!(ator.q(|q| q.resumo()["assunto_atual"]["nome"].clone()), json!("Auth OAuth"));
+        assert!(ator.precisa_historico);
+
+        // 6) Filha não pode chamar sugerir_assunto
+        ator.pai = Some(999);
+        assert!(ator.ferramenta("sugerir_assunto", &json!({ "nome": "Qualquer" })).is_err());
+
+        drop(ator);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn esperando_com_timer_fora_do_orquestrar_e_cancelar_espera_cmd() {
+        let (dir, mut ator, _rx, cid) = preparar_ator_em_disco(1);
+        // Garante que NÃO está no modo Orquestrar
+        assert_ne!(ator.q(|q| q.linha.estado["orquestrar"].clone()), json!(true));
+
+        // Registra timer usando acao: "registrar" (como exposto no MCP)
+        let res = ator
+            .ferramenta(
+                "esperando",
+                &json!({
+                    "acao": "registrar",
+                    "o_que": "Conferir deploy",
+                    "acordar_em_seg": 45,
+                    "mensagem": "Verifique se o deploy subiu",
+                }),
+            )
+            .unwrap();
+        assert!(res.as_str().unwrap().contains("Timer 1 agendado"), "{res}");
+
+        let timer_estado: String = ator
+            .conn
+            .query_row(
+                "SELECT estado FROM conversa_timers WHERE conversa_id = ?1 AND espera_id = 1",
+                [cid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(timer_estado, "ativo");
+
+        // Disparo de Cmd::TimerVencido com conversa ocupada enfileira como so_agente
+        ator.q(|q| q.trabalhando = true);
+        ator.comando(Cmd::TimerVencido {
+            espera_id: 1,
+            motivo: "Conferir deploy".into(),
+            mensagem: "Verifique se o deploy subiu".into(),
+            nota_atraso: None,
+            vez_disparada: 1,
+            max_vezes: 2,
+            proxima_vez: Some((2, 9_999_999_999_999)),
+        })
+        .await;
+        assert!(
+            ator.q(|q| q.fila.iter().any(|m| m["so_agente"] == true
+                && m["texto"].as_str().unwrap_or("").contains("Verifique se o deploy subiu"))),
+            "timer vencido durante turno ocupado deve entrar na fila como so_agente"
+        );
+        ator.q(|q| {
+            q.trabalhando = false;
+            q.fila.clear();
+        });
+
+        // Cancelamento via Cmd::CancelarEspera (botão × da tela)
+        ator.comando(Cmd::CancelarEspera { id: 1 }).await;
+        let esp = ator.q(|q| q.linha.estado["esperas"][0].clone());
+        assert_eq!(esp["fim"], json!("cancelado"));
+        let timer_estado_pos: String = ator
+            .conn
+            .query_row(
+                "SELECT estado FROM conversa_timers WHERE conversa_id = ?1 AND espera_id = 1",
+                [cid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(timer_estado_pos, "cancelado");
 
         drop(ator);
         let _ = std::fs::remove_dir_all(&dir);

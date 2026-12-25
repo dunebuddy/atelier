@@ -8732,9 +8732,22 @@ impl RedeGerente {
             let g = Arc::clone(self);
             let Ok(Ok(msg)) = tokio::task::spawn_blocking(move || {
                 let geracao_antes = g.geracao_estado_companion();
-                let msg = g.montar_estado_rede_companion_sync(pk)?;
+                let (msg, autorizadas_catalogo, teve_erro_transitorio) =
+                    g.montar_estado_rede_companion_detalhado_sync(pk)?;
                 if g.geracao_estado_companion() != geracao_antes {
                     g.estado_rede_notify.notify_one();
+                    return Ok(None);
+                }
+                if teve_erro_transitorio {
+                    // Erro transitório de SQLite ao ler algum workspace: só cancela recursos de
+                    // workspaces confirmadamente revogados ou desabilitados localmente, sem abortar
+                    // assinaturas ativas nem empurrar snapshot incompleto ao Companion.
+                    if !g.cancelar_recursos_companion_se_geracao_igual(&pk, geracao_antes, |wid| {
+                        !autorizadas_catalogo.iter().any(|id| id == wid)
+                            || !g.workspace_habilitado_localmente(wid)
+                    }) {
+                        g.estado_rede_notify.notify_one();
+                    }
                     return Ok(None);
                 }
                 if let MensagemRpc::CompanionEstadoRede { workspaces_autorizados, .. } = &msg
@@ -13435,7 +13448,20 @@ impl RedeGerente {
                                                     break;
                                                 }
                                             }
-                                            Err(broadcast::error::RecvError::Closed) => break,
+                                            Err(broadcast::error::RecvError::Closed) => {
+                                                // Sinaliza ao assinante (Companion/Par) que o canal fechou e precisa
+                                                // re-assinar/recarregar o snapshot, em vez de morrer em silêncio.
+                                                let quadro = MensagemRpc::ConversaStreaming {
+                                                    workspace_id: bid_ev.clone(),
+                                                    conversa_uuid: cu_ev.clone(),
+                                                    mandatario_geracao: geracao_atual,
+                                                    evento: json!({ "op": "atrasou" }),
+                                                };
+                                                if let Ok(bytes) = serde_json::to_vec(&quadro) {
+                                                    let _ = tx_stream.send(bytes).await;
+                                                }
+                                                break;
+                                            }
                                         }
                                     }
                                     let mut mapa =
@@ -13549,6 +13575,31 @@ impl RedeGerente {
                             erro: Some(erro),
                             codigo: Some(codigo.into()),
                             duplicata: false,
+                            nova_geracao: None,
+                            novo_mandatario_device_id: None,
+                        })
+                    };
+                    let resp_erro_bastao = |codigo: &str,
+                                            erro: String,
+                                            linha_ref: &crate::conversa::banco::Linha,
+                                            fallback_dev: Option<&str>| {
+                        let mandatario = linha_ref.mandatario_device_id.trim();
+                        let novo_mandatario = if !mandatario.is_empty() {
+                            Some(mandatario.to_string())
+                        } else {
+                            fallback_dev
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(String::from)
+                        };
+                        DecisaoCmdRpc::ResponderImediato(MensagemRpc::ConversaCmdResp {
+                            request_uuid: req_u.clone(),
+                            ok: false,
+                            erro: Some(erro),
+                            codigo: Some(codigo.into()),
+                            duplicata: false,
+                            nova_geracao: u64::try_from(linha_ref.mandatario_geracao).ok(),
+                            novo_mandatario_device_id: novo_mandatario,
                         })
                     };
 
@@ -13588,9 +13639,11 @@ impl RedeGerente {
                     // C3: este aparelho só aceita ConversaCmd se for o mandatário local da conversa
                     // (e da raiz da árvore, caso seja filha).
                     if !crate::conversa::banco::eh_mandatario_local(&linha, &dev.device_id) {
-                        return resp_erro(
+                        return resp_erro_bastao(
                             "nao_eh_mandatario",
                             "este dispositivo não detém o bastão desta conversa".into(),
+                            &linha,
+                            None,
                         );
                     }
                     if let Ok(raiz_id) = crate::conversa::banco::raiz_da_arvore(&conn, conv_id)
@@ -13598,9 +13651,11 @@ impl RedeGerente {
                         && let Ok(raiz_linha) = crate::conversa::banco::ler(&conn, raiz_id)
                         && !crate::conversa::banco::eh_mandatario_local(&raiz_linha, &dev.device_id)
                     {
-                        return resp_erro(
+                        return resp_erro_bastao(
                             "nao_eh_mandatario",
                             "este dispositivo não detém o bastão desta conversa".into(),
+                            &raiz_linha,
+                            None,
                         );
                     }
 
@@ -13678,12 +13733,14 @@ impl RedeGerente {
 
                     // C3: compara sempre `geracao_esperada == linha.mandatario_geracao` (inclusive quando 0!).
                     if geracao_esperada != linha.mandatario_geracao {
-                        return resp_erro(
+                        return resp_erro_bastao(
                             "geracao_divergente",
                             format!(
                                 "geração esperada {} diverge da geração atual {}",
                                 geracao_esperada, linha.mandatario_geracao
                             ),
+                            &linha,
+                            Some(&dev.device_id),
                         );
                     }
 
@@ -13721,6 +13778,8 @@ impl RedeGerente {
                                         erro: Some(erro),
                                         codigo: Some(cod.into()),
                                         duplicata: false,
+                                        nova_geracao: None,
+                                        novo_mandatario_device_id: None,
                                     };
                                     let resp_json = serde_json::to_string(&resp).ok();
                                     let _ = concluir_rpc_request(
@@ -13751,6 +13810,8 @@ impl RedeGerente {
                                         ok,
                                         erro,
                                         codigo,
+                                        nova_geracao,
+                                        novo_mandatario_device_id,
                                         ..
                                     } => MensagemRpc::ConversaCmdResp {
                                         request_uuid,
@@ -13758,6 +13819,8 @@ impl RedeGerente {
                                         erro,
                                         codigo,
                                         duplicata: true,
+                                        nova_geracao,
+                                        novo_mandatario_device_id,
                                     },
                                     _ => MensagemRpc::ConversaCmdResp {
                                         request_uuid: req_u.clone(),
@@ -13765,6 +13828,8 @@ impl RedeGerente {
                                         erro: None,
                                         codigo: None,
                                         duplicata: true,
+                                        nova_geracao: None,
+                                        novo_mandatario_device_id: None,
                                     },
                                 })
                                 .unwrap_or(MensagemRpc::ConversaCmdResp {
@@ -13774,6 +13839,8 @@ impl RedeGerente {
                                         .then(|| format!("requisição já registrada ({status})")),
                                     codigo: None,
                                     duplicata: true,
+                                    nova_geracao: None,
+                                    novo_mandatario_device_id: None,
                                 });
                             DecisaoCmdRpc::ResponderImediato(resp)
                         }
@@ -13949,6 +14016,8 @@ impl RedeGerente {
                                 erro: None,
                                 codigo: None,
                                 duplicata: false,
+                                nova_geracao: None,
+                                novo_mandatario_device_id: None,
                             },
                             Err((cod, erro)) => MensagemRpc::ConversaCmdResp {
                                 request_uuid: request_uuid.clone(),
@@ -13956,6 +14025,8 @@ impl RedeGerente {
                                 erro: Some(erro),
                                 codigo: cod.map(String::from),
                                 duplicata: false,
+                                nova_geracao: None,
+                                novo_mandatario_device_id: None,
                             },
                         };
 
@@ -13988,6 +14059,8 @@ impl RedeGerente {
                         erro: Some(format!("erro interno em ConversaCmd: {e}")),
                         codigo: Some("erro_interno".into()),
                         duplicata: false,
+                        nova_geracao: None,
+                        novo_mandatario_device_id: None,
                     },
                 };
 
@@ -14462,6 +14535,8 @@ impl RedeGerente {
                 erro,
                 codigo,
                 duplicata,
+                nova_geracao,
+                novo_mandatario_device_id,
             } => {
                 let resp = ConversaCmdResp {
                     request_uuid: request_uuid.clone(),
@@ -14469,6 +14544,8 @@ impl RedeGerente {
                     erro: erro.clone(),
                     codigo: codigo.clone(),
                     duplicata,
+                    nova_geracao,
+                    novo_mandatario_device_id: novo_mandatario_device_id.clone(),
                 };
                 let tx_opt = {
                     let mut pends = self
@@ -14495,6 +14572,8 @@ impl RedeGerente {
                     "erro": erro,
                     "codigo": codigo,
                     "duplicata": duplicata,
+                    "nova_geracao": nova_geracao,
+                    "novo_mandatario_device_id": novo_mandatario_device_id,
                 }));
             }
 
@@ -18208,26 +18287,73 @@ fn evento_invalida_estado_ui(ev: &Value) -> bool {
     )
 }
 
-pub(super) fn ler_workspace_id_existente(caminho_workspace: &str) -> Option<String> {
+/// Resultado da leitura somente-leitura do `bancada_id` de um workspace no disco,
+/// diferenciando ausência real de erro transitório do SQLite (`Busy`/`Locked`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum LeituraWorkspaceId {
+    Encontrado(String),
+    Ausente,
+    ErroTransitorio(String),
+}
+
+fn erro_sqlite_transitorio(e: &rusqlite::Error) -> bool {
+    match e {
+        rusqlite::Error::SqliteFailure(err, _) => matches!(
+            err.code,
+            rusqlite::ErrorCode::DatabaseBusy
+                | rusqlite::ErrorCode::DatabaseLocked
+                | rusqlite::ErrorCode::OperationInterrupted
+                | rusqlite::ErrorCode::SystemIoFailure
+        ),
+        _ => false,
+    }
+}
+
+pub(super) fn ler_workspace_id_com_status(caminho_workspace: &str) -> LeituraWorkspaceId {
     let arq = workspace::banco_da(caminho_workspace);
     if !arq.exists() {
-        return None;
+        return LeituraWorkspaceId::Ausente;
     }
-    let conn = Connection::open_with_flags(
+    let conn = match Connection::open_with_flags(
         &arq,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .ok()?;
-    let id: Option<String> = conn
+    ) {
+        Ok(c) => c,
+        Err(e) if erro_sqlite_transitorio(&e) => {
+            return LeituraWorkspaceId::ErroTransitorio(e.to_string());
+        }
+        Err(_) => return LeituraWorkspaceId::Ausente,
+    };
+    let _ = conn.busy_timeout(Duration::from_millis(500));
+    match conn
         .query_row(
             "SELECT valor FROM sync_meta WHERE chave = 'bancada_id'",
             [],
-            |r| r.get(0),
+            |r| r.get::<_, String>(0),
         )
         .optional()
-        .ok()
-        .flatten();
-    id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    {
+        Ok(Some(s)) => {
+            let limpo = s.trim();
+            if limpo.is_empty() {
+                LeituraWorkspaceId::Ausente
+            } else {
+                LeituraWorkspaceId::Encontrado(limpo.to_string())
+            }
+        }
+        Ok(None) => LeituraWorkspaceId::Ausente,
+        Err(e) if erro_sqlite_transitorio(&e) => {
+            LeituraWorkspaceId::ErroTransitorio(e.to_string())
+        }
+        Err(_) => LeituraWorkspaceId::Ausente,
+    }
+}
+
+pub(super) fn ler_workspace_id_existente(caminho_workspace: &str) -> Option<String> {
+    match ler_workspace_id_com_status(caminho_workspace) {
+        LeituraWorkspaceId::Encontrado(id) => Some(id),
+        LeituraWorkspaceId::Ausente | LeituraWorkspaceId::ErroTransitorio(_) => None,
+    }
 }
 
 fn obter_ou_garantir_workspace_id(
@@ -22223,5 +22349,50 @@ mod testes {
         }
         assert_eq!(mapa.len(), 4);
         assert!(mapa.contains_key(&109));
+    }
+
+    #[test]
+    fn ler_workspace_id_com_status_distingue_ausente_de_erro_transitorio_sqlite() {
+        let dir = std::env::temp_dir().join(format!(
+            "atelier-ws-id-status-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let caminho = dir.to_string_lossy().into_owned();
+
+        // Sem banco no disco: confirmado ausente.
+        assert_eq!(ler_workspace_id_com_status(&caminho), LeituraWorkspaceId::Ausente);
+
+        // Cria o banco com `bancada_id` e coloca em modo rollback journal para simular lock exclusivo.
+        let arq = workspace::banco_da(&caminho);
+        let conn = Connection::open(&arq).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = DELETE;
+             CREATE TABLE sync_meta (chave TEXT PRIMARY KEY, valor TEXT);
+             INSERT INTO sync_meta (chave, valor) VALUES ('bancada_id', 'ws-teste-lock-1');",
+        )
+        .unwrap();
+        assert_eq!(
+            ler_workspace_id_com_status(&caminho),
+            LeituraWorkspaceId::Encontrado("ws-teste-lock-1".into())
+        );
+
+        // Enquanto uma escrita segura BEGIN EXCLUSIVE, a leitura read-only estoura o busy_timeout
+        // e deve devolver `ErroTransitorio`, nunca `Ausente`.
+        conn.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+        let res = ler_workspace_id_com_status(&caminho);
+        assert!(
+            matches!(res, LeituraWorkspaceId::ErroTransitorio(_)),
+            "esperado ErroTransitorio sob lock exclusivo, veio: {res:?}"
+        );
+        conn.execute_batch("ROLLBACK;").unwrap();
+
+        // Assim que o lock libera, volta a ler normalmente.
+        assert_eq!(
+            ler_workspace_id_com_status(&caminho),
+            LeituraWorkspaceId::Encontrado("ws-teste-lock-1".into())
+        );
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

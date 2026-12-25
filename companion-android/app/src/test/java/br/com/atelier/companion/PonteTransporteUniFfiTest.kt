@@ -175,7 +175,7 @@ class PonteTransporteUniFfiTest {
         p.parearComQr("""{"v":1}""")
         nativo.erroEnviar = ErroTransporte(CodigoErroTransporte.DESCONECTADO, "caiu")
         nativo.conectado.set(false)
-        p.enviarQuadro("""{"tipo":"hello"}""")
+        assertFalse(p.enviarQuadro("""{"tipo":"hello"}"""))
         assertEquals(CodigoErroTransporte.DESCONECTADO, p.ultimoErro.value?.codigo)
         assertFalse(p.conectado.value)
     }

@@ -12,6 +12,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.ErrorOutline
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.layout.*
@@ -276,6 +278,7 @@ fun ConversaTab(
             FaixaFila(
                 fila,
                 habilitada = !leitura,
+                reenviar = { item -> sessao.executar { reenviarItemFalho(conversa.id, item.id) } },
                 editar = { item ->
                     rascunhoEditar = item.texto
                     sessao.executar { tirarDaFila(conversa.id, item.id) }
@@ -296,43 +299,97 @@ fun ConversaTab(
     }
 }
 
-/** "Na fila": mensagens aguardando a vez, acima do compositor, com Editar e Cancelar. */
+/** "Na fila": mensagens aguardando a vez, em envio ou que falharam, acima do compositor. */
 @Composable
 private fun FaixaFila(
     fila: List<ItemFila>,
     habilitada: Boolean,
+    reenviar: (ItemFila) -> Unit,
     editar: (ItemFila) -> Unit,
     cancelar: (ItemFila) -> Unit,
 ) {
+    val temFalha = fila.any { it.falhou }
+    val soFalhas = fila.all { it.falhou }
     Column(
         Modifier.fillMaxWidth()
             .padding(horizontal = 12.dp, vertical = 4.dp)
-            .heightIn(max = 160.dp)
-            .background(cores.surfaceInset, formas.medium)
-            .border(1.dp, cores.outline, formas.medium)
+            .heightIn(max = 180.dp)
+            .background(
+                if (temFalha) cores.erro.copy(alpha = 0.08f) else cores.surfaceInset,
+                formas.medium,
+            )
+            .border(
+                1.dp,
+                if (temFalha) cores.sobreErro.copy(alpha = 0.45f) else cores.outline,
+                formas.medium,
+            )
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 12.dp, vertical = 8.dp)
             .testTag("faixa_fila"),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Icon(Icons.Outlined.Schedule, null, Modifier.size(14.dp), tint = cores.textSecondary)
+            Icon(
+                if (temFalha) Icons.Outlined.ErrorOutline else Icons.Outlined.Schedule,
+                null,
+                Modifier.size(14.dp),
+                tint = if (temFalha) cores.sobreErro else cores.textSecondary,
+            )
             Spacer(Modifier.width(6.dp))
             Text(
-                if (fila.size > 1) "Na fila (${fila.size})" else "Na fila",
+                when {
+                    soFalhas && fila.size > 1 -> "Não enviadas (${fila.size})"
+                    soFalhas -> "Não enviada"
+                    fila.size > 1 -> "Na fila (${fila.size})"
+                    else -> "Na fila"
+                },
                 style = tipos.labelMedium,
-                color = cores.textSecondary,
+                color = if (temFalha) cores.sobreErro else cores.textSecondary,
             )
         }
         fila.forEach { item ->
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    item.texto,
-                    Modifier.weight(1f),
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    style = tipos.bodyMedium,
-                    color = cores.textPrimary,
-                )
+            Row(
+                Modifier.fillMaxWidth().padding(top = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        item.texto,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        style = tipos.bodyMedium,
+                        color = cores.textPrimary,
+                    )
+                    when {
+                        item.falhou ->
+                            Text(
+                                item.erro?.takeIf { it.isNotBlank() } ?: "Falha ao enviar",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                style = tipos.labelSmall,
+                                color = cores.sobreErro,
+                            )
+                        item.pendente ->
+                            Text(
+                                "Enviando…",
+                                style = tipos.labelSmall,
+                                color = cores.textSecondary,
+                            )
+                    }
+                }
+                if (item.falhou) {
+                    IconButton(
+                        { reenviar(item) },
+                        Modifier.size(36.dp).testTag("fila_reenviar_${item.id}"),
+                        enabled = habilitada,
+                    ) {
+                        Icon(
+                            Icons.Outlined.Refresh,
+                            "Reenviar mensagem",
+                            Modifier.size(18.dp),
+                            tint = cores.link,
+                        )
+                    }
+                }
                 IconButton(
                     { editar(item) },
                     Modifier.size(36.dp).testTag("fila_editar_${item.id}"),
@@ -343,9 +400,13 @@ private fun FaixaFila(
                 IconButton(
                     { cancelar(item) },
                     Modifier.size(36.dp).testTag("fila_cancelar_${item.id}"),
-                    enabled = habilitada && !item.pendente,
+                    enabled = habilitada,
                 ) {
-                    Icon(Icons.Outlined.Close, "Cancelar mensagem da fila", Modifier.size(18.dp))
+                    Icon(
+                        Icons.Outlined.Close,
+                        if (item.falhou) "Descartar mensagem" else "Cancelar mensagem da fila",
+                        Modifier.size(18.dp),
+                    )
                 }
             }
         }

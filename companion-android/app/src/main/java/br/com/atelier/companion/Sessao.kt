@@ -18,6 +18,7 @@ import br.com.atelier.companion.platform.network.ClienteTelaUniFfi
 import br.com.atelier.companion.platform.network.ControladorTelaRemota
 import br.com.atelier.companion.platform.network.EstadoPareamento
 import br.com.atelier.companion.platform.network.GerenciadorTransporte
+import br.com.atelier.companion.platform.network.MonitorConectividade
 import br.com.atelier.companion.platform.network.PonteTransporteUniFfi
 import br.com.atelier.companion.platform.network.ResultadoIngresso
 import br.com.atelier.companion.platform.network.ResultadoPareamento
@@ -29,12 +30,21 @@ import br.com.atelier.companion.platform.security.CofreTransporteKeystore
 import br.com.atelier.companion.data.wire.RpcCompanionRepository
 import java.io.File
 import android.os.Build
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import br.com.atelier.companion.platform.service.AtelierConexaoService
 import br.com.atelier.companion.platform.service.CursorAlertasStore
+import br.com.atelier.companion.platform.service.EstadoServicoConexao
 import br.com.atelier.companion.platform.service.PreferenciasPlataforma
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -45,6 +55,16 @@ import kotlinx.coroutines.launch
 class Sessao(private val app: Application) : AndroidViewModel(app) {
     private val preferencias = app.getSharedPreferences("aparencia", 0)
     private val plataforma = PreferenciasPlataforma(app)
+
+    /** Escopo blindado da sessão: falhas inesperadas não derrubam o processo nem matam coletores. */
+    private val escopoSessao =
+        CoroutineScope(
+            viewModelScope.coroutineContext +
+                SupervisorJob(viewModelScope.coroutineContext[Job]) +
+                CoroutineExceptionHandler { _, _ -> }
+        )
+
+    private val monitorConectividade = MonitorConectividade(app)
 
     /** `PREVIA`: dados de demonstração, tudo offline. `REAL`: PC mandatário ao vivo (mTLS). */
     enum class Modo { PREVIA, REAL }
@@ -93,7 +113,7 @@ class Sessao(private val app: Application) : AndroidViewModel(app) {
             criarRepositorio = { ponte, deviceId ->
                 RpcCompanionRepository(
                     ponte = ponte,
-                    escopo = viewModelScope,
+                    escopo = escopoSessao,
                     workspaceId = "",
                     deviceId = deviceId,
                     appVersao = BuildConfig.VERSION_NAME,
@@ -101,6 +121,7 @@ class Sessao(private val app: Application) : AndroidViewModel(app) {
                     temaDesktopInicial = repo.temaDesktop.value,
                 )
             },
+            escopo = escopoSessao,
         )
 
     /** Progresso do pareamento/reconexão real e o erro a mostrar na tela de pareamento. */
@@ -122,6 +143,7 @@ class Sessao(private val app: Application) : AndroidViewModel(app) {
     val destino: StateFlow<DestinoPendencia?> = _destino
 
     /** Alertas só saem com o app fora de vista; aberto, os cartões já estão na tela. */
+    private val _emPrimeiroPlano = MutableStateFlow(false)
     @Volatile var emPrimeiroPlano = false
 
     private val sincronizador =
@@ -139,12 +161,24 @@ class Sessao(private val app: Application) : AndroidViewModel(app) {
         if (_alertasAtivos.value && notificacoes.temPermissao()) {
             runCatching { AtelierConexaoService.iniciar(app) }
         }
-        viewModelScope.launch {
+        runCatching { monitorConectividade.iniciar() }
+        EstadoServicoConexao.registrarOuvinteRota { rota ->
+            escopoSessao.launch { transporte.aoMudarRota(rota) }
+        }
+        escopoSessao.launch {
+            monitorConectividade.rota.drop(1).collect { rota -> transporte.aoMudarRota(rota) }
+        }
+        escopoSessao.launch {
             repositorio.flatMapLatest { it.temaDesktop }.collect {
                 it?.let { t -> plataforma.temaDesktopSlug = t.slug }
             }
         }
-        viewModelScope.launch {
+        escopoSessao.launch {
+            repositorio.flatMapLatest { it.conexao }.collect { estado ->
+                EstadoServicoConexao.atualizarReconectando(estado == null || estado.reconectando)
+            }
+        }
+        escopoSessao.launch {
             transporte.repositorio.collect { real ->
                 if (real != null) {
                     _repositorio.value = real
@@ -153,15 +187,51 @@ class Sessao(private val app: Application) : AndroidViewModel(app) {
             }
         }
         // Já pareado: abre em modo real e reconecta sozinho.
-        if (transporte.temPareamentoSalvo) viewModelScope.launch { transporte.restaurar() }
-        viewModelScope.launch {
+        if (transporte.temPareamentoSalvo) escopoSessao.launch { transporte.restaurar() }
+        escopoSessao.launch {
             repositorio.flatMapLatest { it.pendencias }.collect { lista ->
-                sincronizador.sincronizar(
-                    lista.map(::alertaDe),
-                    avisar = _alertasAtivos.value && !emPrimeiroPlano,
-                )
+                try {
+                    sincronizador.sincronizar(
+                        lista.map(::alertaDe),
+                        avisar = _alertasAtivos.value && !emPrimeiroPlano,
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // Falha pontual de notificação não derruba a coleta de pendências.
+                }
             }
         }
+        // Polling leve em primeiro plano para refletir bancadas e chats abertos no Desktop.
+        escopoSessao.launch {
+            _emPrimeiroPlano.collectLatest { visivel ->
+                if (!visivel) return@collectLatest
+                while (isActive) {
+                    delay(INTERVALO_POLLING_PRIMEIRO_PLANO_MS)
+                    val atual = _repositorio.value
+                    if (
+                        atual is RpcCompanionRepository &&
+                            atual.conexao.value != null &&
+                            !atual.conexao.value!!.reconectando
+                    ) {
+                        atual.atualizarListasEmSegundoPlano()
+                    }
+                }
+            }
+        }
+    }
+
+    /** Chamado em `MainActivity.onStart`: reconecta imediatamente se caiu ou sincroniza o estado. */
+    fun aoEntrarEmPrimeiroPlano() {
+        emPrimeiroPlano = true
+        _emPrimeiroPlano.value = true
+        escopoSessao.launch { transporte.aoEntrarEmPrimeiroPlano() }
+    }
+
+    /** Chamado em `MainActivity.onStop`: pausa o polling leve e reativa alertas em segundo plano. */
+    fun aoSairDePrimeiroPlano() {
+        emPrimeiroPlano = false
+        _emPrimeiroPlano.value = false
     }
 
     /** Pareia de verdade com o PC do QR (câmera ou colado) e passa para o modo ao vivo. */
@@ -211,12 +281,19 @@ class Sessao(private val app: Application) : AndroidViewModel(app) {
 
     /** Tenta de novo a conexão com o PC já pareado. */
     fun reconectarReal() {
-        viewModelScope.launch { transporte.reconectar() }
+        escopoSessao.launch {
+            val atual = _repositorio.value
+            if (atual is RpcCompanionRepository && atual.conexao.value != null) {
+                atual.forcarReconexaoImediata()
+            } else {
+                transporte.reconectar()
+            }
+        }
     }
 
     /** Esquece o PC: apaga identidade e estado do Keystore e volta à tela de pareamento. */
     fun desparear() {
-        viewModelScope.launch {
+        escopoSessao.launch {
             transporte.desparear()
             _repositorio.value = criarPrevia()
             _modo.value = Modo.PREVIA
@@ -237,13 +314,15 @@ class Sessao(private val app: Application) : AndroidViewModel(app) {
         "${Build.MANUFACTURER} ${Build.MODEL}".trim().take(64).ifEmpty { "Celular Android" }
 
     override fun onCleared() {
+        EstadoServicoConexao.registrarOuvinteRota(null)
+        runCatching { monitorConectividade.parar() }
         app.getSharedPreferences(PreferenciasPlataforma.ARQUIVO, 0)
             .unregisterOnSharedPreferenceChangeListener(ouvinteAlertas)
     }
 
     // Transferências e respostas continuam ao trocar de aba ou girar o aparelho.
     fun executar(acao: suspend CompanionRepository.() -> Unit) {
-        viewModelScope.launch { repo.acao() }
+        escopoSessao.launch { repo.acao() }
     }
 
     fun escolherTema(tema: Tema) {
@@ -289,5 +368,9 @@ class Sessao(private val app: Application) : AndroidViewModel(app) {
             conversaUuid = p.destino.takeUnless { ajuda },
             canalUuid = p.destino.takeIf { ajuda },
         )
+    }
+
+    companion object {
+        private const val INTERVALO_POLLING_PRIMEIRO_PLANO_MS = 12_000L
     }
 }

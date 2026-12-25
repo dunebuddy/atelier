@@ -36,14 +36,15 @@ fun DocumentoTab(
     val repo = sessao.repo
     val documentos by repo.documentos.collectAsState()
     val pedidos by repo.pedidosDocumento.collectAsState()
+    val gatilhoRefresh by repo.gatilhoRefreshDocumento.collectAsState()
     val chave = codigo.trim().removePrefix("#").lowercase()
     val docAtual = documentos[chave]
     val carregando = chave in pedidos
     val lista = rememberLazyListState()
     var notasAbertas by rememberSaveable(codigo) { mutableStateOf(true) }
 
-    LaunchedEffect(chave) {
-        if (docAtual == null) repo.carregarDocumento(codigo)
+    LaunchedEffect(chave, gatilhoRefresh) {
+        if (docAtual == null || gatilhoRefresh > 0L) repo.carregarDocumento(codigo)
     }
 
     if (docAtual == null && carregando) {

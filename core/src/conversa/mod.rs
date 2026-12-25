@@ -13,6 +13,7 @@
 pub mod acp;
 pub mod agentes;
 pub mod aposentar;
+pub mod assunto;
 pub mod banco;
 pub mod chat;
 pub mod cota;

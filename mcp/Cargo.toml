@@ -10,5 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 atelier-core = { path = "../core" }
+# alocador Rust (sem `override`: só o heap Rust, sem interceptar malloc C do SQLite/transcribe/Vulkan)
+mimalloc = { version = "0.1", default-features = false }
 serde_json = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }

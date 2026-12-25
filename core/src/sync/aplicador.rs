@@ -3112,6 +3112,15 @@ fn aplicar_upsert_conversas(conn: &Connection, op: &SyncOp) -> ResTrad<DesfechoU
     let mand_turno_ativo = campo_str_ou(p, "mandatario_turno_ativo", "ocioso");
     let mand_turno_id = campo_str_opt(p, "mandatario_turno_id");
     let ultimo_os = campo_str_ou(p, "ultimo_os", "");
+    let aposentadoria: crate::sync::log::CamposAposentadoriaConversa =
+        serde_json::from_value(p.clone()).unwrap_or_default();
+    let aposentada_em = aposentadoria
+        .aposentada_em
+        .filter(|s| !s.trim().is_empty());
+    let aposentada_zip = aposentadoria
+        .aposentada_zip
+        .filter(|s| !s.trim().is_empty());
+    let tem_cols_aposentadoria = crate::sync::log::conversas_tem_colunas_aposentadoria(conn);
 
     let existente = conn
         .query_row(
@@ -3186,6 +3195,17 @@ fn aplicar_upsert_conversas(conn: &Connection, op: &SyncOp) -> ResTrad<DesfechoU
                     ],
                 )?;
             }
+            if tem_cols_aposentadoria {
+                conn.execute(
+                    "UPDATE conversas SET aposentada_em = ?1, aposentada_zip = ?2 WHERE id = ?3",
+                    params![aposentada_em, aposentada_zip, id],
+                )?;
+            }
+            // Quando um upsert remoto vencedor marca a conversa como aposentada, enxuga localmente
+            // os eventos SEM gravar tombstones em sync_tombstones (para não bloquear restauração futura).
+            if aposentada_em.is_some() {
+                conn.execute("DELETE FROM conversa_eventos WHERE conversa_id = ?1", [id])?;
+            }
         } else {
             // Apenas o Bastão remoto venceu (geração maior)
             conn.execute(
@@ -3231,6 +3251,16 @@ fn aplicar_upsert_conversas(conn: &Connection, op: &SyncOp) -> ResTrad<DesfechoU
                 ultimo_os,
             ],
         )?;
+        let id = conn.last_insert_rowid();
+        if tem_cols_aposentadoria && (aposentada_em.is_some() || aposentada_zip.is_some()) {
+            conn.execute(
+                "UPDATE conversas SET aposentada_em = ?1, aposentada_zip = ?2 WHERE id = ?3",
+                params![aposentada_em, aposentada_zip, id],
+            )?;
+        }
+        if aposentada_em.is_some() {
+            conn.execute("DELETE FROM conversa_eventos WHERE conversa_id = ?1", [id])?;
+        }
     }
 
     Ok(DesfechoUnico::Aplicada {
@@ -6567,5 +6597,129 @@ mod testes {
         assert_eq!(lista[0].doc_titulo.as_deref(), Some("Chega Depois"));
         assert_eq!(lista[0].doc_icone.as_deref(), Some("📦"));
         assert!(lista[0].item_id.is_some());
+    }
+
+    #[test]
+    fn sync_aposentar_conversa_enxuga_eventos_sem_tombstones_e_permite_restaurar() {
+        use crate::sync::identidade::agora_ms;
+        let dev_a = DeviceLocal::para_teste("dev-apos-a", "linux");
+        let dev_b = DeviceLocal::para_teste("dev-apos-b", "windows");
+        let autor_a = Autor::humano_local(&dev_a);
+        let ca = abrir_em_memoria_com_device(&dev_a).unwrap();
+        let cb = abrir_em_memoria_com_device(&dev_b).unwrap();
+        let bid = "44444444-5555-4666-8777-888888888888";
+        for conn in [&ca, &cb] {
+            conn.execute(
+                "INSERT INTO sync_meta (chave, valor) VALUES ('bancada_id', ?1) \
+                 ON CONFLICT(chave) DO UPDATE SET valor = excluded.valor",
+                [bid],
+            )
+            .unwrap();
+            crate::sync::log::garantir_colunas_aposentadoria(conn);
+        }
+
+        // 1. Cria conversa + 2 eventos em A e sincroniza para B
+        ca.execute(
+            "INSERT INTO conversas (id, titulo, agente, criada_em, atualizada_em, uuid, mandatario_device_id) \
+             VALUES (10, 'Conversa Antiga', 'claude', '2026-01-01', '2026-01-01', 'uuid-conv-apos-10', 'dev-apos-a')",
+            [],
+        )
+        .unwrap();
+        let op_conv = crate::sync::log::registrar_upsert(&ca, "conversas", 10.into(), None, None, &dev_a, &autor_a, None).unwrap();
+        ca.execute(
+            "INSERT INTO conversa_eventos (conversa_id, seq, tipo, dados, hora, evento_uuid) \
+             VALUES (10, 0, 'usuario', '{\"tipo\":\"usuario\",\"texto\":\"oi\"}', 'h0', 'ev-apos-0'), \
+                    (10, 1, 'texto', '{\"tipo\":\"texto\",\"texto\":\"olá\"}', 'h1', 'ev-apos-1')",
+            [],
+        )
+        .unwrap();
+        let op_ev0 = crate::sync::log::registrar_upsert(&ca, "conversa_eventos", (10, 0).into(), None, None, &dev_a, &autor_a, None).unwrap();
+        let op_ev1 = crate::sync::log::registrar_upsert(&ca, "conversa_eventos", (10, 1).into(), None, None, &dev_a, &autor_a, None).unwrap();
+
+        for op in [&op_conv, &op_ev0, &op_ev1] {
+            let r = aplicar_op_remota(&cb, op, &dev_b, agora_ms(), None).unwrap();
+            assert!(matches!(r, ResultadoAplicacao::Aplicada { .. }));
+        }
+        let id_b: i64 = cb
+            .query_row("SELECT id FROM conversas WHERE uuid = 'uuid-conv-apos-10'", [], |r| r.get(0))
+            .unwrap();
+        let evs_b_antes: i64 = cb
+            .query_row("SELECT COUNT(*) FROM conversa_eventos WHERE conversa_id = ?1", [id_b], |r| r.get(0))
+            .unwrap();
+        assert_eq!(evs_b_antes, 2);
+
+        // 2. Aposenta em A (UPDATE aposentada_em/aposentada_zip + DELETE sem tombstones) e sincroniza para B
+        ca.execute(
+            "UPDATE conversas SET aposentada_em = '2026-12-25T12:00:00Z', \
+             aposentada_zip = 'aposentados/conversa-uuidconv-conversa-antiga.zip' WHERE id = 10",
+            [],
+        )
+        .unwrap();
+        ca.execute("DELETE FROM conversa_eventos WHERE conversa_id = 10", []).unwrap();
+        let op_apos = crate::sync::log::registrar_upsert(
+            &ca,
+            "conversas",
+            10.into(),
+            Some(&op_conv.hlc),
+            Some(&dev_a.device_id),
+            &dev_a,
+            &autor_a,
+            None,
+        )
+        .unwrap();
+
+        let r_apos = aplicar_op_remota(&cb, &op_apos, &dev_b, agora_ms(), None).unwrap();
+        assert!(matches!(r_apos, ResultadoAplicacao::Aplicada { .. }));
+
+        // B deve ter aposentada_em/zip aplicados, 0 eventos e 0 tombstones!
+        let (ap_em_b, ap_zip_b): (Option<String>, Option<String>) = cb
+            .query_row(
+                "SELECT aposentada_em, aposentada_zip FROM conversas WHERE id = ?1",
+                [id_b],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(ap_em_b.as_deref(), Some("2026-12-25T12:00:00Z"));
+        assert_eq!(ap_zip_b.as_deref(), Some("aposentados/conversa-uuidconv-conversa-antiga.zip"));
+
+        let evs_b_apos: i64 = cb
+            .query_row("SELECT COUNT(*) FROM conversa_eventos WHERE conversa_id = ?1", [id_b], |r| r.get(0))
+            .unwrap();
+        assert_eq!(evs_b_apos, 0, "B deve enxugar conversa_eventos ao receber aposentada_em");
+
+        let tombs_b: i64 = cb
+            .query_row("SELECT COUNT(*) FROM sync_tombstones", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(tombs_b, 0, "enxugamento por aposentadoria NUNCA pode gravar tombstones");
+
+        // 3. Restaura em A (limpa aposentada_em/zip) e sincroniza para B
+        ca.execute(
+            "UPDATE conversas SET aposentada_em = NULL, aposentada_zip = NULL WHERE id = 10",
+            [],
+        )
+        .unwrap();
+        let op_rest = crate::sync::log::registrar_upsert(
+            &ca,
+            "conversas",
+            10.into(),
+            Some(&op_apos.hlc),
+            Some(&dev_a.device_id),
+            &dev_a,
+            &autor_a,
+            None,
+        )
+        .unwrap();
+        let r_rest = aplicar_op_remota(&cb, &op_rest, &dev_b, agora_ms(), None).unwrap();
+        assert!(matches!(r_rest, ResultadoAplicacao::Aplicada { .. }));
+
+        let (ap_em_b2, ap_zip_b2): (Option<String>, Option<String>) = cb
+            .query_row(
+                "SELECT aposentada_em, aposentada_zip FROM conversas WHERE id = ?1",
+                [id_b],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(ap_em_b2.is_none());
+        assert!(ap_zip_b2.is_none());
     }
 }

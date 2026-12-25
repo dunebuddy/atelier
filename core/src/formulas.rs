@@ -318,10 +318,25 @@ fn props_do_workspace(conn: &Connection) -> Res<Vec<(String, i64, String, Value)
 
 /// Põe nos documentos os valores das fórmulas dos tipos deles (calculados; com erro, o valor é "erro: ...").
 pub fn calcular(conn: &Connection, itens: &mut [Item]) -> Res<()> {
-    let formulas: Vec<(i64, i64, String)> = conn
+    calcular_selecionadas(conn, itens, None)
+}
+
+/// Põe nos documentos apenas os valores das fórmulas selecionadas em `apenas`:
+/// - `None`: calcula todas as fórmulas dos tipos dos documentos;
+/// - `Some(&[])`: não calcula nenhuma fórmula (retorna imediatamente sem consultar o banco);
+/// - `Some(ids)`: calcula apenas as fórmulas cujo `prop_id` está em `ids` (dependências
+///   transitivas em `{OutraFormula}` continuam sendo resolvidas pelo `Ambiente` via `props`).
+pub fn calcular_selecionadas(conn: &Connection, itens: &mut [Item], apenas: Option<&[i64]>) -> Res<()> {
+    if itens.is_empty() || matches!(apenas, Some([])) {
+        return Ok(());
+    }
+    let mut formulas: Vec<(i64, i64, String)> = conn
         .prepare("SELECT tp.tipo_id, p.id, COALESCE(json_extract(p.config, '$.expressao'), '') FROM propriedades p JOIN tipo_propriedades tp ON tp.propriedade_id = p.id WHERE p.especie = 'formula'")?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<Result<_, _>>()?;
+    if let Some(ids) = apenas {
+        formulas.retain(|(_, pid, _)| ids.contains(pid));
+    }
     if formulas.is_empty() {
         return Ok(());
     }
@@ -381,5 +396,41 @@ mod testes {
         assert!(it.props[ruim.to_string()].as_str().unwrap().starts_with("erro: não há propriedade"));
         // escrever numa fórmula é recusado
         assert!(db::atualizar_item(&c, id, &json!({"props": {total.to_string(): 1}})).is_err());
+    }
+
+    #[test]
+    fn formulas_sob_demanda_none_vazio_e_selecionadas_com_dependencia() {
+        let c = db::abrir_em_memoria();
+        let horas = db::criar_propriedade(&c, &json!({"nome": "Horas", "especie": "numero"})).unwrap();
+        let valor = db::criar_propriedade(&c, &json!({"nome": "Valor", "especie": "numero"})).unwrap();
+        let base = db::criar_propriedade(&c, &json!({"nome": "Base", "especie": "formula", "config": {"expressao": "{Horas} * {Valor}"}})).unwrap();
+        let dobro = db::criar_propriedade(&c, &json!({"nome": "Dobro", "especie": "formula", "config": {"expressao": "{Base} * 2"}})).unwrap();
+        let oculta = db::criar_propriedade(&c, &json!({"nome": "Oculta", "especie": "formula", "config": {"expressao": "{Horas} + 99"}})).unwrap();
+        for p in [horas, valor, base, dobro, oculta] {
+            db::tipo_por_propriedade(&c, 1, p, &json!({})).unwrap();
+        }
+        db::criar_item(&c, &json!({
+            "titulo": "Doc",
+            "tipo_id": 1,
+            "props": {horas.to_string(): 3, valor.to_string(): 10}
+        })).unwrap();
+
+        // None = calcula todas as fórmulas (retrocompatibilidade)
+        let todas = db::listar_itens(&c, &db::Filtro { formulas: None, ..Default::default() }).unwrap();
+        assert_eq!(todas[0].props[base.to_string()], json!(30.0));
+        assert_eq!(todas[0].props[dobro.to_string()], json!(60.0));
+        assert_eq!(todas[0].props[oculta.to_string()], json!(102.0));
+
+        // Some(vec![]) = nenhuma fórmula é calculada
+        let nenhuma = db::listar_itens(&c, &db::Filtro { formulas: Some(vec![]), ..Default::default() }).unwrap();
+        assert!(nenhuma[0].props.get(base.to_string()).is_none());
+        assert!(nenhuma[0].props.get(dobro.to_string()).is_none());
+        assert!(nenhuma[0].props.get(oculta.to_string()).is_none());
+
+        // Some(vec![dobro]) = calcula apenas `dobro`, resolvendo a dependência `{Base}` sob demanda sem expor `base` nem `oculta`
+        let so_dobro = db::listar_itens(&c, &db::Filtro { formulas: Some(vec![dobro]), ..Default::default() }).unwrap();
+        assert_eq!(so_dobro[0].props[dobro.to_string()], json!(60.0));
+        assert!(so_dobro[0].props.get(base.to_string()).is_none());
+        assert!(so_dobro[0].props.get(oculta.to_string()).is_none());
     }
 }

@@ -152,16 +152,21 @@
 .cv-espera { display: flex; align-items: flex-start; gap: 9px; padding: 3px 0; font-size: 13px; }
 .cvs-corpo .cv-espera { gap: 7px; font-size: 12.5px; }
 .cv-espera .quem { flex-shrink: 0; width: 15px; height: 18px; display: grid; place-items: center; color: var(--t-orange); }
-.cv-espera.pronta .quem, .cv-espera.interrompida .quem { color: var(--texto-3); opacity: .65; }
+.cv-espera.pronta .quem, .cv-espera.interrompida .quem, .cv-espera.cancelada .quem { color: var(--texto-3); opacity: .65; }
 .cv-espera.falhou .quem { color: var(--t-red); opacity: .8; }
 .cv-espera-corpo { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.cv-espera-titulo-linha { display: flex; align-items: baseline; gap: 5px; min-width: 0; }
 .cv-espera-titulo { font-weight: 550; line-height: 18px; overflow-wrap: anywhere; color: var(--texto); }
-.cv-espera.pronta .cv-espera-titulo, .cv-espera.interrompida .cv-espera-titulo { color: var(--texto-3); font-weight: 400; }
+.cv-espera.pronta .cv-espera-titulo, .cv-espera.interrompida .cv-espera-titulo, .cv-espera.cancelada .cv-espera-titulo { color: var(--texto-3); font-weight: 400; }
+.cv-espera.cancelada { opacity: .75; }
+.cv-espera-vez { flex-shrink: 0; padding: 0 5px; border-radius: 999px; border: 1px solid var(--borda); background: var(--bg-fundo); font-size: 10.5px; line-height: 15px; color: var(--texto-2); font-variant-numeric: tabular-nums; }
 .cv-espera-det { font-size: 11.5px; line-height: 1.3; color: var(--texto-3); }
+.cv-espera-contagem { color: var(--t-orange); font-weight: 550; font-variant-numeric: tabular-nums; }
 .cv-espera-vigia { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; line-height: 1.3; color: var(--texto-2); }
 .cv-espera-ponto { width: 6px; height: 6px; border-radius: 999px; background: var(--t-green); flex-shrink: 0; }
-.cv-espera-link { flex-shrink: 0; color: var(--texto-3); display: grid; place-items: center; width: 18px; height: 18px; border-radius: 5px; }
+.cv-espera-link, .cv-espera-cancelar { flex-shrink: 0; color: var(--texto-3); display: grid; place-items: center; width: 18px; height: 18px; border-radius: 5px; }
 .cv-espera-link:hover { color: var(--texto); background: var(--hover); }
+.cv-espera-cancelar:hover { color: var(--t-red); background: var(--hover); }
 .cv-espera .marca { display: grid; place-items: center; width: 16px; height: 18px; flex-shrink: 0; color: var(--texto-3); }
 .cvs-corpo .cv-espera .marca { width: 14px; }
 .cv-espera.esperando .marca { color: var(--t-orange); }

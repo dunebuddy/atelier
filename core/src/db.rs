@@ -1085,6 +1085,28 @@ const MIGRACOES: &[&str] = &[
     CREATE TRIGGER dominio_versoes_delete AFTER DELETE ON versoes
     BEGIN UPDATE dominio_meta SET versao = versao + 1 WHERE id = 1; END;
     "#,
+    // 27 — fundação única: tabela local de timers de conversa (estado do mandatário, sem sync_ops nem dominio_meta)
+    //      e colunas de aposentadoria de conversas (#76, também sem triggers em dominio_meta).
+    r#"
+    CREATE TABLE IF NOT EXISTS conversa_timers (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        conversa_id INTEGER NOT NULL,
+        espera_id INTEGER NOT NULL,
+        motivo TEXT NOT NULL,
+        mensagem TEXT NOT NULL,
+        disparar_em INTEGER NOT NULL,
+        repetir_cada_seg INTEGER NOT NULL DEFAULT 0,
+        vez_atual INTEGER NOT NULL DEFAULT 1,
+        max_vezes INTEGER NOT NULL DEFAULT 1,
+        estado TEXT NOT NULL DEFAULT 'ativo',
+        criado_em TEXT NOT NULL,
+        UNIQUE(conversa_id, espera_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_conversa_timers_ativos
+        ON conversa_timers (estado, disparar_em);
+    ALTER TABLE conversas ADD COLUMN aposentada_em TEXT DEFAULT NULL;
+    ALTER TABLE conversas ADD COLUMN aposentada_zip TEXT DEFAULT NULL;
+    "#,
 ];
 
 pub(crate) const VERSAO_ATUAL: usize = MIGRACOES.len();
@@ -5479,6 +5501,88 @@ mod testes {
         assert_eq!(w2.nome.as_deref(), Some("Remoto B"));
         assert_eq!(w2.arquivado_em, Some(2500));
         assert!(lista.iter().all(|w| w.item_id != Some(id3)));
+    }
+
+    #[test]
+    fn migracao_v26_para_v27_cria_timers_e_aposentadoria_sem_alterar_dominio_versao() {
+        // 1. Banco subindo do zero
+        let zero = abrir_em_memoria();
+        let ver_zero: usize = zero.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(ver_zero, VERSAO_ATUAL);
+        let tabela_zero: bool = zero
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'conversa_timers')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(tabela_zero, "conversa_timers deve existir em banco novo");
+        let idx_zero: bool = zero
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_conversa_timers_ativos')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(idx_zero, "índice idx_conversa_timers_ativos deve existir em banco novo");
+
+        // 2. Banco pré-existente na versão 26 (com backfill de fundação v22 já aplicado, como em produção)
+        let dev = crate::sync::identidade::DeviceLocal::para_teste("dev-v27-teste", "linux");
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+        migrar_ate_versao_para_teste(&c, 26).unwrap();
+        crate::sync::migracao::backfill_fundacao(&c, None, &dev).unwrap();
+        let v26: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v26, 26);
+
+        c.execute(
+            "INSERT INTO conversas (titulo, agente, criada_em, atualizada_em) VALUES ('Pre-v27', 'claude', '2026-12-25T10:00:00Z', '2026-12-25T10:00:00Z')",
+            [],
+        )
+        .unwrap();
+        let conv_id = c.last_insert_rowid();
+        let dom_antes = dominio_versao(&c);
+        assert!(dom_antes >= 1);
+
+        // Sobe para v27 e confere idempotência ao chamar novamente
+        migrar(&c).unwrap();
+        migrar(&c).unwrap();
+        let atual: usize = c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(atual, VERSAO_ATUAL);
+        assert_eq!(dominio_versao(&c), dom_antes, "migração v27 não pode alterar dominio_versao");
+
+        // Colunas de aposentadoria em conversas nascem NULL
+        let (ap_em, ap_zip): (Option<String>, Option<String>) = c
+            .query_row(
+                "SELECT aposentada_em, aposentada_zip FROM conversas WHERE id = ?1",
+                [conv_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(ap_em.is_none());
+        assert!(ap_zip.is_none());
+
+        // Atualizar aposentadoria e manipular conversa_timers NÃO pode alterar dominio_versao nem gerar sync_ops
+        c.execute(
+            "UPDATE conversas SET aposentada_em = '2026-12-25T12:00:00Z', aposentada_zip = 'conv.zip' WHERE id = ?1",
+            [conv_id],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO conversa_timers (conversa_id, espera_id, motivo, mensagem, disparar_em, repetir_cada_seg, vez_atual, max_vezes, estado, criado_em) \
+             VALUES (?1, 1, 'Checar deploy', 'Verificar pods', 1798200000000, 60, 1, 3, 'ativo', '2026-12-25T12:00:00Z')",
+            [conv_id],
+        )
+        .unwrap();
+        // UNIQUE(conversa_id, espera_id) deve rejeitar duplicata
+        let dup = c.execute(
+            "INSERT INTO conversa_timers (conversa_id, espera_id, motivo, mensagem, disparar_em, criado_em) \
+             VALUES (?1, 1, 'Duplicado', 'Msg', 1798200001000, '2026-12-25T12:00:01Z')",
+            [conv_id],
+        );
+        assert!(dup.is_err(), "UNIQUE(conversa_id, espera_id) deve impedir duplicata");
+
+        assert_eq!(dominio_versao(&c), dom_antes, "operações em timers e aposentadoria não alteram dominio_versao");
     }
 
     /// Mede (não roda no CI): 20 mil documentos, cada um filho de um de 200 pais; quanto custa ler um pai (lado de lá

@@ -265,7 +265,11 @@ pub fn restaurar(conn: &Connection, workspace: &Path, id: i64, autor: &str) -> R
 }
 
 /// Procura um texto no conteúdo aposentado, sem descompactar: no nome dos arquivos e dentro dos que são texto.
+/// Pesquisa todos os `aposentados/*.zip` no 1º nível (documentos e conversas `conversa-*.zip`).
+/// Em zips de conversa, pesquisa em `conversa.md` e anexos de texto, ignorando `eventos.json`,
+/// `manifesto.json` e `filhas.json` para não poluir os trechos com JSON bruto.
 pub fn buscar(workspace: &Path, texto: &str, limite: usize) -> Res<Value> {
+    const LIMITE_CONVERSA_MD: u64 = 16 * 1024 * 1024;
     let q = texto.trim().to_lowercase();
     if q.is_empty() {
         return Err(erro("informe o texto"));
@@ -277,19 +281,43 @@ pub fn buscar(workspace: &Path, texto: &str, limite: usize) -> Res<Value> {
     zips.sort();
     'fora: for zp in &zips {
         let nome_zip = zp.file_stem().unwrap_or_default().to_string_lossy().to_string();
-        let codigo = nome_zip.split('-').next().unwrap_or("").to_string();
+        let eh_conversa = nome_zip.starts_with("conversa-");
+        let tipo = if eh_conversa { "conversa" } else { "documento" };
+        let codigo = if eh_conversa {
+            nome_zip
+                .strip_prefix("conversa-")
+                .and_then(|r| r.split('-').next())
+                .unwrap_or("")
+                .to_string()
+        } else {
+            nome_zip.split('-').next().unwrap_or("").to_string()
+        };
         let Ok(mut z) = File::open(zp).map_err(|_| ()).and_then(|f| zip::ZipArchive::new(f).map_err(|_| ())) else { continue };
         for i in 0..z.len() {
             let Ok(mut f) = z.by_index(i) else { continue };
             let arquivo = f.name().to_string();
-            let base = json!({ "zip": nome_zip, "codigo": codigo, "arquivo": arquivo });
+            // Em zips de conversa, ignora arquivos internos de metadados/JSON bruto
+            if eh_conversa
+                && matches!(arquivo.as_str(), "eventos.json" | "manifesto.json" | "filhas.json")
+            {
+                continue;
+            }
+            let base = json!({ "tipo": tipo, "zip": nome_zip, "codigo": codigo, "arquivo": arquivo });
             if arquivo.to_lowercase().contains(&q) {
                 let mut a = base.clone();
                 a["onde"] = json!("nome");
                 achados.push(a);
+                if achados.len() >= limite {
+                    break 'fora;
+                }
             }
-            // dentro: só texto de até 5 MB
-            if f.is_dir() || f.size() > GRANDE {
+            // dentro: só texto (até 16 MB para conversa.md, até 5 MB para os demais)
+            let max_bytes = if eh_conversa && arquivo == "conversa.md" {
+                LIMITE_CONVERSA_MD
+            } else {
+                GRANDE
+            };
+            if f.is_dir() || f.size() > max_bytes {
                 continue;
             }
             let mut buf = vec![];
@@ -367,6 +395,7 @@ mod testes {
 
         let achou = buscar(b, "relatório x", 50).unwrap();
         assert_eq!(achou["achados"], 1, "{achou}");
+        assert_eq!(achou["itens"][0]["tipo"], "documento");
         assert_eq!(achou["itens"][0]["arquivo"], "artefatos/relatório.md");
         assert_eq!(achou["itens"][0]["linha"], 2);
 
@@ -431,5 +460,46 @@ mod testes {
             assert!(!nome.contains(".atelier-versoes"), "vazou {nome}");
             assert!(!nome.contains(".atelier-staging"), "vazou {nome}");
         }
+    }
+
+    #[test]
+    fn busca_diferencia_conversa_e_documento_e_ignora_json_bruto() {
+        let (c, t, id, pasta) = banco_com_pasta();
+        let b = t.0.as_path();
+        std::fs::write(pasta.join("artefatos/nota.md"), "termo comum: Aurora76 no documento\n").unwrap();
+        aposentar(&c, b, id, &[], "Paulo").unwrap();
+
+        // Cria um zip de conversa no 1º nível de aposentados/
+        let zip_conv = b.join(PASTA).join("conversa-a1b2c3d4-teste.zip");
+        {
+            let mut z = zip::ZipWriter::new(BufWriter::new(File::create(&zip_conv).unwrap()));
+            let op = zip::write::SimpleFileOptions::default();
+            z.start_file("conversa.md", op).unwrap();
+            z.write_all(b"# Conversa\n\ntermo comum: Aurora76 na conversa\n").unwrap();
+            z.start_file("eventos.json", op).unwrap();
+            z.write_all(b"[{\"dados\":{\"texto\":\"Aurora76 e SegredoCruJson\"}}]").unwrap();
+            z.start_file("manifesto.json", op).unwrap();
+            z.write_all(b"{\"versao\":1,\"titulo\":\"SegredoManifesto\"}").unwrap();
+            z.start_file("arquivos/anexo.txt", op).unwrap();
+            z.write_all(b"Detalhe de anexo: CometaAnexo\n").unwrap();
+            z.finish().unwrap();
+        }
+
+        let r = buscar(b, "Aurora76", 50).unwrap();
+        assert_eq!(r["achados"], 2, "deve achar no documento e no conversa.md, nunca em eventos.json: {r}");
+        let itens = r["itens"].as_array().unwrap();
+        assert!(itens.iter().any(|x| x["tipo"] == "documento" && x["arquivo"] == "artefatos/nota.md"));
+        assert!(itens.iter().any(|x| x["tipo"] == "conversa" && x["arquivo"] == "conversa.md" && x["codigo"] == "a1b2c3d4"));
+
+        // eventos.json e manifesto.json são ignorados (conteúdo e nome)
+        assert_eq!(buscar(b, "SegredoCruJson", 50).unwrap()["achados"], 0);
+        assert_eq!(buscar(b, "SegredoManifesto", 50).unwrap()["achados"], 0);
+        assert_eq!(buscar(b, "eventos.json", 50).unwrap()["achados"], 0);
+
+        // Anexos de texto da conversa continuam pesquisáveis
+        let r_anexo = buscar(b, "CometaAnexo", 50).unwrap();
+        assert_eq!(r_anexo["achados"], 1, "{r_anexo}");
+        assert_eq!(r_anexo["itens"][0]["tipo"], "conversa");
+        assert_eq!(r_anexo["itens"][0]["arquivo"], "arquivos/anexo.txt");
     }
 }

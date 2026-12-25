@@ -83,6 +83,42 @@ impl ChaveLocal {
     }
 }
 
+/// Campos aditivos opcionais de aposentadoria no registro sincronizado de `conversas`.
+/// Omitidos no JSON quando `None` para preservar compatibilidade total com v0.7.5.
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CamposAposentadoriaConversa {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aposentada_em: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aposentada_zip: Option<String>,
+}
+
+/// Verifica de forma segura se a tabela `conversas` já possui as colunas `aposentada_em` e `aposentada_zip`.
+pub(crate) fn conversas_tem_colunas_aposentadoria(conn: &Connection) -> bool {
+    let mut tem_em = false;
+    let mut tem_zip = false;
+    if let Ok(mut st) = conn.prepare("PRAGMA table_info(conversas)") {
+        if let Ok(rows) = st.query_map([], |r| r.get::<_, String>(1)) {
+            for col in rows.flatten() {
+                if col == "aposentada_em" {
+                    tem_em = true;
+                } else if col == "aposentada_zip" {
+                    tem_zip = true;
+                }
+            }
+        }
+    }
+    tem_em && tem_zip
+}
+
+#[cfg(test)]
+pub(crate) fn garantir_colunas_aposentadoria(conn: &Connection) {
+    if !conversas_tem_colunas_aposentadoria(conn) {
+        let _ = conn.execute("ALTER TABLE conversas ADD COLUMN aposentada_em TEXT", []);
+        let _ = conn.execute("ALTER TABLE conversas ADD COLUMN aposentada_zip TEXT", []);
+    }
+}
+
 /// Operação registrada no Row-State Log (`sync_ops`).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct SyncOp {
@@ -711,7 +747,27 @@ pub fn serializar_entidade(
                 None => None,
             };
             let estado = conversa_estado_para_uuid(conn, &parse_json(&row.6, json!({})))?;
-            let payload = json!({
+            let aposentadoria = if conversas_tem_colunas_aposentadoria(conn) {
+                conn.query_row(
+                    "SELECT aposentada_em, aposentada_zip FROM conversas WHERE id = ?1",
+                    [id],
+                    |r| {
+                        Ok(CamposAposentadoriaConversa {
+                            aposentada_em: r
+                                .get::<_, Option<String>>(0)?
+                                .filter(|s| !s.trim().is_empty()),
+                            aposentada_zip: r
+                                .get::<_, Option<String>>(1)?
+                                .filter(|s| !s.trim().is_empty()),
+                        })
+                    },
+                )
+                .optional()?
+                .unwrap_or_default()
+            } else {
+                CamposAposentadoriaConversa::default()
+            };
+            let mut payload = json!({
                 "uuid": uuid,
                 "item_uuid": item_uuid,
                 "pai_uuid": pai_uuid,
@@ -731,6 +787,13 @@ pub fn serializar_entidade(
                 "mandatario_turno_id": row.16,
                 "ultimo_os": row.17,
             });
+            if let (Some(dst), Ok(Value::Object(extras))) =
+                (payload.as_object_mut(), serde_json::to_value(&aposentadoria))
+            {
+                for (k, v) in extras {
+                    dst.insert(k, v);
+                }
+            }
             Ok((uuid, payload))
         }
 
@@ -1600,5 +1663,35 @@ mod testes {
                 assert!(op.payload.get("staging_baixados").is_none());
             }
         }
+    }
+
+    #[test]
+    fn serializar_conversa_aposentadoria_e_aditiva_e_omitida_quando_none() {
+        let (conn, dev, autor) = preparar_banco();
+        garantir_colunas_aposentadoria(&conn);
+
+        conn.execute(
+            "INSERT INTO conversas (id, titulo, agente, criada_em, atualizada_em, uuid) \
+             VALUES (50, 'Conv Ativa', 'claude', '2026-01-01', '2026-01-01', 'uuid-conv-50')",
+            [],
+        )
+        .unwrap();
+
+        let op_ativa = registrar_upsert(&conn, "conversas", 50.into(), None, None, &dev, &autor, None).unwrap();
+        assert!(op_ativa.payload.get("aposentada_em").is_none(), "deve omitir aposentada_em quando None");
+        assert!(op_ativa.payload.get("aposentada_zip").is_none(), "deve omitir aposentada_zip quando None");
+
+        conn.execute(
+            "UPDATE conversas SET aposentada_em = '2026-12-25T10:00:00Z', \
+             aposentada_zip = 'aposentados/conversa-uuidconv-conv-ativa.zip' WHERE id = 50",
+            [],
+        )
+        .unwrap();
+        let op_apos = registrar_upsert(&conn, "conversas", 50.into(), Some(&op_ativa.hlc), Some(&dev.device_id), &dev, &autor, None).unwrap();
+        assert_eq!(op_apos.payload["aposentada_em"], json!("2026-12-25T10:00:00Z"));
+        assert_eq!(
+            op_apos.payload["aposentada_zip"],
+            json!("aposentados/conversa-uuidconv-conv-ativa.zip")
+        );
     }
 }

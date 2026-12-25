@@ -1165,7 +1165,7 @@ pub fn parar_todas(workspace: &str, conn: &Connection, pai: i64, desde: Option<u
 /// outra): a nova não pode cair nela.
 pub fn fechar(workspace: &str, conversa: i64) {
     if let Some(v) = VIVAS.lock().unwrap_or_else(|e| e.into_inner()).remove(&(super::chave(workspace), conversa)) {
-        let _ = v.cmd.send(Cmd::Fechar);
+        let _ = v.cmd.send(Cmd::Fechar(None));
     }
 }
 

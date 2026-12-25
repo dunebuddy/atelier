@@ -155,7 +155,7 @@ impl Conversa {
 fn do_workspace(conn: &Connection, onde: &str) -> Res<Vec<Conversa>> {
     let mut st = conn.prepare(&format!(
         "SELECT c.id, c.agente, c.titulo, c.arquivada, i.id, i.codigo, i.titulo, c.criada_em, COALESCE(c.mandatario_device_id, '') FROM conversas c LEFT JOIN itens i ON i.id = c.item_id \
-         WHERE c.pai_id IS NULL AND {onde} ORDER BY c.atualizada_em DESC"
+         WHERE c.pai_id IS NULL AND c.aposentada_em IS NULL AND {onde} ORDER BY c.atualizada_em DESC"
     ))?;
     Ok(st.query_map([], |r| Ok(Conversa {
         id: r.get(0)?, nascida: r.get(7)?, agente: r.get(1)?, titulo: r.get(2)?, arquivada: r.get::<_, i64>(3)? != 0,

@@ -40,9 +40,7 @@ fn o_titulo_acompanha_o_que_a_tarefa_faz() {
 fn as_esperas_aparecem_na_conversa() {
     let c = Conversa::nova();
     let mut aba = c.aba();
-    assert!(c.recusada("esperando", json!({ "o_que": "testes" })).contains("modo Orquestrar"));
-    aba.manda(json!({ "op": "modo", "modo": "orquestrar" }));
-    aba.espera("o modo", |m| m["estado"]["orquestrar"] == true);
+    // Esperas (e timers) funcionam em qualquer conversa-raiz, mesmo fora do modo Orquestrar
     let r = c.ferramenta("esperando", json!({ "o_que": "testes no GitHub", "link": "https://exemplo.test/run/1", "tipico_min": 17 }));
     assert!(r.as_str().unwrap().starts_with("Espera 1 "), "{r}");
     let e = aba.espera("a espera", |m| m["estado"]["esperas"][0]["id"] == 1)["estado"]["esperas"][0].clone();
@@ -52,6 +50,17 @@ fn as_esperas_aparecem_na_conversa() {
     // quem abre a tela depois também vê
     let mut outra = c.aba();
     assert_eq!(outra.espera("a foto", |m| m["op"] == "tudo")["estado"]["esperas"][0]["fim"], "ok");
+
+    // Em tarefa filha (`pai.is_some()`), `esperando` continua sendo recusada
+    aba.manda(json!({ "op": "modo", "modo": "orquestrar" }));
+    aba.espera("o modo", |m| m["estado"]["orquestrar"] == true);
+    c.ferramenta("despachar", json!({ "titulo": "Subtarefa sem espera", "modelo": "claude-haiku-5-5", "pedido": "{{diz ok}}", "escreve": false }));
+    c.espera_prompt("(Subtarefa sem espera), com o Haiku 5.5, terminou");
+    let m = aba.espera("a tarefa filha", |m| m["equipe"][0]["conversa"].is_i64());
+    let filha = m["equipe"][0]["conversa"].as_i64().unwrap();
+    let rec = pedir("POST", &format!("/api/conversas/{filha}/ferramenta"), json!({ "nome": "esperando", "args": { "o_que": "testes" } }));
+    assert_eq!(rec["ok"], false, "{rec}");
+    assert!(rec["erro"].as_str().unwrap_or("").contains("conversa principal"), "{rec}");
 }
 
 #[test]

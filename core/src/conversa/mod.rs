@@ -562,7 +562,7 @@ static AVISAR_SYNC: std::sync::OnceLock<Arc<dyn Fn(&str) + Send + Sync>> = std::
 static REDE_GERENTE: std::sync::RwLock<Option<Arc<crate::rede::gerente::RedeGerente>>> =
     std::sync::RwLock::new(None);
 #[cfg(feature = "rede")]
-static TURNOS_ATIVOS_DETECTOR: AtomicUsize = AtomicUsize::new(0);
+static TURNOS_ATIVOS_DETECTOR: Mutex<usize> = Mutex::new(0);
 
 /// Registra o `RedeGerente` para que os atores de conversa possam emitir sinais de atenção de tela (#150).
 #[cfg(feature = "rede")]
@@ -659,7 +659,7 @@ pub fn limpar_estado_viva_para_teste(workspace: &str, id: i64) {
 #[doc(hidden)]
 pub fn encerrar_viva_para_teste(workspace: &str, id: i64) {
     if let Some(v) = VIVAS.lock().unwrap_or_else(|e| e.into_inner()).remove(&(chave(workspace), id)) {
-        let _ = v.cmd.send(Cmd::Fechar);
+        let _ = v.cmd.send(Cmd::Fechar(None));
     }
 }
 
@@ -975,7 +975,7 @@ pub enum Cmd {
     RejeitarAssunto { sugestao_evento: usize },
     /// Desfaz um divisor de assunto marcando `desfeito: true` (#72)
     DesfazerAssunto { evento: usize },
-    Fechar,
+    Fechar(Option<oneshot::Sender<()>>),
 }
 
 // ---------- o ator ----------
@@ -1005,6 +1005,8 @@ struct Ator {
     precisa_historico: bool,
     /// divisão ou desfazimento de assunto ocorrido durante turno/fila: encerra e zera sessão antes da próxima mensagem
     reiniciar_sessao_proxima: bool,
+    /// divisão de assunto pedida durante turno ativo: emitida em `fim_do_turno` antes de drenar a fila (#72)
+    assunto_pendente_divisao: Option<String>,
     /// recebendo o histórico de uma sessão importada (`session/load`): vira evento
     carregando: bool,
     /// o fluxo que está chegando aos pedaços: (tipo, índice, id da mensagem)
@@ -1249,7 +1251,7 @@ impl Ator {
             .filter(|s| !s.trim().is_empty());
         let mut a = Ator {
             viva, conn, workspace, id, uuid, cliente: None, entrada: None, sessao_viva: None, agente_vivo: agente, yolo_vivo: false, aceita_imagem: true, turno: None, fora_do_turno: false, quebrar_bloco: false,
-            precisa_historico, reiniciar_sessao_proxima: false, carregando: false, corrente: None, ferramentas: HashMap::new(), nota, planejar_aplicado: None, formularios: HashMap::new(),
+            precisa_historico, reiniciar_sessao_proxima: false, assunto_pendente_divisao: None, carregando: false, corrente: None, ferramentas: HashMap::new(), nota, planejar_aplicado: None, formularios: HashMap::new(),
             compactacoes: HashMap::new(), permissoes: HashMap::new(), sujos: BTreeSet::new(), streaming_sem_sync: BTreeSet::new(), linha_suja: false,
             medicao_inicio: None, medicao_uso: Default::default(), medicao_custo_sessao: None, medicao_custo_base: None,
             ultimo_sinal: Instant::now(), enviado_em: None, respondeu: false, partida_fria: false, sem_tela: None, sem_tela_involuntario: None, teve_tela: false, aba_fechada: false, sem_uso: None, soltar_logo: false, falhou_ao_gravar: false, avisado: None, empurrada: None, segundo_plano: vec![], proximo_componente: n as u64 + 1,
@@ -1282,10 +1284,12 @@ impl Ator {
             }
             self.gravar();
         }
+        let mut ao_fechar: Option<oneshot::Sender<()>> = None;
         loop {
             tokio::select! {
                 c = rx.recv() => match c {
-                    None | Some(Cmd::Fechar) => break,
+                    None => break,
+                    Some(Cmd::Fechar(tx)) => { ao_fechar = tx; break; }
                     Some(c) => { self.sem_uso = None; self.soltar_logo = false; self.comando(c).await; self.ver_pendencias() }
                 },
                 e = receber(&mut self.entrada) => match e {
@@ -1320,6 +1324,9 @@ impl Ator {
         limpar_permissoes_locais_conversa(self.id);
         // o histórico sai aqui, e a memória dele volta ao sistema
         drop(self);
+        if let Some(tx) = ao_fechar {
+            let _ = tx.send(());
+        }
         crate::sistema::devolver_memoria();
     }
 
@@ -1337,6 +1344,7 @@ impl Ator {
             && self.ocupado().is_none()
             && self.nota.is_none()
             && !self.reiniciar_sessao_proxima
+            && self.assunto_pendente_divisao.is_none()
             && !self.em_chamado()
             && !self.falhou_ao_gravar
             && self.q(|q| q.fila.is_empty() && !(self.precisa_historico && q.linha.sessao.is_some()) && !chat::pergunta_aberta(&q.eventos))
@@ -1548,19 +1556,17 @@ impl Ator {
     fn atualizar_turno_detector(&mut self, ativo: bool) {
         if ativo && !self.turno_contado_detector {
             self.turno_contado_detector = true;
-            let antes = TURNOS_ATIVOS_DETECTOR.fetch_add(1, Ordering::AcqRel);
-            if antes == 0
-                && let Some(r) = rede_gerente()
-            {
-                r.definir_turno_agente_ativo_detector(true);
+            let mut n = TURNOS_ATIVOS_DETECTOR.lock().unwrap_or_else(|e| e.into_inner());
+            *n = n.saturating_add(1);
+            if let Some(r) = rede_gerente() {
+                r.definir_turno_agente_ativo_detector(*n > 0);
             }
         } else if !ativo && self.turno_contado_detector {
             self.turno_contado_detector = false;
-            let antes = TURNOS_ATIVOS_DETECTOR.fetch_sub(1, Ordering::AcqRel);
-            if antes <= 1
-                && let Some(r) = rede_gerente()
-            {
-                r.definir_turno_agente_ativo_detector(false);
+            let mut n = TURNOS_ATIVOS_DETECTOR.lock().unwrap_or_else(|e| e.into_inner());
+            *n = n.saturating_sub(1);
+            if let Some(r) = rede_gerente() {
+                r.definir_turno_agente_ativo_detector(*n > 0);
             }
         }
     }
@@ -3151,7 +3157,7 @@ impl Ator {
                 self.desfazer_assunto(evento);
             }
             Cmd::Chat(p) => self.pedido_do_chat(p).await,
-            Cmd::Fechar => {}
+            Cmd::Fechar(_) => {}
         }
     }
 
@@ -3177,6 +3183,16 @@ impl Ator {
         {
             self.mudar_evento(ev_idx, |e| e["estado"] = json!("aceita"));
         }
+        let turno_ativo = self.turno.is_some() || self.q(|q| q.trabalhando || q.iniciando);
+        if turno_ativo {
+            // Não grava divisor no meio dos chunks do turno em andamento: emite no `fim_do_turno()`
+            // antes de drenar a fila, mantendo a resposta antiga acima do divisor.
+            self.assunto_pendente_divisao = Some(nome_norm);
+            self.reiniciar_sessao_proxima = true;
+            self.meta();
+            self.gravar();
+            return;
+        }
         self.corrente = None;
         self.novo_evento(json!({
             "tipo": "assunto",
@@ -3184,8 +3200,7 @@ impl Ator {
             "hora": db::agora(),
             "desfeito": false,
         }));
-        let ocioso = self.turno.is_none()
-            && self.q(|q| !q.trabalhando && !q.iniciando && q.fila.is_empty());
+        let ocioso = self.q(|q| q.fila.is_empty());
         if ocioso {
             self.encerrar_agente();
             self.mudar_linha(|l| {
@@ -3681,6 +3696,15 @@ impl Ator {
         }
         // terminou tudo: o que estava "fazendo" no plano fica como está (o agente marca); a tela avisa
         self.marcar_turno_bastao(false, None);
+        if let Some(nome_assunto) = self.assunto_pendente_divisao.take() {
+            self.corrente = None;
+            self.novo_evento(json!({
+                "tipo": "assunto",
+                "nome": nome_assunto,
+                "hora": db::agora(),
+                "desfeito": false,
+            }));
+        }
         self.meta();
         self.mandar(json!({ "op": "fim", "motivo": motivo, "chamado": self.responde_em().is_some() }));
         self.gravar();
@@ -4591,13 +4615,11 @@ fn normalizar_args_esperando(a: &Value) -> Result<Value, String> {
     }
 }
 
-/// Verifica se alguma conversa da árvore está em uso em `VIVAS` (tela/assinante, turno, fila, pendência ou equipe ativa).
+/// Verifica se alguma conversa da árvore está em uso real em `VIVAS` (turno, fila, pendência ou equipe ativa).
+/// Uma conversa aberta ociosa na tela (apenas com WebSocket conectado) NÃO bloqueia aposentadoria.
 fn arvore_em_uso_em_vivas(workspace: &str, arvore_ids: &[i64]) -> bool {
     for &cid in arvore_ids {
         if let Some(v) = viva_se_houver(workspace, cid) {
-            if v.tem_assinantes() {
-                return true;
-            }
             let q = v.quadro.lock().unwrap_or_else(|e| e.into_inner());
             let equipe_ativa = q.equipe.iter().any(|t| {
                 matches!(t["estado"].as_str(), Some("fila" | "rodando" | "esperando"))
@@ -4610,17 +4632,22 @@ fn arvore_em_uso_em_vivas(workspace: &str, arvore_ids: &[i64]) -> bool {
     false
 }
 
-/// Remove da memória (`VIVAS`) conversas da árvore que estejam paradas/ociosas antes de aposentar.
-/// Retorna quantas foram soltas.
-fn soltar_vivas_ociosas_para_aposentar(workspace: &str, arvore_ids: &[i64]) -> usize {
-    let mut soltas = 0usize;
+/// Remove da memória (`VIVAS`) conversas da árvore que estejam paradas/ociosas antes de aposentar,
+/// solicitando fechamento síncrono do `Ator` (flush + saída do loop) e devolvendo os `Arc<Viva>`
+/// para broadcast final de `op: "meta"` após a aposentadoria concluir.
+fn soltar_vivas_ociosas_para_aposentar(
+    workspace: &str,
+    arvore_ids: &[i64],
+) -> Vec<(i64, Arc<Viva>, oneshot::Receiver<()>)> {
+    let mut soltas = Vec::new();
     let mut vivas = VIVAS.lock().unwrap_or_else(|e| e.into_inner());
     for &cid in arvore_ids {
         let k = (chave(workspace), cid);
         if let Some(v) = vivas.remove(&k) {
-            let _ = v.cmd.send(Cmd::Fechar);
+            let (tx, rx) = oneshot::channel();
+            let _ = v.cmd.send(Cmd::Fechar(Some(tx)));
             limpar_permissoes_locais_conversa(cid);
-            soltas += 1;
+            soltas.push((cid, v, rx));
         }
     }
     soltas
@@ -4664,6 +4691,19 @@ pub async fn listar(State(b): State<Banco>, Query(q): Query<HashMap<String, Stri
         }
     }
     Ok(Json(json!(l)))
+}
+
+/// `GET /api/conversas/{id}`: metadados de uma conversa sem subir `Ator` (inclui arquivadas e aposentadas).
+pub async fn detalhe(State(b): State<Banco>, Path(id): Path<i64>) -> R {
+    let banc = workspace_de(&b)?;
+    let caminho = banc.caminho.clone();
+    let mut c = bloqueando(move || banco::detalhe(&conexao(&caminho)?, id)).await?;
+    if let Some(v) = viva_se_houver(&banc.caminho, id) {
+        let q = v.quadro.lock().unwrap_or_else(|e| e.into_inner());
+        c["trabalhando"] = json!(q.trabalhando || q.iniciando || q.equipe.iter().any(orquestra::ativa));
+        c["pendencias"] = json!(pendencias::ativas(&q.pendencias));
+    }
+    Ok(Json(c))
 }
 
 /// `POST /api/conversas { item_id, agente }`: a conversa nasce na pasta do documento (criada se ainda não há).
@@ -4750,7 +4790,7 @@ pub async fn apagar(State(b): State<Banco>, Path(id): Path<i64>) -> R {
     let caminho = banc.caminho.clone();
     bloqueando(move || { orquestra::dispensar(&caminho, &conexao(&caminho)?, id); Ok(()) }).await?;
     if let Some(v) = VIVAS.lock().unwrap_or_else(|e| e.into_inner()).remove(&(chave(&banc.caminho), id)) {
-        let _ = v.cmd.send(Cmd::Fechar);
+        let _ = v.cmd.send(Cmd::Fechar(None));
         v.difundir(json!({ "op": "apagada" }));
     }
     limpar_permissoes_locais_conversa(id);
@@ -4799,16 +4839,18 @@ pub async fn aposentar_rota(State(b): State<Banco>, Path(id): Path<i64>, body: a
     })
     .await?;
 
+    let mut vivas_soltas: Vec<(i64, Arc<Viva>)> = Vec::new();
     if !em_uso {
         esperas::cancelar_tudo_da_arvore(&caminho, &arvore_ids);
         let soltas = soltar_vivas_ociosas_para_aposentar(&caminho, &arvore_ids);
-        if soltas > 0 {
-            tokio::time::sleep(Duration::from_millis(80)).await;
+        for (cid, v, rx) in soltas {
+            let _ = tokio::time::timeout(Duration::from_secs(5), rx).await;
+            vivas_soltas.push((cid, v));
         }
     }
 
     let caminho_exec = caminho.clone();
-    let res = bloqueando(move || {
+    let resultado = bloqueando(move || {
         let conn = conexao(&caminho_exec)?;
         let resultado = aposentar::aposentar_conversa_com_estado(
             &conn,
@@ -4818,9 +4860,29 @@ pub async fn aposentar_rota(State(b): State<Banco>, Path(id): Path<i64>, body: a
             em_uso,
         )?;
         chat::agente_mudou(&caminho_exec, id);
-        serde_json::to_value(resultado).map_err(|e| Erro::Invalido(e.to_string()))
+        Ok(resultado)
     })
     .await?;
+
+    // Avisa imediatamente eventuais WebSockets abertos nas abas sobre `aposentada_em`/`aposentada_zip`
+    // antes de dropar os `Arc<Viva>` (encerrando o canal limpo).
+    for (_cid, v) in &vivas_soltas {
+        let meta = {
+            let mut q = v.quadro.lock().unwrap_or_else(|e| e.into_inner());
+            q.linha.aposentada_em = Some(resultado.aposentada_em.clone());
+            q.linha.aposentada_zip = Some(resultado.zip.clone());
+            q.linha.sessao = None;
+            q.linha.sessao_agente = None;
+            q.eventos.clear();
+            let mut m = q.resumo();
+            m["op"] = json!("meta");
+            m
+        };
+        v.difundir(meta);
+    }
+    drop(vivas_soltas);
+
+    let res = serde_json::to_value(&resultado).map_err(|e| Erro::Invalido(e.to_string()))?;
     crate::api::notificar_sync_caminho(&b, &banc.caminho);
     Ok(Json(res))
 }
@@ -7350,17 +7412,36 @@ mod testes_paginacao_e_ciclo_de_vida {
         assert!(historia.contains("configurar oauth"), "{historia}");
         assert!(!historia.contains("primeira frente"), "assunto anterior não deve vazar: {historia}");
 
-        // 4) Divisão enquanto ocupado -> NÃO mata turno nem perde fila, apenas marca reiniciar_sessao_proxima
+        // 4) Divisão enquanto ocupado -> NÃO mata turno nem perde fila, NÃO grava divisor no meio dos chunks,
+        //    aguarda `fim_do_turno` mantendo a resposta antiga acima do divisor e `reiniciar_sessao_proxima = true`
         ator.q(|q| {
             q.trabalhando = true;
             q.fila.push(json!({ "id": 1, "texto": "na fila" }));
             q.linha.sessao = Some("sess-ocupada".into());
         });
+        let total_antes_div = ator.q(|q| q.eventos.len());
         ator.comando(Cmd::DividirAssunto { nome: "Terceira Frente".into(), sugestao_evento: None }).await;
         assert!(ator.reiniciar_sessao_proxima);
+        assert_eq!(ator.assunto_pendente_divisao.as_deref(), Some("Terceira Frente"));
         assert_eq!(ator.q(|q| q.fila.len()), 1);
         assert_eq!(ator.q(|q| q.linha.sessao.clone()), Some("sess-ocupada".into()));
+        assert_eq!(
+            ator.q(|q| q.eventos.len()),
+            total_antes_div,
+            "divisor pedido durante turno ativo não deve aparecer no meio do turno"
+        );
+        assert_eq!(ator.q(|q| q.resumo()["assunto_atual"]["nome"].clone()), json!("Auth OAuth"));
+
+        // Resposta final do turno anterior chega antes do `fim_do_turno`
+        ator.novo_evento(json!({ "tipo": "texto", "agente": "claude", "texto": "final da resposta antiga" }));
+        ator.fim_do_turno(Ok(json!({ "stopReason": "end_turn" })), false).await;
+
+        assert!(ator.assunto_pendente_divisao.is_none());
+        assert!(ator.reiniciar_sessao_proxima);
         let idx_div2 = ator.q(|q| q.eventos.len() - 1);
+        assert_eq!(ator.q(|q| q.eventos[idx_div2 - 1]["texto"].clone()), json!("final da resposta antiga"));
+        assert_eq!(ator.q(|q| q.eventos[idx_div2]["tipo"].clone()), json!("assunto"));
+        assert_eq!(ator.q(|q| q.eventos[idx_div2]["nome"].clone()), json!("Terceira Frente"));
         assert_eq!(ator.q(|q| q.resumo()["assunto_atual"]["nome"].clone()), json!("Terceira Frente"));
 
         // 5) Desfazer assunto -> marca desfeito=true (sem deletar) e volta assunto anterior

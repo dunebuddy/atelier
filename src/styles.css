@@ -817,55 +817,6 @@ tr:hover .celula .vazio, .prop-valor .vazio { opacity: 1; }
 /* ---------- editor markdown ---------- */
 
 .editor { min-height: 200px; }
-.editor .ProseMirror { outline: none; font-size: 15.5px; line-height: 1.72; }
-.editor .ProseMirror > * + * { margin-top: 0.5em; }
-.editor .ProseMirror p { margin: 0; }
-/* tabela do markdown */
-.editor .ProseMirror table { border-collapse: collapse; width: auto; max-width: 100%; margin: 0.6em 0; font-size: 14px; display: block; overflow-x: auto; }
-.editor .ProseMirror th, .editor .ProseMirror td { border: 1px solid var(--borda); padding: 5px 10px; vertical-align: top; min-width: 2.5em; }
-.editor .ProseMirror th { background: var(--bg-fundo); font-weight: 650; text-align: left; }
-.editor .ProseMirror td p, .editor .ProseMirror th p { margin: 0; }
-.editor .ProseMirror .selectedCell { background: color-mix(in srgb, var(--acento) 14%, transparent); }
-/* imagem do markdown */
-.editor .ProseMirror img { max-width: 100%; height: auto; border-radius: 8px; display: block; margin: 0.4em 0; }
-.editor .ProseMirror img.ProseMirror-selectednode { outline: 2px solid var(--acento); }
-/* código com cores (lowlight usa as classes do highlight.js) */
-.editor .bloco-codigo { position: relative; }
-.editor .bloco-codigo .bloco-lang { position: absolute; right: 10px; top: 6px; font-size: 10.5px; color: var(--texto-3); user-select: none; }
-.editor .hljs-comment, .editor .hljs-quote { color: var(--texto-3); font-style: italic; }
-.editor .hljs-keyword, .editor .hljs-selector-tag, .editor .hljs-built_in, .editor .hljs-name { color: var(--t-purple, #a371f7); }
-.editor .hljs-string, .editor .hljs-attr, .editor .hljs-symbol, .editor .hljs-bullet, .editor .hljs-addition { color: var(--t-green, #3fb950); }
-.editor .hljs-number, .editor .hljs-literal, .editor .hljs-variable, .editor .hljs-template-variable { color: var(--t-orange, #d29922); }
-.editor .hljs-title, .editor .hljs-section, .editor .hljs-type, .editor .hljs-function { color: var(--t-blue, #58a6ff); }
-.editor .hljs-meta, .editor .hljs-deletion { color: var(--t-red, #f85149); }
-/* diagrama Mermaid */
-.editor .diagrama { border: 1px solid var(--borda); border-radius: 10px; padding: 12px; margin: 0.5em 0; background: var(--bg-fundo); }
-.editor .diagrama-svg { overflow-x: auto; text-align: center; }
-.editor .diagrama-svg svg { max-width: 100%; height: auto; }
-.editor .diagrama-erro { color: var(--texto-3); font-size: 13px; }
-.editor .diagrama-botao { margin-top: 8px; font-size: 12px; padding: 2px 8px; }
-.editor .ProseMirror h1, .editor .ProseMirror h2, .editor .ProseMirror h3 { font-family: "Fraunces Variable", "Atelier Emoji", Georgia, serif; font-weight: 600; letter-spacing: -0.01em; line-height: 1.25; }
-.editor .ProseMirror h1 { font-size: 27px; margin: 1.2em 0 0.25em; }
-.editor .ProseMirror h2 { font-size: 21px; margin: 1.1em 0 0.2em; }
-.editor .ProseMirror h3 { font-size: 17px; margin: 1em 0 0.1em; }
-.editor .ProseMirror > :first-child { margin-top: 0; }
-.editor .ProseMirror ul, .editor .ProseMirror ol { padding-left: 1.5em; margin: 0.2em 0; }
-.editor .ProseMirror li::marker { color: var(--acento); }
-.editor .ProseMirror li p { margin: 0; }
-.editor .ProseMirror blockquote { border-left: 3px solid var(--acento); margin: 0.5em 0; padding: 2px 14px; color: var(--texto-2); background: var(--bg-fundo); border-radius: 0 8px 8px 0; }
-.editor .ProseMirror code { background: var(--codigo); border: 1px solid var(--borda); border-radius: 5px; padding: 0 5px; font-size: 0.86em; font-family: var(--mono); }
-.editor .ProseMirror pre { background: var(--codigo); border: 1px solid var(--borda); border-radius: 10px; padding: 12px 16px; overflow-x: auto; }
-.editor .ProseMirror pre code { background: none; border: 0; padding: 0; }
-.editor .ProseMirror a { color: var(--acento); text-decoration: underline; text-underline-offset: 3px; }
-.editor .ProseMirror hr { border: 0; border-top: 1px dashed var(--borda-forte); margin: 1.4em 0; }
-.editor .ProseMirror ul[data-type="taskList"] { list-style: none; padding-left: 2px; }
-.editor .ProseMirror ul[data-type="taskList"] li { display: flex; gap: 9px; align-items: flex-start; }
-.editor .ProseMirror ul[data-type="taskList"] li > label { margin-top: 5px; }
-.editor .ProseMirror ul[data-type="taskList"] li[data-checked="true"] > div { color: var(--texto-3); text-decoration: line-through; }
-.editor .ProseMirror input[type="checkbox"] { accent-color: var(--acento); width: 15px; height: 15px; }
-.editor .ProseMirror p.is-editor-empty:first-child::before {
-  content: attr(data-placeholder); color: var(--texto-3); float: left; height: 0; pointer-events: none;
-}
 
 /* ---------- configuração do tipo ---------- */
 
@@ -1192,7 +1143,6 @@ button.id-item.copiar:hover { background: var(--hover); color: var(--acento); }
 .nota-edicao { display: flex; gap: 4px; align-items: flex-start; margin-top: 4px; }
 .nota-texto { white-space: pre-wrap; }
 .nova-nota textarea { resize: none; line-height: 1.45; }
-.editor .ProseMirror a { cursor: text; }
 
 /* lixeira e histórico */
 .aviso-lixeira {
@@ -1317,7 +1267,6 @@ button.mencao:hover { text-decoration: underline; text-underline-offset: 2px; }
 .sb-grupo-titulo:hover { background: var(--hover); }
 .sb-grupo-titulo .rotulo { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sb-selo { padding: 1px 7px; border-radius: 99px; background: var(--ativo); font-size: 11px; }
-.menu-barra { position: fixed; z-index: 70; } .mono-dica { font-family: var(--mono); font-size: 11px; }
 
 /* atalhos e relatório */
 .modal.atalhos, .modal.relatorio { display: flex; flex-direction: column; padding: 20px 24px; gap: 12px; width: min(680px, calc(100vw - 48px)); }
@@ -1446,10 +1395,6 @@ body.arrastando-visao, body.arrastando-visao * { user-select: none; cursor: grab
 .atalho-extra { color: var(--texto-3); font-size: 11.5px; }
 
 /* lista ao vivo dentro do texto (```atelier-lista) */
-.editor .lista-no-texto { border: 1px solid var(--borda); border-radius: 10px; padding: 10px 12px; margin: 0.5em 0; background: var(--bg-fundo); }
-.editor .lista-no-texto table { display: table; margin: 0; width: 100%; }
-.editor .lista-no-texto td.vazio { color: var(--texto-3); }
-.editor .lista-no-texto .seletor { background: none; border: 0; color: inherit; font: inherit; padding: 0; }
 .lista-abrir { background: none; border: 0; padding: 0; color: inherit; font: inherit; cursor: pointer; text-align: left; }
 .lista-abrir:hover { text-decoration: underline; }
 
@@ -1652,15 +1597,6 @@ body.arrastando-visao, body.arrastando-visao * { user-select: none; cursor: grab
 .ver-imagem-nome { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 45%; }
 .ver-imagem-info { color: #a8a8b0; margin-left: 10px; font-variant-numeric: tabular-nums; }
 .ver-imagem-barra .espaco { flex: 1; }
-/* imagem no texto do documento: clique abre o visualizador */
-.editor .ProseMirror img { cursor: zoom-in; max-width: 100%; border-radius: 6px; }
-/* autocomplete de caminho do /image, /link, /file */
-.menu-caminho-lista { max-height: 300px; overflow-y: auto; }
-.menu-caminho .menu-item { gap: 8px; }
-.menu-caminho .caminho-icone { width: 18px; text-align: center; flex-shrink: 0; }
-.menu-caminho .caminho-nome { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1; }
-.menu-caminho .menu-item.escolher { color: var(--texto-2); border-top: 1px solid var(--borda); }
-.menu-caminho .menu-vazio { padding: 6px 10px; color: var(--texto-3); font-size: 12.5px; }
 /* exportar com prévia (HTML e PDF): opções à esquerda, o relatório à direita */
 .modal.exportar.com-previa { width: min(1240px, calc(100vw - 48px)); height: calc(100vh - 48px); max-height: none; flex-direction: row; gap: 16px; overflow: hidden; }
 .exportar-opcoes { display: flex; flex-direction: column; gap: 2px; min-width: 0; }

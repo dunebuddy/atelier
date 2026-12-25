@@ -1,5 +1,5 @@
 // Captura, validação e inserção do ditado global em qualquer campo do app:
-// <input>, <textarea>, Tiptap (ProseMirror), CodeMirror 6, contenteditable genérico e terminal xterm.
+// <input>, <textarea>, CodeMirror 6 (arquivos e documentos), contenteditable genérico e terminal xterm.
 
 export type CampoTexto = HTMLTextAreaElement | HTMLInputElement;
 export interface Lugar { ini: number; fim: number }
@@ -68,7 +68,7 @@ export interface RegistroEnvio {
 const editoresRegistrados = new WeakMap<HTMLElement, RegistroEditor>();
 const enviosRegistrados = new WeakMap<HTMLElement, RegistroEnvio>();
 
-/** Registra um editor customizado (Tiptap, CodeMirror, Terminal) para o ditado global capturar seu cursor. */
+/** Registra um editor customizado (CodeMirror 6, Terminal) para o ditado global capturar seu cursor. */
 export function registrarEditorDitado(el: HTMLElement, reg: RegistroEditor): () => void {
   editoresRegistrados.set(el, reg);
   return () => { if (editoresRegistrados.get(el) === reg) editoresRegistrados.delete(el); };
@@ -138,7 +138,7 @@ export function descreverDestino(el: HTMLElement | null): string {
   const explicito = limparRotulo(el.getAttribute("data-ditado-destino"));
   if (explicito) return explicito;
   const aria = limparRotulo(el.getAttribute("aria-label"));
-  if (aria && aria !== "Texto do arquivo") return aria;
+  if (aria && aria !== "Texto do arquivo" && aria !== "Texto do documento") return aria;
   if ("labels" in el && (el as CampoTexto).labels?.length) {
     const rot = limparRotulo((el as CampoTexto).labels![0]?.textContent);
     if (rot) return rot;
@@ -161,8 +161,12 @@ export function descreverDestino(el: HTMLElement | null): string {
     const ph = limparRotulo((el as CampoTexto).placeholder);
     if (ph) return ph;
   }
-  if (el.closest(".cm-editor")) return "Editor Markdown";
-  if (el.closest(".ProseMirror")) return "Documento";
+  if (el.closest(".cm-editor")) {
+    const ehDocumento = !!el.closest(".md-documento")
+      || el.getAttribute("aria-label") === "Texto do documento"
+      || !!el.querySelector?.('[aria-label="Texto do documento"]');
+    return ehDocumento ? "Documento" : "Editor Markdown";
+  }
   if (el.closest(".xterm")) return "Terminal";
   return "campo de texto";
 }
@@ -320,7 +324,7 @@ export function capturarAlvoAtivo(doc: Document = document): ResultadoCaptura {
   if (bloqueadoParaDitado(foco)) return { tipo: "bloqueado" };
 
   if (foco instanceof HTMLElement) {
-    // 1. Editores registrados (Tiptap, CodeMirror 6, Terminal xterm) — checados antes porque xterm usa textarea interno
+    // 1. Editores registrados (CodeMirror 6, Terminal xterm) — checados antes porque xterm usa textarea interno
     const reg = acharEditorRegistrado(foco);
     if (reg) {
       const alvo = reg.capturar();

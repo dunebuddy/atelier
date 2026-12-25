@@ -14,8 +14,9 @@ import { ChipItem, EscolherItem } from "./Valor";
 import { Popover, usePopover } from "./Popover";
 import { trazerArquivos, trazerArquivosInteiros } from "./Arquivos";
 import { Seletor } from "./Seletor";
-// o editor (TipTap) só carrega quando um texto do checklist é editado: import direto puxava ele na abertura do app
-const Editor = lazy(() => import("./Editor").then((m) => ({ default: m.Editor })));
+// o editor só carrega quando um texto do checklist é editado: import direto puxava ele na abertura do app
+const EditorMarkdown = lazy(() => import("./EditorMarkdown").then((m) => ({ default: m.EditorMarkdown })));
+import type { EditorMd } from "./EditorMarkdown";
 import {
   alvoDe, apagarComentario, apagarPasso, blocos, chaveDeCampo, Checklist, corDaTag, criarComentario, criarPasso, dependeDe, dependentes, donoDaPasta, EstadoPasso,
   escreverChecklist, faltando, feito, juntar, lerChecklist, Link, moverParaSecao, moverPasso, moverSecao, Passo, preencher,
@@ -1020,6 +1021,45 @@ function EditorTexto({ ctx, rotulo, valor, placeholder, aoMudar }: {
   const { pasta, caminho, fotoAoFocar } = ctx;
   // a foto do desfazer é a de quando a edição começou (entra na pilha na primeira mudança)
   useEffect(() => { fotoAoFocar(rotulo); }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  const editorMd = useRef<EditorMd | null>(null);
+  const aoMudarRef = useRef(aoMudar);
+  aoMudarRef.current = aoMudar;
+  const baseRef = useRef(valor);
+  const pendenteRef = useRef<string | null>(null);
+  const timerRef = useRef<number | undefined>(undefined);
+
+  const flush = () => {
+    if (timerRef.current !== undefined) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = undefined;
+    }
+    const pendente = pendenteRef.current;
+    pendenteRef.current = null;
+    if (pendente !== null && pendente !== baseRef.current) {
+      baseRef.current = pendente;
+      aoMudarRef.current(pendente);
+    }
+  };
+
+  const agendar = (md: string) => {
+    pendenteRef.current = md;
+    window.clearTimeout(timerRef.current);
+    timerRef.current = window.setTimeout(() => {
+      timerRef.current = undefined;
+      flush();
+    }, 500);
+  };
+
+  useEffect(() => {
+    if (valor !== baseRef.current && valor !== pendenteRef.current) {
+      const antes = baseRef.current;
+      baseRef.current = valor;
+      editorMd.current?.receber(antes, valor);
+    }
+  }, [valor]);
+
+  useEffect(() => () => flush(), []);
+
   const dono = donoDaPasta(caminho);
   const itemDono = async () => {
     if (!dono) { avisar("Este checklist não está na pasta de um documento."); return null; }
@@ -1030,27 +1070,39 @@ function EditorTexto({ ctx, rotulo, valor, placeholder, aoMudar }: {
   return (
     <div className="ck-editor">
       <Suspense fallback={null}>
-      <Editor barra autoFoco valor={valor} aoMudar={aoMudar} placeholder={placeholder} pasta={pasta}
-        aoMencao={(c) => abrirCodigo(c, (r) => abrir(r, true, true))}
-        aoEscolherArquivo={async () => {
-          const it = await itemDono();
-          if (!it || !dono) return [];
-          const { open } = await import("@tauri-apps/plugin-dialog");
-          const r = await open({ multiple: true, title: "Escolher arquivo (vai para insumos/)" });
-          const caminhos = Array.isArray(r) ? r : typeof r === "string" ? [r] : [];
-          const copiados = await trazerArquivos(await api.item(it.id), caminhos);
-          return copiados.map((c) => relativo(pasta, juntar(dono.pasta, c)));
-        }}
-        aoColarCaminhos={async (caminhos) => {
-          const it = await itemDono();
-          return it ? trazerArquivosInteiros(it.id, caminhos) : [];
-        }}
-        aoColarArquivo={async (f) => {
-          const it = await itemDono();
-          if (!it) return null;
-          const r = await api.colarArquivo(it.id, f.name || "colado.png", await lerBase64(f));
-          return r.caminho;
-        }} />
+        <EditorMarkdown
+          modo="documento"
+          barra
+          autoFoco
+          habilitarCofre
+          inicial={valor}
+          pasta={pasta}
+          api={editorMd}
+          codigo={dono?.codigo}
+          aoMudar={agendar}
+          aoSair={flush}
+          placeholder={placeholder}
+          aoMencao={(c) => abrirCodigo(c, (r) => abrir(r, true, true))}
+          aoEscolherArquivo={async () => {
+            const it = await itemDono();
+            if (!it || !dono) return [];
+            const { open } = await import("@tauri-apps/plugin-dialog");
+            const r = await open({ multiple: true, title: "Escolher arquivo (vai para insumos/)" });
+            const caminhos = Array.isArray(r) ? r : typeof r === "string" ? [r] : [];
+            const copiados = await trazerArquivos(await api.item(it.id), caminhos);
+            return copiados.map((c) => relativo(pasta, juntar(dono.pasta, c)));
+          }}
+          aoColarCaminhos={async (caminhos) => {
+            const it = await itemDono();
+            return it ? trazerArquivosInteiros(it.id, caminhos) : [];
+          }}
+          aoColarArquivo={async (f) => {
+            const it = await itemDono();
+            if (!it) return null;
+            const r = await api.colarArquivo(it.id, f.name || "colado.png", await lerBase64(f));
+            return r.caminho;
+          }}
+        />
       </Suspense>
     </div>
   );

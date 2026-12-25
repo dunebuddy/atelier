@@ -1,5 +1,5 @@
 // Testes de ponta a ponta do ditado global (#97) em Chromium headless com Vite em memória.
-// Cobre: <input>, <textarea>, CodeMirror 6 (inclusive receber() durante a fala), Tiptap (ProseMirror),
+// Cobre: <input>, <textarea>, CodeMirror 6 em modo arquivo (inclusive receber() durante a fala) e modo documento,
 // Ctrl+Z (desfazer de uma vez), senha/cofre bloqueados, alvo removido -> toast com botão Copiar,
 // Esc descarta, Enter envia só onde há enviar, fallback sem cursor, pílula com texto longo + destino.
 //   node scripts/teste-ditado.mjs [--fotos <dir>]
@@ -44,7 +44,7 @@ import * as D from "/src/ditado.ts";
 import { BotaoDitado, DitadoGlobal, useCampoDitado } from "/src/components/Ditado.tsx";
 import { PilhaDeAvisos } from "/src/components/Avisos.tsx";
 import { EditorMarkdown } from "/src/components/EditorMarkdown.tsx";
-import { Editor } from "/src/components/Editor.tsx";
+import { descreverDestino } from "/src/ditadoAlvo.ts";
 
 // Mock controlável do motor de fala (streaming ao vivo)
 const modeloFake = {
@@ -102,10 +102,12 @@ function Harness() {
   const refConv = useRef<HTMLTextAreaElement>(null);
   const ditConv = useCampoDitado(refConv, valConv, setValConv);
   const mdApi = useRef<any>(null);
+  const docApi = useRef<any>(null);
 
   useEffect(() => {
     (window as any).__teste = {
       ctrl,
+      descreverDestino,
       setMostrarEfemero,
       setOcultarInput,
       setValInput,
@@ -113,6 +115,8 @@ function Harness() {
       receberMd: (base: string, novo: string) => mdApi.current?.receber(base, novo),
       textoMd: () => mdApi.current?.texto(),
       focarMd: () => mdApi.current?.focar(),
+      textoDoc: () => docApi.current?.texto(),
+      focarDoc: () => docApi.current?.focar(),
       getEstado: () => ({ valInput, valConv, enviados, valSenha, valCofre, valEfemero, mdTexto, docTexto }),
     };
   });
@@ -187,9 +191,18 @@ function Harness() {
       </div>
 
       <div className="bloco">
-        <h3>6. Editor Tiptap (ProseMirror)</h3>
+        <h3>6. Documento (EditorMarkdown modo="documento")</h3>
         <div className="editor-caixa">
-          <Editor valor="Texto do documento" aoMudar={(t) => setDocTexto(t)} />
+          <EditorMarkdown
+            modo="documento"
+            inicial="Texto do documento"
+            pasta=""
+            oculto={false}
+            api={docApi}
+            aoMudar={(t) => setDocTexto(t)}
+            aoConflito={() => {}}
+            aoSair={() => {}}
+          />
         </div>
       </div>
 
@@ -312,7 +325,7 @@ async function rodar() {
     // Navega e espera o harness montar
     await cdp.send("Page.navigate", { url });
     for (let i = 0; i < 60; i++) {
-      if (await cdp.evalJs("!!window.__teste && !!document.querySelector('.cm-content') && !!document.querySelector('.ProseMirror')")) break;
+      if (await cdp.evalJs("!!window.__teste && document.querySelectorAll('.cm-content').length >= 2 && !!document.querySelector('.md-documento .cm-content')")) break;
       await esperar(100);
     }
     assert.equal(await cdp.evalJs("!!window.__teste"), true, "Harness montou");
@@ -479,32 +492,37 @@ async function rodar() {
     assert.ok(mdDesfeito.includes("Linha um"), `Ctrl+Z desfez ditado no CodeMirror de uma vez (recebeu: ${JSON.stringify(mdDesfeito)})`);
     console.log("OK 6: CodeMirror 6 substitui seleção, sobrevive a receber() e Ctrl+Z desfaz de uma vez");
 
-    // 7. Tiptap (ProseMirror): substitui seleção e Ctrl+Z desfaz de uma vez
+    // 7. EditorMarkdown em modo="documento": distingue destino "Documento", substitui seleção e Ctrl+Z desfaz de uma vez
+    const destinos = await cdp.evalJs(`({
+      arquivo: window.__teste.descreverDestino(document.querySelector('.md-editor:not(.md-documento) .cm-editor')),
+      documento: window.__teste.descreverDestino(document.querySelector('.md-editor.md-documento .cm-editor')),
+    })`);
+    assert.equal(destinos.arquivo, "Editor Markdown", "Modo arquivo reporta destino 'Editor Markdown'");
+    assert.equal(destinos.documento, "Documento", "Modo documento reporta destino 'Documento'");
     await cdp.evalJs(`(() => {
-      const pm = document.querySelector('.ProseMirror');
-      pm.focus();
-      const range = document.createRange();
-      const txt = pm.querySelector('p').firstChild;
-      range.setStart(txt, 9); // "documento" em "Texto do documento"
-      range.setEnd(txt, 18);
-      const sel = window.getSelection();
-      sel.removeAllRanges();
-      sel.addRange(range);
+      window.__teste.focarDoc();
+      const cm = document.querySelector('.md-documento .cm-content');
+      cm.focus();
     })()`);
-    await esperar(60);
+    await esperar(40);
+    await cdp.tecla("End", "End", 35);
+    for (let i = 0; i < "documento".length; i++) {
+      await cdp.tecla("ArrowLeft", "ArrowLeft", 37, 8); // Shift = 8 -> seleciona "documento"
+    }
+    await esperar(40);
     await cdp.tecla("F9", "F9", 120);
     await esperar(80);
     await cdp.evalJs("window.__teste.ctrl.emitirParcial('relatório final')");
     await esperar(60);
     await cdp.tecla("F9", "F9", 120);
     await esperar(100);
-    const pmDepois = await cdp.evalJs("document.querySelector('.ProseMirror').textContent");
-    assert.equal(pmDepois, "Texto do relatório final", "Tiptap substituiu a seleção");
+    const docDepois = await cdp.evalJs("window.__teste.textoDoc()");
+    assert.equal(docDepois, "Texto do relatório final", "EditorMarkdown modo documento substituiu a seleção");
     await cdp.tecla("z", "KeyZ", 90, 2);
     await esperar(80);
-    const pmDesfeito = await cdp.evalJs("document.querySelector('.ProseMirror').textContent");
-    assert.equal(pmDesfeito, "Texto do documento", "Ctrl+Z desfez o ditado no Tiptap de uma vez");
-    console.log("OK 7: Tiptap (ProseMirror) substitui seleção e Ctrl+Z desfaz de uma vez");
+    const docDesfeito = await cdp.evalJs("window.__teste.textoDoc()");
+    assert.equal(docDesfeito, "Texto do documento", "Ctrl+Z desfez o ditado no modo documento de uma vez");
+    console.log("OK 7: EditorMarkdown modo documento distingue destino 'Documento', substitui seleção e Ctrl+Z desfaz de uma vez");
 
     // 8. Campos de senha e Cofre são bloqueados (não iniciam ditado e não desviam para outro microfone)
     for (const id of ["campo-senha", "campo-cofre"]) {

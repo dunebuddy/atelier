@@ -7,6 +7,12 @@
 .md-editor .cm-editor.cm-focused { outline: none; }
 .md-editor .cm-scroller { overflow: auto; font-family: "Inter Variable", "Atelier Emoji", "Segoe UI", system-ui, sans-serif; font-size: 15.5px; line-height: 1.72; }
 .md-editor .cm-content { max-width: 780px; margin: 0 auto; padding: 18px 24px 40vh; caret-color: var(--texto); }
+.md-editor .cm-placeholder { color: var(--texto-3); }
+.md-editor.md-documento { flex: none; background: transparent; min-height: 200px; }
+.md-editor.md-documento .md-onde { flex: none; }
+.md-editor.md-documento .cm-editor { height: auto; }
+.md-editor.md-documento .cm-scroller { overflow: visible; }
+.md-editor.md-documento .cm-content { max-width: none; margin: 0; padding: 2px 0 24px; min-height: 180px; }
 .md-editor .cm-editor .cm-cursor { border-left-color: var(--texto); }
 .md-editor .cm-line { padding: 0 2px; }
 .md-editor .cm-selectionBackground { background: color-mix(in srgb, var(--acento) 25%, transparent) !important; }
@@ -30,7 +36,7 @@
 .md-editor .md-caixa { accent-color: var(--acento); width: 15px; height: 15px; vertical-align: -2px; margin: 0 4px 0 0; }
 .md-editor .md-feita { color: var(--texto-3); text-decoration: line-through; }
 .md-editor .md-hr { display: inline-block; width: 100%; border-top: 1px dashed var(--borda-forte); vertical-align: middle; }
-.md-editor .md-img { display: block; max-width: 100%; border-radius: 8px; margin: 6px 0; }
+.md-editor .md-img { display: block; max-width: 100%; border-radius: 8px; margin: 6px 0; cursor: zoom-in; }
 .md-editor .md-html, .md-editor .md-html-tag { font-family: var(--mono); font-size: 12.5px; color: var(--texto-3); }
 .md-editor .md-nota { color: var(--acento); font-size: .78em; vertical-align: super; }
 .md-editor .md-nota-def { font-size: 13px; color: var(--texto-2); }
@@ -45,6 +51,29 @@
 .md-editor .cm-content .md-link, .md-editor .cm-content .mencao { cursor: text; }
 .md-editor .md-tabela [data-url], .md-editor .md-tabela .mencao { cursor: pointer; }
 .md-editor .md-conflito { background: color-mix(in srgb, #e5a114 22%, transparent); box-shadow: inset 3px 0 0 #e5a114; }
+
+/* código com cores (lowlight / codigoCor.ts) */
+.md-editor .hljs-comment, .md-editor .hljs-quote { color: var(--texto-3); font-style: italic; }
+.md-editor .hljs-keyword, .md-editor .hljs-selector-tag, .md-editor .hljs-built_in, .md-editor .hljs-name { color: var(--t-purple, #a371f7); }
+.md-editor .hljs-string, .md-editor .hljs-attr, .md-editor .hljs-symbol, .md-editor .hljs-bullet, .md-editor .hljs-addition { color: var(--t-green, #3fb950); }
+.md-editor .hljs-number, .md-editor .hljs-literal, .md-editor .hljs-variable, .md-editor .hljs-template-variable { color: var(--t-orange, #d29922); }
+.md-editor .hljs-title, .md-editor .hljs-section, .md-editor .hljs-type, .md-editor .hljs-function { color: var(--t-blue, #58a6ff); }
+.md-editor .hljs-meta, .md-editor .hljs-deletion { color: var(--t-red, #f85149); }
+
+/* diagrama Mermaid */
+.md-editor .diagrama { border: 1px solid var(--borda); border-radius: 10px; padding: 12px; margin: 0.5em 0; background: var(--bg-fundo); }
+.md-editor .diagrama-svg { overflow-x: auto; text-align: center; }
+.md-editor .diagrama-svg svg { max-width: 100%; height: auto; }
+.md-editor .diagrama-erro { color: var(--texto-3); font-size: 13px; }
+.md-editor .diagrama-botao { margin-top: 8px; font-size: 12px; padding: 2px 8px; }
+
+/* lista ao vivo dentro do texto (```atelier-lista) */
+.md-editor .lista-no-texto { border: 1px solid var(--borda); border-radius: 10px; padding: 10px 12px; margin: 0.5em 0; background: var(--bg-fundo); }
+.md-editor .lista-no-texto table { border-collapse: collapse; width: 100%; margin: 0; font-size: 14px; }
+.md-editor .lista-no-texto th, .md-editor .lista-no-texto td { border: 1px solid var(--borda); padding: 5px 10px; vertical-align: top; text-align: left; }
+.md-editor .lista-no-texto th { background: var(--bg-elev); font-weight: 650; }
+.md-editor .lista-no-texto td.vazio { color: var(--texto-3); }
+.md-editor .lista-no-texto .seletor { background: none; border: 0; color: inherit; font: inherit; padding: 0; }
 
 /* a mudança que entrou sozinha: um aviso baixo, que some */
 .md-entrou { margin: 0; padding: 3px 12px; font-size: 12px; color: var(--texto-3); background: var(--bg-fundo); border-bottom: 1px solid var(--borda); }

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { ArrowDown, ArrowUp, Plus, Star, Trash2 } from "lucide-react";
 import { api, CORES, Cor, ESPECIES, Esquema, Modelo, Opcao, opcoesDe, Propriedade, propsDoTipo, Tipo } from "../api";
 import { avisar, falhou, Rota } from "../ui";
@@ -7,8 +7,8 @@ import { Popover, usePopover } from "./Popover";
 import { AdicionarProp, BotaoAdicionarProp, MenuProp } from "./Propriedades";
 import { Etiqueta, IconeEspecie, ValorProp } from "./Valor";
 
-// o editor (tiptap) é pesado: só carrega quando aparece
-const Editor = lazy(() => import("./Editor").then((m) => ({ default: m.Editor })));
+// o editor carrega sob demanda quando aparece
+const EditorMarkdown = lazy(() => import("./EditorMarkdown").then((m) => ({ default: m.EditorMarkdown })));
 
 export function ConfigTipo({
   esquema, id, ir, aoMudarEsquema,
@@ -286,6 +286,35 @@ function CartaoModelo({ esquema, tipo, modelo, aoMudarEsquema }: { esquema: Esqu
       falhou(e);
     }
   };
+  const gravarRef = useRef(gravar);
+  gravarRef.current = gravar;
+  const baseCorpoRef = useRef(modelo.corpo);
+  const pendenteRef = useRef<string | null>(null);
+  const timerRef = useRef<number | undefined>(undefined);
+
+  const flushCorpo = () => {
+    if (timerRef.current !== undefined) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = undefined;
+    }
+    const corpo = pendenteRef.current;
+    pendenteRef.current = null;
+    if (corpo !== null && corpo !== baseCorpoRef.current) {
+      baseCorpoRef.current = corpo;
+      void gravarRef.current({ corpo });
+    }
+  };
+
+  const agendarCorpo = (corpo: string) => {
+    pendenteRef.current = corpo;
+    window.clearTimeout(timerRef.current);
+    timerRef.current = window.setTimeout(() => {
+      timerRef.current = undefined;
+      flushCorpo();
+    }, 500);
+  };
+
+  useEffect(() => () => flushCorpo(), []);
   return (
     <div className="cartao">
       <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 6 }}>
@@ -337,7 +366,14 @@ function CartaoModelo({ esquema, tipo, modelo, aoMudarEsquema }: { esquema: Esqu
       </div>
       <div className="divisor" style={{ margin: "8px 0 12px" }} />
       <Suspense fallback={<div className="editor" />}>
-        <Editor key={modelo.id} valor={modelo.corpo} aoMudar={(corpo) => gravar({ corpo })} placeholder="Texto que o documento já traz ao nascer…" />
+        <EditorMarkdown
+          key={modelo.id}
+          modo="documento"
+          inicial={modelo.corpo}
+          aoMudar={agendarCorpo}
+          aoSair={flushCorpo}
+          placeholder="Texto que o documento já traz ao nascer…"
+        />
       </Suspense>
     </div>
   );

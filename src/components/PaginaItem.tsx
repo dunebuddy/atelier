@@ -23,8 +23,9 @@ import { AdicionarProp, BotaoAdicionarProp, MenuProp } from "./Propriedades";
 import { IconeEspecie, valorDe, ValorProp } from "./Valor";
 
 // pesados e nem sempre na tela: só carregam quando aparecem pela primeira vez
-const Editor = lazy(() => import("./Editor").then((m) => ({ default: m.Editor })));
-import type { DocComPasta, InserirArquivos } from "./Editor";
+const EditorMarkdown = lazy(() => import("./EditorMarkdown").then((m) => ({ default: m.EditorMarkdown })));
+import type { EditorMd } from "./EditorMarkdown";
+import type { DocComPasta } from "../markdown/links";
 import { menuDe } from "../menuContexto";
 const Exportar = lazy(() => import("./Exportar").then((m) => ({ default: m.Exportar })));
 
@@ -54,17 +55,112 @@ export function PaginaItem({
   const visivel = useVisivel();
   const visivelRef = useRef(visivel);
   visivelRef.current = visivel;
+
+  // estado do corpo no CodeMirror 6: debounce 500 ms, 0 bytes alterados se não editou, e merge 3-vias com sync/MCP
+  const editorMd = useRef<EditorMd | null>(null);
+  const baseCorpoRef = useRef<string | null>(null);
+  const corpoPendenteRef = useRef<string | null>(null);
+  const timerCorpoRef = useRef<number | undefined>(undefined);
+  const [conflitosCorpo, setConflitosCorpo] = useState(0);
+  const conflitosCorpoRef = useRef(0);
+
+  const salvarCorpoAgora = useCallback(async (alvoId: number, texto: string) => {
+    if (conflitosCorpoRef.current > 0) return;
+    if (baseCorpoRef.current !== null && texto === baseCorpoRef.current) {
+      if (corpoPendenteRef.current === texto) corpoPendenteRef.current = null;
+      return;
+    }
+    try {
+      const novo = await api.atualizarItem(alvoId, { corpo: texto });
+      if (alvoId === id) {
+        baseCorpoRef.current = novo.corpo ?? texto;
+        if (corpoPendenteRef.current === texto) corpoPendenteRef.current = null;
+        setItem((atual) => (atual && atual.id === alvoId ? { ...novo, corpo: atual.corpo } : atual));
+        avisarCarga.current(novo);
+      }
+    } catch (e) {
+      falhou(e);
+    }
+  }, [id]);
+
+  const agendarSalvarCorpo = useCallback((texto: string) => {
+    corpoPendenteRef.current = texto;
+    if (conflitosCorpoRef.current > 0) return;
+    window.clearTimeout(timerCorpoRef.current);
+    timerCorpoRef.current = window.setTimeout(() => {
+      timerCorpoRef.current = undefined;
+      void salvarCorpoAgora(id, texto);
+    }, 500);
+  }, [id, salvarCorpoAgora]);
+
+  const flushCorpo = useCallback(() => {
+    if (timerCorpoRef.current !== undefined) {
+      window.clearTimeout(timerCorpoRef.current);
+      timerCorpoRef.current = undefined;
+    }
+    const pendente = corpoPendenteRef.current;
+    if (pendente !== null && conflitosCorpoRef.current === 0) {
+      void salvarCorpoAgora(id, pendente);
+    }
+  }, [id, salvarCorpoAgora]);
+
   // telemetria: da abertura do documento até ele na tela (as releituras não contam)
   const medindo = useRef<ReturnType<typeof cronometro> | null>(null);
   const carregar = useCallback(() => {
-    api.item(id).then((it) => { setItem(it); avisarCarga.current(it); medindo.current?.(); medindo.current = null; }).catch(falhou);
-  }, [id]);
+    api.item(id).then((it) => {
+      const servidor = it.corpo ?? "";
+      if (baseCorpoRef.current === null) {
+        baseCorpoRef.current = servidor;
+      } else if (servidor !== baseCorpoRef.current) {
+        const baseAnterior = baseCorpoRef.current;
+        baseCorpoRef.current = servidor;
+        const ed = editorMd.current;
+        if (ed) {
+          const n = ed.receber(baseAnterior, servidor);
+          conflitosCorpoRef.current = n;
+          setConflitosCorpo(n);
+          if (n > 0) {
+            window.clearTimeout(timerCorpoRef.current);
+            timerCorpoRef.current = undefined;
+          } else {
+            const atual = ed.texto();
+            if (atual !== servidor) agendarSalvarCorpo(atual);
+            else corpoPendenteRef.current = null;
+          }
+        }
+      }
+      setItem(it);
+      avisarCarga.current(it);
+      medindo.current?.();
+      medindo.current = null;
+    }).catch(falhou);
+  }, [id, agendarSalvarCorpo]);
 
   useEffect(() => {
     medindo.current = cronometro("abrir.documento", visivelRef.current);
+    baseCorpoRef.current = null;
+    corpoPendenteRef.current = null;
+    conflitosCorpoRef.current = 0;
+    setConflitosCorpo(0);
     setItem(null);
     carregar();
-  }, [carregar]);
+    return () => {
+      if (timerCorpoRef.current !== undefined) {
+        window.clearTimeout(timerCorpoRef.current);
+        timerCorpoRef.current = undefined;
+      }
+      const pendente = corpoPendenteRef.current;
+      if (
+        pendente !== null
+        && baseCorpoRef.current !== null
+        && pendente !== baseCorpoRef.current
+        && conflitosCorpoRef.current === 0
+      ) {
+        void api.atualizarItem(id, { corpo: pendente }).catch(falhou);
+      }
+      corpoPendenteRef.current = null;
+    };
+  }, [id, carregar]);
 
   // relê ao voltar para o app, quando o banco muda (`atelier:dados`) e ao reaparecer (aba, bancada); escondida, fica quieta
   useEffect(() => {
@@ -79,7 +175,6 @@ export function PaginaItem({
   const itemRef = useRef<Item | null>(null);
   itemRef.current = item;
   const raizRef = useRef<HTMLDivElement>(null);
-  const inserirRef = useRef<InserirArquivos | null>(null);
   useEffect(() => {
     let solta: (() => void) | undefined;
     let vivo = true;
@@ -104,7 +199,7 @@ export function PaginaItem({
             try {
               const rels = await trazerArquivos(it, p.paths);
               // soltou em cima do texto: entra no ponto onde soltou (imagem como imagem, o resto como link)
-              if (el?.closest(".ProseMirror") && raizRef.current?.contains(el)) inserirRef.current?.(rels, ponto);
+              if (el?.closest(".cm-editor") && raizRef.current?.contains(el)) editorMd.current?.inserirArquivos(rels, ponto);
               carregar();
               setRecargaArquivos((n) => n + 1);
             } catch (e) {
@@ -158,6 +253,7 @@ export function PaginaItem({
   const salvar = async (d: Parameters<typeof api.atualizarItem>[1]) => {
     try {
       const novo = await api.atualizarItem(item.id, d);
+      if (d.corpo !== undefined) baseCorpoRef.current = novo.corpo ?? d.corpo;
       setItem((atual) => (atual ? { ...novo, corpo: d.corpo !== undefined ? atual.corpo : novo.corpo } : novo));
       aoCarregar(novo);
     } catch (e) {
@@ -188,7 +284,13 @@ export function PaginaItem({
   const duplicar = async () => {
     try {
       const props = Object.fromEntries(Object.entries(item.props).filter(([pid]) => noTipo.has(Number(pid))));
-      const novo = await api.criarItem({ titulo: `${item.titulo} (cópia)`, tipo_id: item.tipo_id, modelo_id: null, props, corpo: item.corpo ?? "" });
+      const novo = await api.criarItem({
+        titulo: `${item.titulo} (cópia)`,
+        tipo_id: item.tipo_id,
+        modelo_id: null,
+        props,
+        corpo: editorMd.current?.texto() ?? item.corpo ?? "",
+      });
       avisar(`Cópia criada: #${novo.codigo}`);
       ir({ v: "item", id: novo.id });
     } catch (e) {
@@ -362,7 +464,7 @@ export function PaginaItem({
             >
               <PanelRight size={14} /> Arquivos
             </button>
-            <button className="btn" onClick={() => setHistorico({ alvo: "item", id: item.id, atual: item.corpo ?? "" })} title="Versões anteriores do texto">
+            <button className="btn" onClick={() => setHistorico({ alvo: "item", id: item.id, atual: editorMd.current?.texto() ?? item.corpo ?? "" })} title="Versões anteriores do texto">
               <History size={14} /> Histórico
             </button>
             {(item.conflitos_count ?? 0) > 0 && (
@@ -415,16 +517,68 @@ export function PaginaItem({
 
       <div className="pagina-grade">
         <div className="pagina-texto">
+          {conflitosCorpo > 0 && (
+            <div className="aviso-lixeira md-aviso" role="alert">
+              Você e o agente mexeram {conflitosCorpo > 1 ? `nas mesmas linhas (${conflitosCorpo} trechos marcados` : "na mesma linha (marcada"} em amarelo).
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  editorMd.current?.manterMeu();
+                  conflitosCorpoRef.current = 0;
+                  setConflitosCorpo(0);
+                  const t = editorMd.current?.texto();
+                  if (t !== undefined) {
+                    corpoPendenteRef.current = t;
+                    void salvarCorpoAgora(item.id, t);
+                  }
+                  editorMd.current?.focar();
+                }}
+              >
+                Manter a minha
+              </button>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  editorMd.current?.pegarDoAgente();
+                  conflitosCorpoRef.current = 0;
+                  setConflitosCorpo(0);
+                  const t = editorMd.current?.texto();
+                  if (t !== undefined && t === baseCorpoRef.current) {
+                    corpoPendenteRef.current = null;
+                  } else if (t !== undefined) {
+                    corpoPendenteRef.current = t;
+                    void salvarCorpoAgora(item.id, t);
+                  }
+                  editorMd.current?.focar();
+                }}
+              >
+                Pegar a do agente
+              </button>
+            </div>
+          )}
           <Suspense fallback={<div className="editor" />}>
-            <Editor
+            <EditorMarkdown
               key={item.id}
-              valor={item.corpo ?? ""}
-              aoMudar={(corpo) => salvar({ corpo })}
-              pasta={item.pasta ?? undefined}
+              modo="documento"
+              inicial={item.corpo ?? ""}
+              pasta={item.pasta ?? ""}
+              oculto={false}
+              api={editorMd}
               codigo={item.codigo}
+              habilitarCofre
+              aoMudar={agendarSalvarCorpo}
+              aoConflito={(n) => {
+                conflitosCorpoRef.current = n;
+                setConflitosCorpo(n);
+                if (n > 0) {
+                  window.clearTimeout(timerCorpoRef.current);
+                  timerCorpoRef.current = undefined;
+                }
+              }}
+              aoSair={flushCorpo}
               aoMencao={(c) => abrirCodigo(c, ir)}
-              prompt={{ itemId: item.id, codigo: item.codigo, titulo: item.titulo }}
-              inserirRef={inserirRef}
               aoEscolherArquivo={async () => {
                 const { open } = await import("@tauri-apps/plugin-dialog");
                 const r = await open({ multiple: true, title: "Escolher arquivo (vai para insumos/)" });

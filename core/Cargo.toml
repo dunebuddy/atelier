@@ -29,6 +29,9 @@ rede = [
     "windows/Win32_UI_WindowsAndMessaging",
     # #150: `OpenInputDesktop` detecta a estação trancada (as sessões de tela caem)
     "windows/Win32_System_StationsAndDesktops",
+    # #150 Fatia 2: detector de processos filhos (ToolHelp) e janelas/urgência nativas (SetWinEventHook)
+    "windows/Win32_System_Diagnostics_ToolHelp",
+    "windows/Win32_UI_Accessibility",
 ]
 
 [dependencies]

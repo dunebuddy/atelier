@@ -642,6 +642,24 @@ pub enum MensagemRpc {
         device_nome: String,
         atualizado_em: String,
     },
+    /// Portal Remoto de Tela (#150, Fatia 2): sinaliza atenção de tela/espera de agente para peers `Par`.
+    TelaAtencao {
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            rename = "bancada_id",
+            alias = "workspace_id"
+        )]
+        workspace_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conversa_uuid: Option<String>,
+        episodio_id: String,
+        origem: String, // "turno_silencioso" | "janela_nativa"
+        resumo: String,
+        ativo: bool,
+        #[serde(default)]
+        ttl_segs: u32,
+    },
 }
 
 // ---------- Catálogo de documentos do Companion (v0.9.2) ----------
@@ -933,6 +951,7 @@ pub enum OperacaoPoliticaRpc<'a> {
     HandoffTela {
         workspace_id: &'a str,
     },
+    TelaAtencao,
     ChatChamar {
         workspace_id: &'a str,
     },
@@ -1178,7 +1197,18 @@ pub fn validar_politica_rpc(
         | OperacaoPoliticaRpc::HandoffTela { workspace_id }
         | OperacaoPoliticaRpc::CompanionRpc { workspace_id }
         | OperacaoPoliticaRpc::ChatChamar { workspace_id } => workspace_id,
+        OperacaoPoliticaRpc::TelaAtencao => "",
     };
+
+    // 2a. `TelaAtencao` é exclusivo entre computadores `Par` do mesmo dono (nunca `Companion`, nunca `Librarian`).
+    if matches!(op, OperacaoPoliticaRpc::TelaAtencao)
+        && ctx.papel_autenticado != PapelDispositivo::Par
+    {
+        return Err(NegacaoPoliticaRpc::nova(
+            "papel_nao_autorizado",
+            "sinal TelaAtencao é exclusivo do papel par",
+        ));
+    }
 
     // 2b. RPCs do Companion v0.6.0 existem só para o papel `Companion` (nunca `Par`, nunca `Librarian`).
     if matches!(op, OperacaoPoliticaRpc::CompanionRpc { .. })
@@ -1344,7 +1374,8 @@ pub fn validar_politica_rpc(
             | OperacaoPoliticaRpc::Desassinar { .. }
             | OperacaoPoliticaRpc::Anexo { .. }
             | OperacaoPoliticaRpc::CompanionRpc { .. }
-            | OperacaoPoliticaRpc::HandoffTela { .. } => {}
+            | OperacaoPoliticaRpc::HandoffTela { .. }
+            | OperacaoPoliticaRpc::TelaAtencao => {}
         }
         return Ok(());
     }
@@ -2471,5 +2502,96 @@ mod testes {
         let struct_json = serde_json::to_string(&struct_com).unwrap();
         let struct_de_volta: ConversaCmdResp = serde_json::from_str(&struct_json).unwrap();
         assert_eq!(struct_de_volta, struct_com);
+    }
+
+    #[test]
+    fn tela_atencao_serde_ida_e_volta_e_politica() {
+        let msg = MensagemRpc::TelaAtencao {
+            workspace_id: Some("ws-123".into()),
+            conversa_uuid: Some("conv-456".into()),
+            episodio_id: "ep-789".into(),
+            origem: "turno_silencioso".into(),
+            resumo: "Agente aguardando processo externo: pinentry".into(),
+            ativo: true,
+            ttl_segs: 60,
+        };
+        let json_str = serde_json::to_string(&msg).unwrap();
+        let val: Value = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(val["tipo"], "tela_atencao");
+        assert_eq!(val["bancada_id"], "ws-123");
+        assert_eq!(val["conversa_uuid"], "conv-456");
+        assert_eq!(val["episodio_id"], "ep-789");
+        assert_eq!(val["origem"], "turno_silencioso");
+        assert_eq!(val["ativo"], true);
+        assert_eq!(val["ttl_segs"], 60);
+
+        let de_volta: MensagemRpc = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(de_volta, msg);
+
+        // Sem opcionais e usando alias `workspace_id`
+        let minimo: MensagemRpc = serde_json::from_str(
+            r#"{"tipo":"tela_atencao","episodio_id":"ep-0","origem":"janela_nativa","resumo":"Janela urgente","ativo":false}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            minimo,
+            MensagemRpc::TelaAtencao {
+                workspace_id: None,
+                conversa_uuid: None,
+                episodio_id: "ep-0".into(),
+                origem: "janela_nativa".into(),
+                resumo: "Janela urgente".into(),
+                ativo: false,
+                ttl_segs: 0,
+            }
+        );
+        let com_alias: MensagemRpc = serde_json::from_str(
+            r#"{"tipo":"tela_atencao","workspace_id":"ws-alias","episodio_id":"ep-1","origem":"janela_nativa","resumo":"Ok","ativo":true}"#,
+        )
+        .unwrap();
+        match com_alias {
+            MensagemRpc::TelaAtencao { workspace_id, .. } => {
+                assert_eq!(workspace_id.as_deref(), Some("ws-alias"));
+            }
+            outro => panic!("esperado TelaAtencao, veio {outro:?}"),
+        }
+
+        // Política: só `Par` é autorizado (nunca `Librarian`, nunca `Companion`)
+        let bancs = vec!["ws-123".to_string()];
+        let ctx_par = ContextoPoliticaRpc {
+            papel_autenticado: PapelDispositivo::Par,
+            par_pub_tls: [1u8; 32],
+            controle_remoto_bloqueado: false,
+            workspaces_autorizados: &bancs,
+            companion_permitido: false,
+            agora_unix: 1000,
+            sha256_comando_real: None,
+            tipo_opcao_permissao: None,
+            spec_pergunta_pendente: None,
+            chave_p256_pinada: None,
+        };
+        assert!(validar_politica_rpc(&ctx_par, OperacaoPoliticaRpc::TelaAtencao).is_ok());
+
+        let ctx_comp = ContextoPoliticaRpc {
+            papel_autenticado: PapelDispositivo::Companion,
+            ..ctx_par
+        };
+        assert_eq!(
+            validar_politica_rpc(&ctx_comp, OperacaoPoliticaRpc::TelaAtencao)
+                .unwrap_err()
+                .codigo,
+            "papel_nao_autorizado"
+        );
+
+        let ctx_lib = ContextoPoliticaRpc {
+            papel_autenticado: PapelDispositivo::Librarian,
+            ..ctx_par
+        };
+        assert_eq!(
+            validar_politica_rpc(&ctx_lib, OperacaoPoliticaRpc::TelaAtencao)
+                .unwrap_err()
+                .codigo,
+            "papel_nao_autorizado"
+        );
     }
 }

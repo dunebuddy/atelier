@@ -43,7 +43,7 @@ export interface ConfigDetectorTela {
 
 export const CONFIG_DETECTOR_TELA_PADRAO: ConfigDetectorTela = {
   habilitado: false,
-  silencio_agente_segs: 25,
+  silencio_agente_segs: 12,
   detectar_urgencia_so: true,
   incluir_titulo_janela: false,
   regras: [],

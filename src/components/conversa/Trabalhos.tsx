@@ -4,6 +4,7 @@ import { useContext, useEffect, useState } from "react";
 import { Check, ChevronDown, Circle, CircleHelp, Clock, ExternalLink, Hand, Hourglass, PackageCheck, RotateCw, Square, Timer, X } from "lucide-react";
 import { abrir, avisar, falhou } from "../../ui";
 import { api, BASE } from "../../api";
+import { useVisivel } from "../../visivel";
 import { abrirChamada, IdDaConversa } from "./daConversa";
 import { Pontinhos, Selo, Trabalhando } from "./agentes";
 import { separar, type Ciclo } from "./ciclo";
@@ -154,16 +155,17 @@ function formatarContagemRegressiva(venceEm: number, agora: number): string {
 
 /** O que a conversa aguarda de fora (ou timers agendados): exibido dentro do card Tarefas (#123, #127). */
 export function Esperas({ lista, solo, aoCancelarEspera }: { lista: Espera[]; solo?: boolean; aoCancelarEspera?: (id: number) => void }) {
-  // tick de 1 s somente enquanto houver timer ativo visível; 20 s para esperas comuns abertas; nenhum quando tudo fechou
+  // tick de 1 s somente enquanto houver timer ativo visível; 20 s para esperas comuns abertas; nenhum quando tudo fechou ou oculto
+  const visivel = useVisivel();
   const [agora, setAgora] = useState(() => Date.now());
   const temTimerAtivo = lista.some((e) => !e.fim && typeof e.vence_em === "number");
   const aberta = lista.some((e) => !e.fim);
   useEffect(() => {
-    if (!aberta) return;
+    if (!aberta || !visivel) return;
     setAgora(Date.now());
     const t = window.setInterval(() => setAgora(Date.now()), temTimerAtivo ? 1_000 : 20_000);
     return () => window.clearInterval(t);
-  }, [aberta, temTimerAtivo]);
+  }, [aberta, temTimerAtivo, visivel]);
   if (!lista.length) return null;
   return (
     <ul className={`cv-esperas${solo ? " solo" : ""}`}>

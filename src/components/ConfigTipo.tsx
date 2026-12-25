@@ -9,6 +9,7 @@ import { Etiqueta, IconeEspecie, ValorProp } from "./Valor";
 
 // o editor carrega sob demanda quando aparece
 const EditorMarkdown = lazy(() => import("./EditorMarkdown").then((m) => ({ default: m.EditorMarkdown })));
+import type { EditorMd } from "./EditorMarkdown";
 
 export function ConfigTipo({
   esquema, id, ir, aoMudarEsquema,
@@ -288,6 +289,7 @@ function CartaoModelo({ esquema, tipo, modelo, aoMudarEsquema }: { esquema: Esqu
   };
   const gravarRef = useRef(gravar);
   gravarRef.current = gravar;
+  const editorMd = useRef<EditorMd | null>(null);
   const baseCorpoRef = useRef(modelo.corpo);
   const pendenteRef = useRef<string | null>(null);
   const timerRef = useRef<number | undefined>(undefined);
@@ -313,6 +315,14 @@ function CartaoModelo({ esquema, tipo, modelo, aoMudarEsquema }: { esquema: Esqu
       flushCorpo();
     }, 500);
   };
+
+  useEffect(() => {
+    if (modelo.corpo !== baseCorpoRef.current && pendenteRef.current === null) {
+      const antes = baseCorpoRef.current;
+      baseCorpoRef.current = modelo.corpo;
+      editorMd.current?.receber(antes, modelo.corpo);
+    }
+  }, [modelo.corpo]);
 
   useEffect(() => () => flushCorpo(), []);
   return (
@@ -370,6 +380,7 @@ function CartaoModelo({ esquema, tipo, modelo, aoMudarEsquema }: { esquema: Esqu
           key={modelo.id}
           modo="documento"
           inicial={modelo.corpo}
+          api={editorMd}
           aoMudar={agendarCorpo}
           aoSair={flushCorpo}
           placeholder="Texto que o documento já traz ao nascer…"

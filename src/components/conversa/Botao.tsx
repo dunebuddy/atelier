@@ -17,7 +17,7 @@ export function BotaoConversa({ item }: { item: number | null }) {
   const [agentes, setAgentes] = useState<SituacaoAgente[] | null>(null);
   useEffect(() => {
     if (!pop.ancora) return;
-    apiConversa.listar(item, false).then((l) => setRecentes(l.slice(0, 8))).catch(() => setRecentes([]));
+    apiConversa.listar(item, false).then((l) => setRecentes(l.filter((c) => !c.arquivada && !c.aposentada_em).slice(0, 8))).catch(() => setRecentes([]));
     apiConversa.agentes().then(setAgentes).catch(() => setAgentes([]));
   }, [pop.ancora, item]);
 

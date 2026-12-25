@@ -61,6 +61,10 @@ export function PaginaItem({
   const baseCorpoRef = useRef<string | null>(null);
   const corpoPendenteRef = useRef<string | null>(null);
   const timerCorpoRef = useRef<number | undefined>(undefined);
+  const salvandoEmVooRef = useRef(0);
+  const geracaoSalvarRef = useRef(0);
+  const precisaRecarregarAposSalvarRef = useRef(false);
+  const carregarRef = useRef<() => Promise<void>>(() => Promise.resolve());
   const [conflitosCorpo, setConflitosCorpo] = useState(0);
   const conflitosCorpoRef = useRef(0);
 
@@ -70,6 +74,8 @@ export function PaginaItem({
       if (corpoPendenteRef.current === texto) corpoPendenteRef.current = null;
       return;
     }
+    salvandoEmVooRef.current += 1;
+    geracaoSalvarRef.current += 1;
     try {
       const novo = await api.atualizarItem(alvoId, { corpo: texto });
       if (alvoId === id) {
@@ -80,6 +86,12 @@ export function PaginaItem({
       }
     } catch (e) {
       falhou(e);
+    } finally {
+      salvandoEmVooRef.current = Math.max(0, salvandoEmVooRef.current - 1);
+      if (salvandoEmVooRef.current === 0 && precisaRecarregarAposSalvarRef.current && alvoId === id) {
+        precisaRecarregarAposSalvarRef.current = false;
+        void carregarRef.current();
+      }
     }
   }, [id]);
 
@@ -107,7 +119,17 @@ export function PaginaItem({
   // telemetria: da abertura do documento até ele na tela (as releituras não contam)
   const medindo = useRef<ReturnType<typeof cronometro> | null>(null);
   const carregar = useCallback(() => {
-    api.item(id).then((it) => {
+    const geracaoInicio = geracaoSalvarRef.current;
+    const haviaSalvamento = salvandoEmVooRef.current > 0;
+    return api.item(id).then((it) => {
+      if (haviaSalvamento || salvandoEmVooRef.current > 0 || geracaoSalvarRef.current !== geracaoInicio) {
+        precisaRecarregarAposSalvarRef.current = true;
+        if (salvandoEmVooRef.current === 0) {
+          precisaRecarregarAposSalvarRef.current = false;
+          return carregarRef.current();
+        }
+        return;
+      }
       const servidor = it.corpo ?? "";
       if (baseCorpoRef.current === null) {
         baseCorpoRef.current = servidor;
@@ -135,15 +157,19 @@ export function PaginaItem({
       medindo.current = null;
     }).catch(falhou);
   }, [id, agendarSalvarCorpo]);
+  carregarRef.current = carregar;
 
   useEffect(() => {
     medindo.current = cronometro("abrir.documento", visivelRef.current);
     baseCorpoRef.current = null;
     corpoPendenteRef.current = null;
+    salvandoEmVooRef.current = 0;
+    geracaoSalvarRef.current += 1;
+    precisaRecarregarAposSalvarRef.current = false;
     conflitosCorpoRef.current = 0;
     setConflitosCorpo(0);
     setItem(null);
-    carregar();
+    void carregar();
     return () => {
       if (timerCorpoRef.current !== undefined) {
         window.clearTimeout(timerCorpoRef.current);
@@ -475,7 +501,7 @@ export function PaginaItem({
                 onClick={() => {
                   const notasConf = (item.notas ?? []).filter((n) => n.tem_conflito);
                   if ((item.conflitos_corpo ?? 0) > 0 || notasConf.length === 0) {
-                    setHistorico({ alvo: "item", id: item.id, atual: item.corpo ?? "" });
+                    setHistorico({ alvo: "item", id: item.id, atual: editorMd.current?.texto() ?? item.corpo ?? "" });
                   } else {
                     const n = notasConf[0];
                     setHistorico({ alvo: "nota", id: n.id, atual: n.texto });

@@ -59,7 +59,7 @@ export function ConfigTelaRemota({ dispositivos, controleRemotoBloqueado }: Conf
   const [carregandoDetector, setCarregandoDetector] = useState(false);
   const [erroDetector, setErroDetector] = useState<string | null>(null);
   const [salvandoDetector, setSalvandoDetector] = useState(false);
-  const [silencioTexto, setSilencioTexto] = useState("25");
+  const [silencioTexto, setSilencioTexto] = useState("12");
   const [novaRegraNome, setNovaRegraNome] = useState("");
   const [novaRegraApp, setNovaRegraApp] = useState("");
   const [novaRegraExec, setNovaRegraExec] = useState("");

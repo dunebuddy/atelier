@@ -78,6 +78,7 @@ export function FaixaBastaoRemoto({
   const bloqueadoBotao = assumindo || carregandoPre || bloqueadoSemCwd;
   const mostrarForcarParar = Boolean(online && turnoOcupado && !bloqueadoSemCwd);
   const podeVerTela = Boolean(online && deviceId);
+  const mostrarAlerta = Boolean(online && alertaAtivo && deviceId);
 
   const abrirTelaMandatario = () => {
     if (!deviceId) return;
@@ -93,7 +94,7 @@ export function FaixaBastaoRemoto({
     <div
       className={`cv-bastao${online ? "" : " offline"}${bloqueadoSemCwd ? " bloqueado" : ""}`}
       style={
-        alertaAtivo
+        mostrarAlerta
           ? {
               background: "var(--c-yellow)",
               borderBottomColor: "var(--b-yellow)",
@@ -134,7 +135,7 @@ export function FaixaBastaoRemoto({
           </span>
         )}
         <span style={{ flex: 1 }} />
-        {podeVerTela && !alertaAtivo && (
+        {podeVerTela && !mostrarAlerta && (
           <button
             type="button"
             className="cv-aviso-botao"
@@ -186,7 +187,7 @@ export function FaixaBastaoRemoto({
         )}
       </div>
 
-      {alertaAtivo && deviceId && (
+      {mostrarAlerta && alertaAtivo && (
         <div
           role="status"
           style={{

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { AlertTriangle, KeyRound, Monitor, RefreshCw, ShieldAlert, Smartphone } from "lucide-react";
+import { AlertTriangle, BellRing, KeyRound, Monitor, Plus, RefreshCw, ShieldAlert, Smartphone, Trash2 } from "lucide-react";
 import {
   api,
   type CompanionTelaUi,
@@ -8,6 +8,12 @@ import {
   type EstadoPortalTelaUi,
   type EventoRedeTela,
 } from "../api";
+import {
+  obterConfigDetectorTela,
+  salvarConfigDetectorTela,
+  type ConfigDetectorTela,
+  type RegraDetectorTela,
+} from "../telaAtencao";
 import { avisar, falhou } from "../ui";
 import { Interruptor } from "./Automacao";
 import "./portalTela.css";
@@ -47,6 +53,18 @@ export function ConfigTelaRemota({ dispositivos, controleRemotoBloqueado }: Conf
   const [carregando, setCarregando] = useState(true);
   const [erro, setErro] = useState<string | null>(null);
   const [salvando, setSalvando] = useState(false);
+
+  const [detector, setDetector] = useState<ConfigDetectorTela | null>(null);
+  const [detectorIndisponivel, setDetectorIndisponivel] = useState(false);
+  const [carregandoDetector, setCarregandoDetector] = useState(false);
+  const [erroDetector, setErroDetector] = useState<string | null>(null);
+  const [salvandoDetector, setSalvandoDetector] = useState(false);
+  const [silencioTexto, setSilencioTexto] = useState("25");
+  const [novaRegraNome, setNovaRegraNome] = useState("");
+  const [novaRegraApp, setNovaRegraApp] = useState("");
+  const [novaRegraExec, setNovaRegraExec] = useState("");
+  const [novaRegraTitulo, setNovaRegraTitulo] = useState("");
+  const [novaRegraSoTurno, setNovaRegraSoTurno] = useState(true);
 
   const carregar = useCallback(async () => {
     setCarregando(true);
@@ -114,6 +132,86 @@ export function ConfigTelaRemota({ dispositivos, controleRemotoBloqueado }: Conf
   const companionsPermitidos = estado?.companions_permitidos ?? [];
   const bloqueadoPorKillSwitch = Boolean(controleRemotoBloqueado || estado?.controle_remoto_bloqueado);
   const avisoSeg = estado?.aviso ? mensagemAvisoSeguranca(estado.aviso) : null;
+
+  const carregarDetector = useCallback(async () => {
+    setCarregandoDetector(true);
+    setErroDetector(null);
+    try {
+      const cfg = await obterConfigDetectorTela();
+      if (cfg === null) {
+        setDetector(null);
+        setDetectorIndisponivel(true);
+      } else {
+        setDetectorIndisponivel(false);
+        setDetector(cfg);
+        setSilencioTexto(String(cfg.silencio_agente_segs));
+      }
+    } catch (e) {
+      setErroDetector(e instanceof Error ? e.message : String(e));
+    } finally {
+      setCarregandoDetector(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!habilitada) return;
+    carregarDetector();
+  }, [habilitada, carregarDetector]);
+
+  const salvarDetector = async (proximo: ConfigDetectorTela, mensagemOk?: string) => {
+    setSalvandoDetector(true);
+    try {
+      const atualizado = await salvarConfigDetectorTela(proximo);
+      setDetector(atualizado);
+      setSilencioTexto(String(atualizado.silencio_agente_segs));
+      if (mensagemOk) avisar(mensagemOk);
+    } catch (e) {
+      falhou(e);
+    } finally {
+      setSalvandoDetector(false);
+    }
+  };
+
+  const confirmarSilencio = () => {
+    if (!detector || salvandoDetector) return;
+    const bruto = Number.parseInt(silencioTexto, 10);
+    const clamped = Number.isFinite(bruto) ? Math.max(5, Math.min(120, bruto)) : detector.silencio_agente_segs;
+    setSilencioTexto(String(clamped));
+    if (clamped !== detector.silencio_agente_segs) {
+      salvarDetector({ ...detector, silencio_agente_segs: clamped });
+    }
+  };
+
+  const adicionarRegraDetector = () => {
+    if (!detector || salvandoDetector) return;
+    const nome = novaRegraNome.trim();
+    const app = novaRegraApp.trim();
+    const exec = novaRegraExec.trim();
+    const titulo = novaRegraTitulo.trim();
+    if (!nome || (!app && !exec && !titulo)) return;
+    const nova: RegraDetectorTela = {
+      nome,
+      so_durante_turno_ativo: novaRegraSoTurno,
+      ...(app ? { app_contem: app } : {}),
+      ...(exec ? { executavel_contem: exec } : {}),
+      ...(titulo ? { titulo_contem: titulo } : {}),
+    };
+    salvarDetector(
+      { ...detector, regras: [...detector.regras, nova] },
+      `Regra "${nome}" adicionada.`,
+    );
+    setNovaRegraNome("");
+    setNovaRegraApp("");
+    setNovaRegraExec("");
+    setNovaRegraTitulo("");
+    setNovaRegraSoTurno(true);
+  };
+
+  const removerRegraDetector = (indice: number) => {
+    if (!detector || salvandoDetector) return;
+    const prox = detector.regras.filter((_, i) => i !== indice);
+    salvarDetector({ ...detector, regras: prox });
+  };
 
   const alternarHabilitada = (v: boolean) => {
     if (!estado || salvando) return;
@@ -338,6 +436,228 @@ export function ConfigTelaRemota({ dispositivos, controleRemotoBloqueado }: Conf
               aparelho.
             </p>
           </div>
+
+          {habilitada && !detectorIndisponivel && (
+            <div className="cfg-det-secao">
+              <div className="cfg-det-cabeca">
+                <BellRing size={14} />
+                <span>Alertas de janela e espera</span>
+                {carregandoDetector && !detector && <span className="selo cor-gray">carregando…</span>}
+              </div>
+
+              <p className="dica" style={{ margin: 0 }}>
+                Avisa seus outros PCs da Rede Pessoal quando uma janela deste computador pedir atenção ou quando um
+                agente ficar em silêncio esperando interação.
+              </p>
+
+              {erroDetector && !detector && (
+                <div className="rede-alerta aviso" role="alert">
+                  <AlertTriangle size={15} />
+                  <div className="rede-alerta-corpo">
+                    <p>Não foi possível carregar o detector local: {erroDetector}</p>
+                    <div>
+                      <button type="button" className="btn" onClick={carregarDetector}>
+                        <RefreshCw size={13} /> Tentar novamente
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {detector && (
+                <div className="cfg-det-corpo">
+                  <div className="auto-cabeca" style={{ marginBottom: 0 }}>
+                    <span style={{ flex: 1, fontSize: 13, fontWeight: 500 }}>
+                      Ativar alertas de janela e espera para outros PCs da Rede Pessoal
+                    </span>
+                    <Interruptor
+                      ligado={detector.habilitado}
+                      aoMudar={(v) =>
+                        !salvandoDetector &&
+                        salvarDetector(
+                          { ...detector, habilitado: v },
+                          v ? "Alertas de janela e espera ativados." : "Alertas de janela e espera desligados.",
+                        )
+                      }
+                    />
+                  </div>
+
+                  <div className={`cfg-det-opcoes${detector.habilitado ? "" : " inativo"}`}>
+                    <div className="cfg-det-campo-linha">
+                      <div className="cfg-det-campo-info">
+                        <label htmlFor="cfg-det-silencio" className="cfg-det-rotulo">
+                          Tempo de silêncio do agente
+                        </label>
+                        <span className="dica" style={{ margin: 0 }}>
+                          Intervalo sem saída antes de sinalizar espera na tela (5 a 120 s).
+                        </span>
+                      </div>
+                      <div className="cfg-det-num-wrap">
+                        <input
+                          id="cfg-det-silencio"
+                          type="number"
+                          min={5}
+                          max={120}
+                          step={1}
+                          className="cfg-det-input cfg-det-num"
+                          disabled={!detector.habilitado || salvandoDetector}
+                          value={silencioTexto}
+                          onChange={(e) => setSilencioTexto(e.target.value)}
+                          onBlur={confirmarSilencio}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") confirmarSilencio();
+                          }}
+                        />
+                        <span className="cfg-det-unidade">s</span>
+                      </div>
+                    </div>
+
+                    <div className="auto-cabeca" style={{ marginBottom: 0 }}>
+                      <span style={{ flex: 1, fontSize: 13 }}>
+                        Detectar janelas urgentes do sistema (Niri, Sway, Hyprland, X11, Windows)
+                      </span>
+                      <Interruptor
+                        ligado={detector.habilitado && detector.detectar_urgencia_so}
+                        aoMudar={(v) => {
+                          if (!detector.habilitado || salvandoDetector) return;
+                          salvarDetector({ ...detector, detectar_urgencia_so: v });
+                        }}
+                      />
+                    </div>
+
+                    <div className="cfg-det-privacidade">
+                      <div className="auto-cabeca" style={{ marginBottom: 0 }}>
+                        <span style={{ flex: 1, fontSize: 13 }}>
+                          Incluir título da janela no alerta
+                        </span>
+                        <Interruptor
+                          ligado={detector.habilitado && detector.incluir_titulo_janela}
+                          aoMudar={(v) => {
+                            if (!detector.habilitado || salvandoDetector) return;
+                            salvarDetector({ ...detector, incluir_titulo_janela: v });
+                          }}
+                        />
+                      </div>
+                      <p className="dica" style={{ margin: 0 }}>
+                        Desligado por padrão por privacidade: se ativar, o título da janela ativa poderá aparecer no
+                        resumo do alerta enviado aos seus outros PCs.
+                      </p>
+                    </div>
+
+                    <div className="cfg-det-regras">
+                      <div className="cfg-det-regras-titulo">Regras locais de janela</div>
+                      {detector.regras.length > 0 ? (
+                        <div className="cfg-det-regras-lista">
+                          {detector.regras.map((regra, idx) => (
+                            <div key={`${regra.nome}-${idx}`} className="cfg-det-regra-item">
+                              <div className="cfg-det-regra-info">
+                                <strong>{regra.nome}</strong>
+                                <div className="cfg-det-regra-tags">
+                                  {regra.app_contem && (
+                                    <span className="cfg-det-tag">
+                                      app: <code>{regra.app_contem}</code>
+                                    </span>
+                                  )}
+                                  {regra.executavel_contem && (
+                                    <span className="cfg-det-tag">
+                                      exec: <code>{regra.executavel_contem}</code>
+                                    </span>
+                                  )}
+                                  {regra.titulo_contem && (
+                                    <span className="cfg-det-tag">
+                                      título: <code>{regra.titulo_contem}</code>
+                                    </span>
+                                  )}
+                                  {regra.so_durante_turno_ativo && (
+                                    <span className="cfg-det-tag turno">Só durante turno ativo</span>
+                                  )}
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                className="btn"
+                                disabled={!detector.habilitado || salvandoDetector}
+                                onClick={() => removerRegraDetector(idx)}
+                                title={`Remover regra "${regra.nome}"`}
+                                aria-label={`Remover regra ${regra.nome}`}
+                              >
+                                <Trash2 size={13} />
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <p className="dica" style={{ margin: 0 }}>
+                          Nenhuma regra local cadastrada.
+                        </p>
+                      )}
+
+                      <div className="cfg-det-regra-form">
+                        <div className="cfg-det-regra-grade">
+                          <input
+                            type="text"
+                            className="cfg-det-input"
+                            placeholder="Nome da regra (ex.: Aprovação SSH)"
+                            disabled={!detector.habilitado || salvandoDetector}
+                            value={novaRegraNome}
+                            onChange={(e) => setNovaRegraNome(e.target.value)}
+                          />
+                          <input
+                            type="text"
+                            className="cfg-det-input"
+                            placeholder="App contém (opcional)"
+                            disabled={!detector.habilitado || salvandoDetector}
+                            value={novaRegraApp}
+                            onChange={(e) => setNovaRegraApp(e.target.value)}
+                          />
+                          <input
+                            type="text"
+                            className="cfg-det-input"
+                            placeholder="Executável contém (opcional)"
+                            disabled={!detector.habilitado || salvandoDetector}
+                            value={novaRegraExec}
+                            onChange={(e) => setNovaRegraExec(e.target.value)}
+                          />
+                          <input
+                            type="text"
+                            className="cfg-det-input"
+                            placeholder="Título contém (opcional)"
+                            disabled={!detector.habilitado || salvandoDetector}
+                            value={novaRegraTitulo}
+                            onChange={(e) => setNovaRegraTitulo(e.target.value)}
+                          />
+                        </div>
+                        <div className="cfg-det-regra-rodape">
+                          <label className="cfg-check-linha" style={{ fontSize: 12.5 }}>
+                            <input
+                              type="checkbox"
+                              checked={novaRegraSoTurno}
+                              disabled={!detector.habilitado || salvandoDetector}
+                              onChange={(e) => setNovaRegraSoTurno(e.target.checked)}
+                            />
+                            Só durante turno ativo de agente
+                          </label>
+                          <button
+                            type="button"
+                            className="btn"
+                            disabled={
+                              !detector.habilitado ||
+                              salvandoDetector ||
+                              !novaRegraNome.trim() ||
+                              (!novaRegraApp.trim() && !novaRegraExec.trim() && !novaRegraTitulo.trim())
+                            }
+                            onClick={adicionarRegraDetector}
+                          >
+                            <Plus size={13} /> Adicionar regra
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
     </div>

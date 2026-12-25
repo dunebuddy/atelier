@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { AlertTriangle, ExternalLink, Monitor, Pause, Play, Send, Settings } from "lucide-react";
+import { AlertTriangle, BellRing, ExternalLink, Monitor, Pause, Play, Send, Settings } from "lucide-react";
 import {
   api,
   formatarBytes,
@@ -16,6 +16,7 @@ import {
   obterSnapshotEstadoRede,
 } from "../redeEstadoCompartilhado";
 import { abrir, avisar, falhou, mostrar } from "../ui";
+import { alertaAtivoParaPeer, assinarAlertasTela, dispensarAlertaPeer } from "../telaAtencao";
 import { dataHora } from "../visao";
 import { Popover, usePopover } from "./Popover";
 import "../redeEstilos.css";
@@ -49,6 +50,7 @@ export function IndicadorRede({ handoffAlvo }: { handoffAlvo?: { item_id?: numbe
   const [backupsConflito, setBackupsConflito] = useState<string[]>([]);
   const [alternando, setAlternando] = useState(false);
   const [enviandoHandoff, setEnviandoHandoff] = useState(false);
+  const [, setVersaoAlertasTela] = useState(0);
   const pop = usePopover();
 
   const carregar = useCallback((forcar = false) => {
@@ -64,6 +66,10 @@ export function IndicadorRede({ handoffAlvo }: { handoffAlvo?: { item_id?: numbe
       .conflitosTexto()
       .then((lista) => setConflitos(lista))
       .catch(() => setConflitos([]));
+  }, []);
+
+  useEffect(() => {
+    return assinarAlertasTela(() => setVersaoAlertasTela((v) => v + 1));
   }, []);
 
   useEffect(() => {
@@ -542,6 +548,7 @@ export function IndicadorRede({ handoffAlvo }: { handoffAlvo?: { item_id?: numbe
               outrosAtivos.map((d) => {
                 const rota = rotuloRota(d.rota);
                 const podeVerTela = !pausada && !motorParado && d.papel === "par" && d.online;
+                const alertaTela = alertaAtivoParaPeer(d.device_id);
                 return (
                   <div key={d.device_id} className="bs-rede-par">
                     <span className={`rede-ponto${d.online ? " online" : ""}`} />
@@ -552,13 +559,28 @@ export function IndicadorRede({ handoffAlvo }: { handoffAlvo?: { item_id?: numbe
                       <button
                         type="button"
                         className="bs-rede-ver-tela"
+                        style={
+                          alertaTela
+                            ? {
+                                background: "var(--c-yellow)",
+                                borderColor: "var(--b-yellow)",
+                                color: "var(--t-yellow)",
+                                fontWeight: 600,
+                              }
+                            : undefined
+                        }
                         onClick={() => {
+                          dispensarAlertaPeer(d.device_id);
                           pop.fechar();
                           abrir({ v: "tela", peer: d.device_id, nome: d.nome }, true, true);
                         }}
-                        title={`Abrir tela remota de ${d.nome} ao lado`}
+                        title={
+                          alertaTela
+                            ? `${d.nome} pede atenção na tela: ${alertaTela.resumo || "clique para abrir"}`
+                            : `Abrir tela remota de ${d.nome} ao lado`
+                        }
                       >
-                        <Monitor size={11} /> Ver tela
+                        {alertaTela ? <BellRing size={11} /> : <Monitor size={11} />} Ver tela
                       </button>
                     )}
                     <span className={`selo ${d.online ? (rota === "Tailscale" ? "cor-purple" : "cor-blue") : "cor-gray"}`}>

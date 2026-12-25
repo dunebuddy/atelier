@@ -30,7 +30,8 @@ import { cliqueNoOutro, Contexto, PainelTrabalho } from "./components/Painel";
 import * as P from "./painel";
 import { capturar, escreverModelo, lerModelo, montar } from "./painelPadrao";
 import { EstadoPainel, janelaAtiva, rotaDe } from "./painel";
-import { avisar, falhou, guardar, ler, passoZoom, Rota, Tema, mostrar } from "./ui";
+import { abrir, avisar, falhou, guardar, ler, passoZoom, Rota, Tema, mostrar } from "./ui";
+import { dispensarAlertaPeer, registrarAlertaTela } from "./telaAtencao";
 import { religarChat } from "./components/chat/estado";
 import { useAvisosDoChat } from "./components/chat/useAvisosDoChat";
 import { AposentarBancada } from "./components/Aposentar";
@@ -163,6 +164,17 @@ export default function App() {
     });
   };
   const agenteAVista = (sessao: number) => sessaoEmFoco() === sessao || (document.hasFocus() && agenteNoLayout(sessao));
+  const telaRemotaAVista = (deviceId: string) => {
+    if (!document.hasFocus()) return false;
+    const est = wsRef.current?.estados[wsRef.current.ativo];
+    return !verWs && !!est && est.metades.some((m, mi) => {
+      if (est.maximizada && mi !== est.foco) return false;
+      return m.janelas.some((j) => {
+        const r = P.rotaDe(j);
+        return r.v === "tela" && r.peer === deviceId && ((m.modo === "tile" && !est.maximizada) || m.ativa === j.id);
+      });
+    });
+  };
   // voltou ao app, ou trocou de aba ou de bancada: quem esperava e ficou à vista já foi visto (sai da barra de status)
   const verOsDaTela = useRef(() => {});
   verOsDaTela.current = () => {
@@ -919,6 +931,48 @@ export default function App() {
               fazer: () => abrirHandoffRecebido(infoHandoff),
             },
           });
+        }
+        if (d.evento === "tela_atencao") {
+          const ev = d as PedidoTela & {
+            workspace_id?: string | null;
+            episodio_id?: string;
+            origem?: string;
+            resumo?: string;
+            ativo?: boolean;
+            ttl_segs?: number;
+          };
+          const deviceId = ev.device_id?.trim() ?? "";
+          const deviceNome = ev.device_nome?.trim() || deviceId.slice(0, 8) || "Outro PC";
+          const episodioId = ev.episodio_id?.trim() ?? "";
+          if (deviceId && episodioId) {
+            const ativo = Boolean(ev.ativo);
+            const res = registrarAlertaTela({
+              device_id: deviceId,
+              device_nome: deviceNome,
+              workspace_id: ev.workspace_id ?? null,
+              conversa_uuid: ev.conversa_uuid ?? null,
+              episodio_id: episodioId,
+              origem: ev.origem ?? "janela",
+              resumo: ev.resumo ?? "",
+              ativo,
+              ttl_segs: typeof ev.ttl_segs === "number" ? ev.ttl_segs : 30,
+            });
+            if (ativo && res.novoEpisodio && !telaRemotaAVista(deviceId)) {
+              notificar({
+                msg: ev.resumo?.trim() || "Atenção necessária na tela remota.",
+                nivel: "aviso",
+                assunto: "app",
+                de: `${deviceNome} pede atenção na tela`,
+                acao: {
+                  rotulo: "Abrir tela",
+                  fazer: () => {
+                    dispensarAlertaPeer(deviceId);
+                    abrir({ v: "tela", peer: deviceId, nome: deviceNome }, true, true);
+                  },
+                },
+              });
+            }
+          }
         }
         if (d.evento === "conflito_salvo") {
           if (d.caminho_backup) {

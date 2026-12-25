@@ -1,9 +1,12 @@
-// O que é desenhado no lugar da marcação: bolinha da lista, caixa de tarefa, imagem, tabela e cabeçalho YAML.
+// O que é desenhado no lugar da marcação: bolinha da lista, caixa de tarefa, imagem, tabela, cabeçalho YAML,
+// diagrama Mermaid e lista ao vivo.
 import { EditorView, WidgetType } from "@codemirror/view";
-import { srcDaImagem } from "../components/EditorBlocos";
 import { verImagem } from "../components/VerImagem";
 import { RE_MENCAO } from "../components/Mencoes";
+import { desenharMermaid } from "../mermaid";
 import { contexto, seguir } from "./base";
+import { srcDaImagem } from "./links";
+export { ListaDocumentoWidget } from "./listaDocumento";
 
 export class Bolinha extends WidgetType {
   eq() { return true; }
@@ -130,6 +133,78 @@ export class Cabecalho extends WidgetType {
       view.dispatch({ selection: { anchor: view.state.doc.line(Math.min(2, view.state.doc.lines)).to } });
     };
     return caixa;
+  }
+  ignoreEvent() { return true; }
+}
+
+const limpezaDiagramas = new WeakMap<HTMLElement, () => void>();
+
+/** Bloco ```mermaid desenhado como SVG; o botão "Editar o código" posiciona o cursor dentro do bloco. */
+export class DiagramaWidget extends WidgetType {
+  constructor(readonly fonte: string) { super(); }
+  eq(o: DiagramaWidget) { return o.fonte === this.fonte; }
+  toDOM(view: EditorView) {
+    const caixa = document.createElement("div");
+    caixa.className = "diagrama md-diagrama";
+    caixa.contentEditable = "false";
+
+    const corpo = document.createElement("div");
+    const status = document.createElement("div");
+    status.className = "diagrama-erro";
+    status.textContent = "Desenhando…";
+    corpo.appendChild(status);
+
+    const botao = document.createElement("button");
+    botao.type = "button";
+    botao.className = "btn diagrama-botao";
+    botao.textContent = "Editar o código";
+    botao.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+    });
+    botao.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const pos = view.posAtDOM(caixa);
+      const primeira = view.state.doc.lineAt(pos).number;
+      const alvo = view.state.doc.line(Math.min(primeira + 1, view.state.doc.lines));
+      view.focus();
+      view.dispatch({ selection: { anchor: alvo.from }, scrollIntoView: true });
+    });
+
+    caixa.append(corpo, botao);
+
+    let vivo = true;
+    const timer = window.setTimeout(async () => {
+      try {
+        const svg = await desenharMermaid(this.fonte);
+        if (!vivo) return;
+        const wrap = document.createElement("div");
+        wrap.className = "diagrama-svg";
+        wrap.innerHTML = svg;
+        corpo.replaceChildren(wrap);
+      } catch (err) {
+        if (!vivo) return;
+        const msg = document.createElement("div");
+        msg.className = "diagrama-erro";
+        msg.textContent = `Diagrama com erro: ${err instanceof Error ? err.message : String(err)}`;
+        corpo.replaceChildren(msg);
+      }
+      if (vivo && caixa.isConnected) view.requestMeasure();
+    }, 50);
+
+    limpezaDiagramas.set(caixa, () => {
+      vivo = false;
+      window.clearTimeout(timer);
+    });
+    return caixa;
+  }
+  destroy(dom: HTMLElement) {
+    const parar = limpezaDiagramas.get(dom);
+    if (parar) {
+      limpezaDiagramas.delete(dom);
+      parar();
+    }
   }
   ignoreEvent() { return true; }
 }

@@ -1,4 +1,5 @@
-// Negrito, itálico, riscado, código, link, título e lista: cada um muda só a marcação do trecho escolhido.
+// Negrito, itálico, riscado, código, link, título, listas, citação, bloco de código e tabela: cada um muda só a
+// marcação do trecho escolhido.
 import { ChangeSpec, EditorSelection, EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { ensureSyntaxTree, syntaxTree } from "@codemirror/language";
@@ -6,7 +7,7 @@ import type { SyntaxNode } from "@lezer/common";
 import { fimDoCabecalho, texto } from "./base";
 
 export type Marca = "negrito" | "italico" | "riscado" | "codigo";
-export type Bloco = "h1" | "h2" | "h3" | "lista" | "tarefa";
+export type Bloco = "h1" | "h2" | "h3" | "lista" | "numerada" | "tarefa" | "citacao" | "codigoBloco" | "tabela";
 
 const MARCAS: Record<Marca, { no: string; sinal: string }> = {
   negrito: { no: "StrongEmphasis", sinal: "**" },
@@ -118,10 +119,19 @@ export function tirarLink(view: EditorView) {
 }
 
 export function porLink(view: EditorView, url: string) {
+  const destino = /[\s()<>]/.test(url) ? `<${url.replace(/[<>]/g, encodeURIComponent)}>` : url;
+  const sel = view.state.selection.main;
+  if (sel.empty) {
+    const existente = linkNaSelecao(view.state);
+    const noUrl = existente?.getChild("URL");
+    if (noUrl) {
+      view.dispatch({ changes: { from: noUrl.from, to: noUrl.to, insert: destino }, userEvent: "input" });
+    }
+    return;
+  }
   const t = trechos(view.state)[0];
   if (!t) return;
   const nome = view.state.doc.sliceString(t.de, t.ate);
-  const destino = /[\s()<>]/.test(url) ? `<${url.replace(/[<>]/g, encodeURIComponent)}>` : url;
   const novo = `[${nome}](${destino})`;
   view.dispatch({ changes: { from: t.de, to: t.ate, insert: novo }, selection: { anchor: t.de + novo.length }, userEvent: "input" });
 }
@@ -136,27 +146,144 @@ function linhasEscolhidas(state: EditorState) {
   return l.filter((x) => x.text.trim() || l.length === 1);
 }
 
-const E_DE: Record<Bloco, RegExp> = {
+type BlocoLinha = "h1" | "h2" | "h3" | "lista" | "numerada" | "tarefa";
+const E_DE: Record<BlocoLinha, RegExp> = {
   h1: /^\s*(?:>\s?)*\s*#\s/,
   h2: /^\s*(?:>\s?)*\s*##\s/,
   h3: /^\s*(?:>\s?)*\s*###\s/,
   lista: /^\s*(?:>\s?)*\s*[-*+]\s+(?!\[[ xX]\])/,
+  numerada: /^\s*(?:>\s?)*\s*\d+[.)]\s+/,
   tarefa: /^\s*(?:>\s?)*\s*[-*+]\s+\[[ xX]\]\s/,
 };
-const SINAL: Record<Bloco, string> = { h1: "# ", h2: "## ", h3: "### ", lista: "- ", tarefa: "- [ ] " };
+const SINAL: Record<Exclude<BlocoLinha, "numerada">, string> = {
+  h1: "# ",
+  h2: "## ",
+  h3: "### ",
+  lista: "- ",
+  tarefa: "- [ ] ",
+};
 
-export const temBloco = (state: EditorState, b: Bloco) => {
+const RE_CITACAO = /^\s*>\s?/;
+
+function blocoCodigoNaSelecao(state: EditorState): SyntaxNode | null {
+  const { from, to } = state.selection.main;
+  return cobrindo(state, from, to, "FencedCode");
+}
+
+function tabelaNaSelecao(state: EditorState): SyntaxNode | null {
+  const { from, to } = state.selection.main;
+  return cobrindo(state, from, to, "Table");
+}
+
+/** Alterna o bloco de código cercado (` ``` `) ao redor das linhas selecionadas (ou insere um vazio). */
+export function alternarCodigoBloco(view: EditorView) {
+  const { state } = view;
+  const existente = blocoCodigoNaSelecao(state);
+  if (existente) {
+    const ini = state.doc.lineAt(existente.from);
+    const fim = state.doc.lineAt(existente.to);
+    const temFecha = fim.number > ini.number && /^\s*(?:```|~~~)/.test(fim.text);
+    if (temFecha && fim.number === ini.number + 1) {
+      view.dispatch({ changes: { from: ini.from, to: fim.to }, userEvent: "delete" });
+      return;
+    }
+    const mudancas: ChangeSpec[] = [];
+    if (fim.number > ini.number) mudancas.push({ from: ini.from, to: ini.to + 1 });
+    else mudancas.push({ from: ini.from, to: ini.to });
+    if (temFecha) mudancas.push({ from: fim.from - 1, to: fim.to });
+    view.dispatch({ changes: mudancas, userEvent: "delete" });
+    return;
+  }
+
+  const sel = state.selection.main;
+  const linhaAtual = state.doc.lineAt(sel.from);
+  if (sel.empty && !linhaAtual.text.trim()) {
+    view.dispatch({
+      changes: { from: linhaAtual.from, to: linhaAtual.to, insert: texto("```\n\n```") },
+      selection: { anchor: linhaAtual.from + 4 },
+      userEvent: "input",
+    });
+    return;
+  }
+
+  const ls = linhasEscolhidas(state);
+  if (!ls.length) return;
+  const primeira = ls[0];
+  const ultima = ls[ls.length - 1];
+  const c = state.changes([
+    { from: primeira.from, insert: texto("```\n") },
+    { from: ultima.to, insert: texto("\n```") },
+  ]);
+  view.dispatch({
+    changes: c,
+    selection: EditorSelection.range(c.mapPos(sel.from, 1), c.mapPos(sel.to, -1)),
+    userEvent: "input",
+  });
+}
+
+/** Insere uma tabela Markdown na posição atual do cursor (padrão: 3 linhas × 2 colunas). */
+export function inserirTabela(view: EditorView, linhas = 3, colunas = 2) {
+  const cols = Math.max(1, colunas);
+  const corpo = Math.max(1, linhas - 1);
+  const cabecalho = `| ${Array.from({ length: cols }, (_, i) => `Coluna ${i + 1}`).join(" | ")} |`;
+  const sep = `| ${Array.from({ length: cols }, () => "---").join(" | ")} |`;
+  const linhaVazia = `| ${Array.from({ length: cols }, () => " ").join(" | ")} |`;
+  const tabela = [cabecalho, sep, ...Array.from({ length: corpo }, () => linhaVazia)].join("\n");
+
+  const { state } = view;
+  const linha = state.doc.lineAt(state.selection.main.to);
+  const temTexto = linha.text.trim().length > 0;
+  const temBrancoAntes = linha.number === 1 || !state.doc.line(linha.number - 1).text.trim();
+  const pre = temTexto ? "\n\n" : temBrancoAntes ? "" : "\n";
+  const de = temTexto ? linha.to : linha.from;
+  const ate = linha.to;
+  const iniCelula = de + pre.length + 2;
+  const fimCelula = iniCelula + "Coluna 1".length;
+
+  view.dispatch({
+    changes: { from: de, to: ate, insert: texto(pre + tabela) },
+    selection: EditorSelection.range(iniCelula, fimCelula),
+    userEvent: "input",
+  });
+}
+
+export const temBloco = (state: EditorState, b: Bloco): boolean => {
+  if (b === "codigoBloco") return !!blocoCodigoNaSelecao(state);
+  if (b === "tabela") return !!tabelaNaSelecao(state);
   const l = linhasEscolhidas(state);
-  return l.length > 0 && l.every((x) => E_DE[b].test(x.text));
+  if (!l.length) return false;
+  if (b === "citacao") return l.every((x) => RE_CITACAO.test(x.text));
+  return l.every((x) => E_DE[b].test(x.text));
 };
 
 export function alternarBloco(view: EditorView, b: Bloco) {
+  if (b === "codigoBloco") {
+    alternarCodigoBloco(view);
+    return;
+  }
+  if (b === "tabela") {
+    if (!temBloco(view.state, "tabela")) inserirTabela(view);
+    return;
+  }
   const { state } = view;
   const tirar = temBloco(state, b);
-  const mudancas = linhasEscolhidas(state).map((l) => {
+  if (b === "citacao") {
+    const mudancas = linhasEscolhidas(state).map((l) => {
+      if (tirar) {
+        const m = l.text.match(/^(\s*)(>\s?)/)!;
+        return { from: l.from + m[1].length, to: l.from + m[1].length + m[2].length, insert: "" };
+      }
+      const esp = l.text.match(/^\s*/)![0].length;
+      return { from: l.from + esp, insert: "> " };
+    });
+    view.dispatch({ changes: mudancas, userEvent: "input" });
+    return;
+  }
+  const mudancas = linhasEscolhidas(state).map((l, i) => {
     const recuo = l.text.match(/^\s*(?:>\s?)*\s*/)![0].length;
     const antigo = l.text.slice(recuo).match(/^(?:#{1,6}\s+|(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?)?/)![0].length;
-    return { from: l.from + recuo, to: l.from + recuo + antigo, insert: texto(tirar ? "" : SINAL[b]) };
+    const novo = tirar ? "" : b === "numerada" ? `${i + 1}. ` : SINAL[b];
+    return { from: l.from + recuo, to: l.from + recuo + antigo, insert: texto(novo) };
   });
   view.dispatch({ changes: mudancas, userEvent: "input" });
 }

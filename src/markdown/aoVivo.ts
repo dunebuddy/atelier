@@ -6,13 +6,23 @@ import { ensureSyntaxTree, syntaxTree } from "@codemirror/language";
 import { searchPanelOpen } from "@codemirror/search";
 import type { SyntaxNode, Tree } from "@lezer/common";
 import { RE_MENCAO } from "../components/Mencoes";
-import { arrastando, emCodigo, estados, fimDoCabecalho, revelado, seguir } from "./base";
-import { Bolinha, Cabecalho, Caixa, Figura, Regua, Rotulo, Tabela } from "./widgets";
+import { arrastando, contexto, emCodigo, estados, fimDoCabecalho, revelado, seguir } from "./base";
+import { codigoCor } from "./codigoCor";
+import { Bolinha, Cabecalho, Caixa, DiagramaWidget, Figura, ListaDocumentoWidget, Regua, Rotulo, Tabela } from "./widgets";
 
 const esconder = Decoration.replace({});
 const linha = (c: string) => Decoration.line({ class: c });
 const marca = (c: string, attrs?: Record<string, string>) => Decoration.mark({ class: c, attributes: attrs });
 const link = (url: string) => marca("md-link", { "data-url": url, title: "Ctrl+clique para abrir" });
+
+function linguagemDoBloco(state: EditorState, n: SyntaxNode): string {
+  const info = n.getChild("CodeInfo");
+  return info ? state.doc.sliceString(info.from, info.to).trim().split(/\s+/)[0]?.toLowerCase() ?? "" : "";
+}
+
+function conteudoDoBloco(state: EditorState, n: SyntaxNode): string {
+  return n.getChildren("CodeText").map((p) => state.doc.sliceString(p.from, p.to)).join("");
+}
 
 /** As decorações de dentro das linhas, só do que está à vista. */
 function desenhar(view: EditorView): DecorationSet {
@@ -118,7 +128,11 @@ function desenhar(view: EditorView): DecorationSet {
             if (!revelado(state, n.from)) sumir(n.from, n.to, Decoration.replace({ widget: new Regua() }));
             return;
           case "FencedCode":
-          case "CodeBlock":
+          case "CodeBlock": {
+            if (nome === "FencedCode" && n.node.parent?.name === "Document" && !revelado(state, n.from, n.to)) {
+              const lang = linguagemDoBloco(state, n.node);
+              if (lang === "mermaid" || lang === "atelier-lista") return false;
+            }
             linhas(n.from, n.to, (l, ini, fim) => `md-bloco${l === ini ? " md-bloco-ini" : ""}${l === fim ? " md-bloco-fim" : ""}`);
             if (nome === "FencedCode" && !revelado(state, n.from, n.to)) {
               const info = n.node.getChild("CodeInfo");
@@ -127,6 +141,7 @@ function desenhar(view: EditorView): DecorationSet {
               if (fim.number > ini.number && /^\s*(```|~~~)/.test(fim.text)) sumir(fim.from, n.to);
             }
             return false;
+          }
           case "HTMLBlock":
           case "CommentBlock":
             linhas(n.from, n.to, () => "md-html");
@@ -174,18 +189,32 @@ const desenho = ViewPlugin.fromClass(
   { decorations: (v) => v.decos },
 );
 
-// ---------------------------------------------------------------- blocos inteiros: cabeçalho YAML e tabela
+// ---------------------------------------------------------------- blocos inteiros: cabeçalho YAML, tabela, diagrama e lista ao vivo
 
 function blocos(state: EditorState): DecorationSet {
   const b = new RangeSetBuilder<Decoration>();
   const fm = fimDoCabecalho(state);
   if (fm && !revelado(state, 0, fm)) b.add(0, fm, Decoration.replace({ widget: new Cabecalho(state.doc.sliceString(0, fm)), block: true }));
-  // só os blocos de primeiro nível (tabela dentro de lista ou citação aparece como texto)
+  // só os blocos de primeiro nível (tabela/diagrama/lista dentro de lista ou citação aparece como texto)
   const arvore: Tree = ensureSyntaxTree(state, state.doc.length, 20) ?? syntaxTree(state);
+  const docCodigo = state.facet(contexto).codigo;
   for (let n: SyntaxNode | null = arvore.topNode.firstChild; n; n = n.nextSibling) {
-    if (n.name !== "Table" || n.from < fm || revelado(state, n.from, n.to)) continue;
-    const de = state.doc.lineAt(n.from).from, ate = state.doc.lineAt(n.to).to;
-    b.add(de, ate, Decoration.replace({ widget: new Tabela(state.doc.sliceString(de, ate)), block: true }));
+    if (n.from < fm || revelado(state, n.from, n.to)) continue;
+    if (n.name === "Table") {
+      const de = state.doc.lineAt(n.from).from, ate = state.doc.lineAt(n.to).to;
+      b.add(de, ate, Decoration.replace({ widget: new Tabela(state.doc.sliceString(de, ate)), block: true }));
+      continue;
+    }
+    if (n.name === "FencedCode") {
+      const lang = linguagemDoBloco(state, n);
+      if (lang === "mermaid") {
+        const de = state.doc.lineAt(n.from).from, ate = state.doc.lineAt(n.to).to;
+        b.add(de, ate, Decoration.replace({ widget: new DiagramaWidget(conteudoDoBloco(state, n)), block: true }));
+      } else if (lang === "atelier-lista") {
+        const de = state.doc.lineAt(n.from).from, ate = state.doc.lineAt(n.to).to;
+        b.add(de, ate, Decoration.replace({ widget: new ListaDocumentoWidget(conteudoDoBloco(state, n), docCodigo), block: true }));
+      }
+    }
   }
   return b.finish();
 }
@@ -205,6 +234,7 @@ const desenhoBlocos = StateField.define<DecorationSet>({
 export const aoVivo: Extension = [
   estados,
   desenho,
+  codigoCor(),
   desenhoBlocos,
   EditorView.domEventHandlers({ mousedown: (e, view) => seguir(view, e) }),
 ];

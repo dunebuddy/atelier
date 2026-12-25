@@ -5,10 +5,17 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { EditorState, EditorSelection } from "@codemirror/state";
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
+import { ensureSyntaxTree } from "@codemirror/language";
 import { comBom, decodificar, separador } from "../src/markdown/texto.ts";
 import { juntar, mudancas } from "../src/markdown/juntar.ts";
 import { conflitos, manterMeu, pegarDoAgente, quebra, receber } from "../src/markdown/deFora.ts";
-import { alternar, alternarBloco, porLink, tirarLink } from "../src/markdown/marcas.ts";
+import { alternar, alternarBloco, inserirTabela, porLink, temBloco, tirarLink } from "../src/markdown/marcas.ts";
+import { destacarCodigo, limparCacheCodigoCor } from "../src/markdown/codigoCor.ts";
+
+// ambiente headless do Bun: `src/janela.ts` (importado por `src/api.ts`) lê `location.search` ao carregar
+globalThis.location ??= { search: "", pathname: "/" };
+const { juntarCaminho, lerBlocoLista, linkDeArquivo, relativo, srcDaImagem } = await import("../src/markdown/links.ts");
+const { filtrarComandos, formatarAgora, formatarMarkdownArquivo, podeSubirDiretorio } = await import("../src/markdown/comandos.ts");
 
 let feitos = 0;
 const caso = (nome, f) => { f(); feitos++; console.log(`ok  ${nome}`); };
@@ -236,5 +243,215 @@ marca("lista", "«um\ndois»\n", (v) => alternarBloco(v, "lista"), "- um\n- dois
 marca("link", "veja «o manual» depois\n", (v) => porLink(v, "docs/manual (v2).md"), "veja [o manual](<docs/manual (v2).md>) depois\n");
 marca("tirar link", "veja [«o manual»](a.md) depois\n", tirarLink, "veja o manual depois\n");
 marca("no Windows", "um\r\n«dois»\r\n", () => {}, "um\r\ndois\r\n");
+
+// ---------------------------------------------------------------- regressão listas mistas (#113) + blocos ricos (0 bytes)
+
+const listasMistas113 = [
+  ["comum + tarefa", "- um\n- [ ] três"],
+  ["vários comuns + tarefa", "- um\n- dois\n- [ ] três"],
+  ["tarefa + comum", "- [ ] tarefa\n- item comum"],
+  ["alternados", "- um\n- [ ] dois\n- três\n- [x] quatro"],
+  ["aninhada mista em item comum", "- um\n  - dois\n  - [ ] três\n- quatro"],
+  ["aninhada mista em tarefa", "- [ ] tarefa\n  - sub-item\n  - [x] sub-tarefa"],
+  ["numerada mista com tarefa", "1. um\n2. [ ] dois\n3. três"],
+  ["pura de tarefas", "- [ ] a\n- [x] b"],
+  ["pura comum", "- a\n- b"],
+  ["pura numerada", "1. um\n2. dois"],
+  ["pura aninhada comum", "- um\n  - dois\n- três"],
+  ["sublista de tarefas em item comum", "- um\n  - [ ] sub-tarefa\n- dois"],
+  ["sublista comum em tarefa", "- [ ] tarefa\n  - sub-item"],
+];
+
+for (const [nome, md] of listasMistas113) {
+  for (const [rotulo, textoCaso] of [["LF", md], ["CRLF", md.replace(/\n/g, "\r\n")]]) {
+    caso(`#113 lista (${nome}, ${rotulo}): 0 bytes alterados no round-trip`, () => {
+      const bytes = Buffer.from(textoCaso, "utf8");
+      const saida = idaEVolta(bytes, (s) => {
+        ensureSyntaxTree(s, s.doc.length, 100);
+        return s;
+      });
+      assert.ok(saida.equals(bytes));
+      assert.ok(!/^- \[ \] $/m.test(saida.toString("utf8")));
+    });
+  }
+}
+
+const blocosRicos = [
+  ["bloco mermaid", "Texto antes.\n\n```mermaid\nflowchart LR\n  A[Início] --> B{Decisão}\n  B -->|Sim| C[Fim]\n```\n\nTexto depois.\n"],
+  ["bloco atelier-lista", "# Projetos\n\n```atelier-lista\ntipos: Task, Bug\nrelacao: Pai\nordenar: Título\ncolunas: Status, Prioridade\n```\n"],
+  ["blocos de código com linguagens", "```ts\nconst x: number = 42;\n// comentário\n```\n\n```python\ndef soma(a, b):\n    return a + b\n```\n\n```desconhecida\nqualquer coisa\n```\n"],
+  ["tabelas desalinhadas", "| Nome|Valor | Obs|\n|---|:---:|---:|\n| item 1 | 10 | com \\| barra |\n|item 2|20|\n"],
+  ["HTML e comentários", "<!-- comentário secreto -->\n<details>\n  <summary>Abrir</summary>\n  <div class=\"box\">conteúdo</div>\n</details>\n"],
+  ["cabeçalho YAML", "---\ntitulo: Documento de Teste\ntags: [atelier, markdown]\nnumero: 115\n---\n\n# Corpo\n"],
+  ["menções #código e links atelier://", "Relacionado a #a3f9c21 e #00ff12a.\n\nVeja atelier://doc/a3f9c21 e [🔒 Token](atelier://cofre/99a1).\n"],
+  ["links e imagens com espaços", "Manual: [guia oficial](<docs/manual v2 (final).pdf>)\n\n![captura](insumos/print%20de%20tela.png)\n"],
+];
+
+for (const [nome, md] of blocosRicos) {
+  for (const [rotulo, textoCaso] of [["LF", md], ["CRLF", md.replace(/\n/g, "\r\n")]]) {
+    caso(`round-trip (${nome}, ${rotulo}): 0 bytes alterados`, () => {
+      const bytes = Buffer.from(textoCaso, "utf8");
+      const saida = idaEVolta(bytes, (s) => {
+        ensureSyntaxTree(s, s.doc.length, 100);
+        return s;
+      });
+      assert.ok(saida.equals(bytes));
+    });
+  }
+}
+
+// ---------------------------------------------------------------- coloração de sintaxe (codigoCor)
+
+caso("codigoCor: destaca TypeScript e mapeia spans HAST exatos sem alterar texto", () => {
+  limparCacheCodigoCor();
+  const cod = "const valor = 42;\n// comentário";
+  const spans = destacarCodigo("ts", cod);
+  assert.ok(spans.length >= 3);
+  for (const sp of spans) {
+    assert.ok(sp.de >= 0 && sp.de < sp.ate && sp.ate <= cod.length);
+    assert.ok(sp.classe.includes("hljs-"));
+  }
+  assert.ok(spans.some((sp) => cod.slice(sp.de, sp.ate) === "const" && sp.classe.includes("hljs-keyword")));
+  assert.ok(spans.some((sp) => cod.slice(sp.de, sp.ate) === "42" && sp.classe.includes("hljs-number")));
+  assert.ok(spans.some((sp) => cod.slice(sp.de, sp.ate) === "// comentário" && sp.classe.includes("hljs-comment")));
+});
+
+caso("codigoCor: ignora mermaid, atelier-lista, vazio e linguagem desconhecida sem erro", () => {
+  assert.deepEqual(destacarCodigo("mermaid", "flowchart LR\n  A --> B"), []);
+  assert.deepEqual(destacarCodigo("atelier-lista", "tipos: Task"), []);
+  assert.deepEqual(destacarCodigo("linguagem-que-nao-existe", "foo = 1"), []);
+  assert.deepEqual(destacarCodigo("", "const x = 1;"), []);
+  assert.deepEqual(destacarCodigo("ts", ""), []);
+});
+
+caso("codigoCor: aceita CodeInfo com metadados e mantém cache LRU de 64 blocos", () => {
+  limparCacheCodigoCor();
+  const a = destacarCodigo("ts title=teste.ts", "const k = 1;");
+  const b = destacarCodigo("ts", "const k = 1;");
+  assert.strictEqual(a, b);
+  for (let i = 0; i < 70; i++) destacarCodigo("js", `const v${i} = ${i};`);
+  const c = destacarCodigo("ts", "const k = 1;");
+  assert.notStrictEqual(a, c);
+  assert.deepEqual(a, c);
+});
+
+caso("codigoCor: mapeamento em FencedCode normal e indentado em lista preserva o texto", () => {
+  const doc = "- item\n  ```py\n  def f():\n      return 1\n  ```\n";
+  const s = estado(doc);
+  const arvore = ensureSyntaxTree(s, s.doc.length, 100);
+  let achou = false;
+  arvore.iterate({
+    enter(n) {
+      if (n.name !== "FencedCode") return;
+      achou = true;
+      const partes = n.node.getChildren("CodeText");
+      assert.equal(partes.length, 2);
+      const segs = [];
+      let codigo = "";
+      for (const p of partes) {
+        const txt = s.doc.sliceString(p.from, p.to);
+        segs.push({ docFrom: p.from, ini: codigo.length, fim: codigo.length + txt.length });
+        codigo += txt;
+      }
+      const spans = destacarCodigo("py", codigo);
+      const mapeados = [];
+      for (const t of spans) {
+        for (const seg of segs) {
+          if (seg.fim <= t.de || seg.ini >= t.ate) continue;
+          const ini = Math.max(t.de, seg.ini);
+          const fim = Math.min(t.ate, seg.fim);
+          if (fim > ini) mapeados.push({ from: seg.docFrom + (ini - seg.ini), to: seg.docFrom + (fim - seg.ini), classe: t.classe });
+        }
+      }
+      assert.ok(mapeados.some((m) => s.doc.sliceString(m.from, m.to) === "def" && m.classe.includes("hljs-keyword")));
+      assert.ok(mapeados.some((m) => s.doc.sliceString(m.from, m.to) === "return" && m.classe.includes("hljs-keyword")));
+      assert.ok(mapeados.some((m) => s.doc.sliceString(m.from, m.to) === "1" && m.classe.includes("hljs-number")));
+    },
+  });
+  assert.ok(achou);
+  assert.equal(s.sliceDoc(), doc);
+});
+
+// ---------------------------------------------------------------- novos helpers de marcas.ts
+
+marca("lista numerada em várias linhas", "«um\ndois\ntrês»\n", (v) => alternarBloco(v, "numerada"), "1. um\n2. dois\n3. três\n");
+marca("lista numerada sai", "1. «um\n2. dois»\n", (v) => alternarBloco(v, "numerada"), "um\ndois\n");
+marca("citação aplica", "«linha um\nlinha dois»\n", (v) => alternarBloco(v, "citacao"), "> linha um\n> linha dois\n");
+marca("citação sai", "> «linha um\n> linha dois»\n", (v) => alternarBloco(v, "citacao"), "linha um\nlinha dois\n");
+marca("bloco de código envolve linhas", "«const a = 1;\nconst b = 2;»\n", (v) => alternarBloco(v, "codigoBloco"), "```\nconst a = 1;\nconst b = 2;\n```\n");
+marca("bloco de código remove cercas", "```ts\nconst «a» = 1;\n```\n", (v) => alternarBloco(v, "codigoBloco"), "const a = 1;\n");
+caso("bloco de código em linha vazia cria cerca e posiciona cursor dentro", () => {
+  const v = tela("");
+  alternarBloco(v, "codigoBloco");
+  assert.equal(v.state.sliceDoc(), "```\n\n```");
+  assert.equal(v.state.selection.main.head, 4);
+  assert.equal(temBloco(v.state, "codigoBloco"), true);
+});
+caso("inserirTabela e temBloco('tabela') funcionam sem duplicar", () => {
+  const v = tela("");
+  alternarBloco(v, "tabela");
+  assert.equal(v.state.sliceDoc(), "| Coluna 1 | Coluna 2 |\n| --- | --- |\n|   |   |\n|   |   |");
+  assert.equal(temBloco(v.state, "tabela"), true);
+  const antes = v.state.sliceDoc();
+  alternarBloco(v, "tabela");
+  assert.equal(v.state.sliceDoc(), antes);
+  const v2 = tela("Parágrafo");
+  v2.dispatch({ selection: EditorSelection.cursor(9) });
+  inserirTabela(v2, 2, 3);
+  assert.ok(v2.state.sliceDoc().startsWith("Parágrafo\n\n| Coluna 1 | Coluna 2 | Coluna 3 |"));
+});
+caso("porLink atualiza URL quando cursor está dentro de link sem seleção", () => {
+  const v = tela("veja [manual](velho.md) aqui");
+  v.dispatch({ selection: EditorSelection.cursor(8) });
+  porLink(v, "novo/manual v2.md");
+  assert.equal(v.state.sliceDoc(), "veja [manual](<novo/manual v2.md>) aqui");
+});
+
+// ---------------------------------------------------------------- helpers neutros de links.ts e comandos.ts
+
+caso("links.ts: lerBlocoLista normaliza acentos e preserva dois-pontos no valor", () => {
+  const cfg = lerBlocoLista("Tipos: Task, Bug\nRelação: Pai\nOrdenar: Criado: desc\nColunas: Status\nlinha ignorada");
+  assert.deepEqual(cfg, {
+    tipos: "Task, Bug",
+    relacao: "Pai",
+    ordenar: "Criado: desc",
+    colunas: "Status",
+  });
+});
+
+caso("links.ts: juntarCaminho, relativo, linkDeArquivo e srcDaImagem", () => {
+  assert.equal(juntarCaminho("/home/u/ws/doc", "insumos/../artefatos/a.pdf"), "/home/u/ws/doc/artefatos/a.pdf");
+  assert.equal(juntarCaminho("/", ".."), "/");
+  assert.equal(relativo("/home/u/ws/a", "/home/u/ws/b/foto.png"), "../b/foto.png");
+  assert.equal(linkDeArquivo("insumos/relatorio #1.pdf", "/home/u/ws/doc"), "insumos/relatorio%20%231.pdf");
+  assert.equal(linkDeArquivo("../outro/a.pdf", "/home/u/ws/doc"), "file:///home/u/ws/outro/a.pdf");
+  assert.equal(linkDeArquivo("/home/u/ws/doc/insumos/ok.txt", "/home/u/ws/doc"), "insumos/ok.txt");
+  assert.equal(linkDeArquivo("/tmp/fora.txt", "/home/u/ws/doc"), "file:///tmp/fora.txt");
+  assert.equal(linkDeArquivo("C:\\Users\\p\\fora.txt", "C:\\Users\\p\\ws\\doc"), "file:///C:/Users/p/fora.txt");
+  assert.equal(linkDeArquivo("C:\\Users\\p\\ws\\doc\\insumos\\ok.txt", "C:\\Users\\p\\ws\\doc"), "insumos/ok.txt");
+  assert.equal(srcDaImagem("https://exemplo.com/a.png", "/home/u/ws/doc"), "https://exemplo.com/a.png");
+  assert.equal(srcDaImagem("data:image/png;base64,AAA", "/home/u/ws/doc"), "data:image/png;base64,AAA");
+  assert.ok(srcDaImagem("insumos/foto.png", "/home/u/ws/doc").includes(encodeURIComponent("/home/u/ws/doc/insumos/foto.png")));
+  assert.ok(srcDaImagem("file:///home/u/foto.png").includes(encodeURIComponent("/home/u/foto.png")));
+  assert.equal(srcDaImagem("insumos/foto.png"), "insumos/foto.png");
+});
+
+caso("comandos.ts: novos comandos /, apelidos EN/PT, limite de '..' e formatação de arquivo", () => {
+  assert.ok(filtrarComandos("livelist").some((c) => c.id === "livelist"));
+  assert.ok(filtrarComandos("listaaovivo").some((c) => c.id === "livelist"));
+  assert.ok(filtrarComandos("now").some((c) => c.id === "now"));
+  assert.ok(filtrarComandos("agora").some((c) => c.id === "now"));
+  assert.ok(filtrarComandos("mention").some((c) => c.id === "mention"));
+  assert.ok(filtrarComandos("mencao").some((c) => c.id === "mention"));
+  assert.ok(filtrarComandos("file").some((c) => c.id === "file"));
+  assert.ok(filtrarComandos("arquivo").some((c) => c.id === "file"));
+  assert.match(formatarAgora(new Date(2026, 11, 25, 14, 5)), /^25\/12\/2026 14:05 $/);
+  assert.equal(podeSubirDiretorio("/home/u/ws", 0), true);
+  assert.equal(podeSubirDiretorio("/", 0), false);
+  assert.equal(podeSubirDiretorio("C:/", 0), false);
+  assert.equal(podeSubirDiretorio("/home/u/ws", 8), false);
+  assert.equal(formatarMarkdownArquivo("image", "insumos/print (1).png", "/home/u/ws"), "![print (1).png](insumos/print%20%281%29.png)");
+  assert.equal(formatarMarkdownArquivo("file", "insumos/doc (v2).pdf", "/home/u/ws"), "[doc (v2).pdf](insumos/doc%20%28v2%29.pdf)");
+});
 
 console.log(`\n${feitos} casos, todos certos`);

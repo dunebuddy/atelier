@@ -3,12 +3,21 @@ import { EditorState, Facet, StateEffect, StateField, Text } from "@codemirror/s
 import { EditorView, ViewPlugin } from "@codemirror/view";
 import { syntaxTree } from "@codemirror/language";
 import { searchPanelOpen } from "@codemirror/search";
+import type { DocComPasta } from "./links";
 
 export interface Contexto {
   /** pasta do arquivo: imagens e links relativos saem dela */
   pasta: string;
   abrirLink: (url: string) => void;
   abrirDocumento: (codigo: string) => void;
+  /** código do documento atual (o "este" de ```atelier-lista e destino de guardarNoCofre) */
+  codigo?: string;
+  /** clique/Ctrl+clique em menção `#código` ou item da lista ao vivo (tem prioridade sobre `abrirDocumento`) */
+  aoMencao?: (codigo: string) => void;
+  /** "Escolher arquivo…" do autocomplete de caminho: abre o diálogo, traz para insumos/ e devolve caminhos relativos */
+  aoEscolherArquivo?: () => Promise<string[]>;
+  /** documentos ligados a este que têm pasta (oferecidos na raiz do autocomplete de caminho) */
+  relacionados?: () => Promise<DocComPasta[]>;
 }
 export const contexto = Facet.define<Contexto, Contexto>({
   combine: (v) => v[0] ?? { pasta: "", abrirLink: () => {}, abrirDocumento: () => {} },
@@ -25,8 +34,12 @@ export function seguir(view: EditorView, e: MouseEvent): boolean {
   if (!alvo) return false;
   e.preventDefault();
   const c = view.state.facet(contexto);
-  if (alvo.dataset.codigo) c.abrirDocumento(alvo.dataset.codigo);
-  else c.abrirLink(alvo.dataset.url!);
+  if (alvo.dataset.codigo) {
+    if (c.aoMencao) c.aoMencao(alvo.dataset.codigo);
+    else c.abrirDocumento(alvo.dataset.codigo);
+  } else {
+    c.abrirLink(alvo.dataset.url!);
+  }
   return true;
 }
 

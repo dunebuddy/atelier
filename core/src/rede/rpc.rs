@@ -138,6 +138,10 @@ pub enum MensagemRpc {
         codigo: Option<String>,
         #[serde(default)]
         duplicata: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        nova_geracao: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        novo_mandatario_device_id: Option<String>,
     },
     ConversaAnexoReq {
         request_uuid: String,
@@ -724,6 +728,10 @@ pub struct ConversaCmdResp {
     pub codigo: Option<String>,
     #[serde(default)]
     pub duplicata: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nova_geracao: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub novo_mandatario_device_id: Option<String>,
 }
 
 /// Resposta de `chat.chamar` (`MensagemRpc::ChatChamarResp`) entregue ao solicitante.
@@ -1570,6 +1578,8 @@ mod testes {
             erro: None,
             codigo: None,
             duplicata: false,
+            nova_geracao: None,
+            novo_mandatario_device_id: None,
         })
         .unwrap();
         concluir_rpc_request(&conn, "req-1", true, Some(&resp_json)).unwrap();
@@ -2386,5 +2396,80 @@ mod testes {
             existe_antigo, 0,
             "registro concluído há mais de 24h deve ser removido oportunisticamente"
         );
+    }
+
+    #[test]
+    fn conversa_cmd_resp_retrocompativel_com_e_sem_campos_de_bastao() {
+        // 1. Sem `nova_geracao`/`novo_mandatario_device_id`: campos ausentes no fio (compatível com v0.9.2-rc.2).
+        let msg_sem = MensagemRpc::ConversaCmdResp {
+            request_uuid: "req-compat-1".into(),
+            ok: true,
+            erro: None,
+            codigo: None,
+            duplicata: false,
+            nova_geracao: None,
+            novo_mandatario_device_id: None,
+        };
+        let val_sem = serde_json::to_value(&msg_sem).unwrap();
+        assert_eq!(val_sem["tipo"], "conversa_cmd_resp");
+        assert!(val_sem.get("nova_geracao").is_none(), "None não deve ser serializado: {val_sem}");
+        assert!(
+            val_sem.get("novo_mandatario_device_id").is_none(),
+            "None não deve ser serializado: {val_sem}"
+        );
+
+        // 2. JSON legado (sem os campos novos) deserializa com `None` em ambos.
+        let legado_rpc: MensagemRpc = serde_json::from_str(
+            r#"{"tipo":"conversa_cmd_resp","request_uuid":"req-old","ok":false,"codigo":"geracao_divergente","erro":"antigo"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            legado_rpc,
+            MensagemRpc::ConversaCmdResp {
+                request_uuid: "req-old".into(),
+                ok: false,
+                erro: Some("antigo".into()),
+                codigo: Some("geracao_divergente".into()),
+                duplicata: false,
+                nova_geracao: None,
+                novo_mandatario_device_id: None,
+            }
+        );
+        let legado_struct: ConversaCmdResp = serde_json::from_str(
+            r#"{"request_uuid":"req-old","ok":true}"#,
+        )
+        .unwrap();
+        assert_eq!(legado_struct.nova_geracao, None);
+        assert_eq!(legado_struct.novo_mandatario_device_id, None);
+
+        // 3. Com os campos novos preenchidos: ida e volta preserva `nova_geracao` e `novo_mandatario_device_id`.
+        let msg_com = MensagemRpc::ConversaCmdResp {
+            request_uuid: "req-compat-2".into(),
+            ok: false,
+            erro: Some("geração diverge".into()),
+            codigo: Some("geracao_divergente".into()),
+            duplicata: false,
+            nova_geracao: Some(7),
+            novo_mandatario_device_id: Some("dev-mandatario-42".into()),
+        };
+        let json_com = serde_json::to_string(&msg_com).unwrap();
+        let val_com: Value = serde_json::from_str(&json_com).unwrap();
+        assert_eq!(val_com["nova_geracao"], 7);
+        assert_eq!(val_com["novo_mandatario_device_id"], "dev-mandatario-42");
+        let de_volta: MensagemRpc = serde_json::from_str(&json_com).unwrap();
+        assert_eq!(de_volta, msg_com);
+
+        let struct_com = ConversaCmdResp {
+            request_uuid: "req-compat-2".into(),
+            ok: false,
+            erro: Some("geração diverge".into()),
+            codigo: Some("geracao_divergente".into()),
+            duplicata: false,
+            nova_geracao: Some(7),
+            novo_mandatario_device_id: Some("dev-mandatario-42".into()),
+        };
+        let struct_json = serde_json::to_string(&struct_com).unwrap();
+        let struct_de_volta: ConversaCmdResp = serde_json::from_str(&struct_json).unwrap();
+        assert_eq!(struct_de_volta, struct_com);
     }
 }

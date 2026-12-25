@@ -546,6 +546,7 @@ pub fn rotas(banco: Banco) -> Router {
         .route("/api/ditado/nativo/placas", get(crate::ditado::api_placas))
         .route("/api/ditado/nativo/baixar", post(crate::ditado::api_baixar))
         .route("/api/ditado/nativo/inicio", post(crate::ditado::api_inicio))
+        .route("/api/ditado/nativo/prazo", post(crate::ditado::api_prazo))
         .route("/api/ditado/nativo/audio", post(crate::ditado::api_audio))
         .route("/api/ditado/nativo/fim", post(crate::ditado::api_fim))
         .route("/api/ditado/nativo/descarregar", post(crate::ditado::api_descarregar))
@@ -687,10 +688,11 @@ mod testes_guarda {
     }
 }
 
-/// A cada 10 minutos: backup e limpeza da lixeira, se ligados nas preferências.
+/// A cada 10 minutos: backup, limpeza da lixeira (se ligados) e poda de miniaturas ociosas.
 async fn manutencao(b: Banco) {
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        let _ = tokio::task::spawn_blocking(crate::miniatura::limpar_ociosas).await;
         if let Some(banc) = b.workspace_ativo() {
             let caminho = banc.caminho;
             let r = com_async(&b, move |c| crate::manutencao::rodada(c, std::path::Path::new(&caminho))).await;
@@ -3256,6 +3258,29 @@ mod testes_workspace_novo {
         assert_eq!(p1["eventos"].as_array().unwrap().len(), 10);
         assert_eq!(p1["eventos"][0]["texto"], "msg-20");
         assert_eq!(p1["eventos"][9]["texto"], "msg-29");
+
+        // ?antes_de inválido (não-inteiro ou negativo) devolve Erro::Invalido (400 Bad Request) em vez de cair na cauda
+        let mut q_inv = std::collections::HashMap::new();
+        q_inv.insert("antes_de".into(), "abc".into());
+        let err_inv = crate::conversa::eventos_paginados(
+            axum::extract::State(b.clone()),
+            axum::extract::Path(cid),
+            axum::extract::Query(q_inv),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err_inv, crate::db::Erro::Invalido(_)), "esperava Erro::Invalido: {err_inv:?}");
+
+        let mut q_neg = std::collections::HashMap::new();
+        q_neg.insert("antes_de".into(), "-1".into());
+        let err_neg = crate::conversa::eventos_paginados(
+            axum::extract::State(b.clone()),
+            axum::extract::Path(cid),
+            axum::extract::Query(q_neg),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err_neg, crate::db::Erro::Invalido(_)), "esperava Erro::Invalido: {err_neg:?}");
 
         // GET /api/conversas/{id}/texto?evento=12&ferramenta=call-12&campo=saida -> leitura direta por seq
         let mut qt = std::collections::HashMap::new();

@@ -64,6 +64,8 @@ pub struct ResultadoAplicacaoLote {
     pub arquivos_removidos: Vec<String>,
     /// Quantidade de conflitos de arquivo preservados em `.atelier-versoes/` ao aplicar este lote.
     pub arquivos_conflito_salvos: u32,
+    /// Quantidade de ações de reconciliação em disco aplicadas pós-commit (rename, move, dedup, remoção).
+    pub acoes_disco_aplicadas: usize,
     /// Caminhos de backup preservados em `.atelier-versoes/` durante a reconciliação pós-commit:
     /// `(arquivo_uuid, caminho_relativo_original, caminho_backup_relativo)` (M9).
     pub backups_conflito_salvos: Vec<(String, String, String)>,
@@ -771,6 +773,7 @@ where
     //    previamente `MapaSupressaoEco` com precisão (apenas `registrar_remocao` em `caminho_anterior`
     //    de rename ou no caminho de tombstone — nunca no caminho novo de um upsert comum).
     let mut backups_conflito_salvos: Vec<(String, String, String)> = Vec::new();
+    let mut acoes_disco_aplicadas: usize = 0;
     if let Some(dir) = workspace_dir {
         for acao in &acoes_disco_pendentes {
             if let Some(sup) = supressao_eco {
@@ -800,6 +803,7 @@ where
             }
             match crate::sync::arquivos::executar_acao_disco_arquivo_pos_commit(conn, dir, acao) {
                 Ok(Some(backup)) => {
+                    acoes_disco_aplicadas = acoes_disco_aplicadas.saturating_add(1);
                     arquivos_conflito_salvos = arquivos_conflito_salvos.saturating_add(1);
                     conflitos_salvos = conflitos_salvos.saturating_add(1);
                     if let Some(bk_rel) = caminho_relativo_no_workspace(dir, &backup) {
@@ -810,7 +814,9 @@ where
                         ));
                     }
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    acoes_disco_aplicadas = acoes_disco_aplicadas.saturating_add(1);
+                }
                 Err(e) => {
                     eprintln!(
                         "[atelier-sync] aviso: reconciliação de disco pós-commit falhou para '{}' ('{}'): {e}",
@@ -844,6 +850,7 @@ where
         arquivos_remotos_novos: arquivos_pendentes_final,
         arquivos_removidos: arquivos_removidos.into_iter().collect(),
         arquivos_conflito_salvos,
+        acoes_disco_aplicadas,
         backups_conflito_salvos,
     })
 }

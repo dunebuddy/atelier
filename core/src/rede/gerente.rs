@@ -916,6 +916,7 @@ fn deve_emitir_mudou_lote_p1(
         || versao_dominio_depois != versao_dominio_antes;
     let conflito_ou_arquivo = res.conflitos_salvos > 0
         || res.arquivos_conflito_salvos > 0
+        || res.acoes_disco_aplicadas > 0
         || !res.backups_conflito_salvos.is_empty()
         || !res.arquivos_remotos_novos.is_empty()
         || !res.arquivos_removidos.is_empty();
@@ -22296,6 +22297,7 @@ mod testes {
             arquivos_remotos_novos: vec![],
             arquivos_removidos: vec![],
             arquivos_conflito_salvos: 0,
+            acoes_disco_aplicadas: 0,
             backups_conflito_salvos: vec![],
         };
         // Lote apenas de conversa: dominio_versao não mudou, zero conflito e zero arquivo -> não emite "mudou"
@@ -22323,9 +22325,16 @@ mod testes {
         assert!(deve_emitir_mudou_lote_p1(10, 10, &com_arquivo));
         let com_remocao = ResultadoAplicacaoLote {
             arquivos_removidos: vec!["u2".into()],
-            ..base
+            ..base.clone()
         };
         assert!(deve_emitir_mudou_lote_p1(10, 10, &com_remocao));
+
+        // Rename/move/dedup de arquivo em disco sem fila P2 ainda emite "mudou"
+        let com_acao_disco = ResultadoAplicacaoLote {
+            acoes_disco_aplicadas: 1,
+            ..base
+        };
+        assert!(deve_emitir_mudou_lote_p1(10, 10, &com_acao_disco));
     }
 
     #[test]

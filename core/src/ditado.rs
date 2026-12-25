@@ -12,7 +12,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use ort::session::Session;
@@ -734,6 +734,8 @@ static ULTIMO_USO: Mutex<Option<Instant>> = Mutex::new(None);
 static EM_TRANSCRICAO: AtomicUsize = AtomicUsize::new(0);
 /// Garante no máximo uma thread de watchdog ativa por vez.
 static VIGIA_ATIVO: AtomicBool = AtomicBool::new(false);
+/// Sinal para acordar o watchdog imediatamente ao mudar o prazo ou descarregar o modelo.
+static VIGIA_SINAL: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
 /// Prazo de ociosidade definido explicitamente (Some(ZERO) = nunca descarregar; None = env ou padrão de 10 min).
 static PRAZO_CONFIGURADO: Mutex<Option<Duration>> = Mutex::new(None);
 
@@ -765,10 +767,18 @@ fn em_uso(ultimo: Option<Instant>) -> bool {
     ultimo.is_some_and(|t| t.elapsed() < ABANDONADO)
 }
 
+fn acordar_vigia() {
+    let (mu, cv) = &VIGIA_SINAL;
+    let mut g = mu.lock().unwrap_or_else(|e| e.into_inner());
+    *g = g.wrapping_add(1);
+    cv.notify_all();
+}
+
 /// Atualiza o prazo de ociosidade (em segundos) do watchdog no backend. `Some(0)` desliga a descarga automática
 /// (como `ditado.descarregar_min == 0` na UI); `None` volta ao padrão (`ATELIER_DITADO_OCIOSO_SEG` ou 10 min).
 pub fn definir_prazo_ocioso(segundos: Option<u64>) {
     *PRAZO_CONFIGURADO.lock().unwrap() = segundos.map(Duration::from_secs);
+    acordar_vigia();
 }
 
 fn prazo_ocioso() -> Option<Duration> {
@@ -793,14 +803,21 @@ fn registrar_uso() {
 /// Sobe a thread única que descarrega o modelo (`atelier-mcp voz` / Nemotron) se a tela sumir ou suspender timers.
 fn garantir_vigia() {
     if VIGIA_ATIVO.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        acordar_vigia();
         return;
     }
     let r = std::thread::Builder::new().name("atelier-ditado-vigia".into()).spawn(|| {
+        let (mu, cv) = &VIGIA_SINAL;
+        let mut geracao = *mu.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             let intervalo = prazo_ocioso()
                 .map(|p| p.min(VERIFICACAO_VIGIA).max(Duration::from_millis(20)))
                 .unwrap_or(VERIFICACAO_VIGIA);
-            std::thread::sleep(intervalo);
+            {
+                let g = mu.lock().unwrap_or_else(|e| e.into_inner());
+                let (g_pos, _) = cv.wait_timeout_while(g, intervalo, |v| *v == geracao).unwrap_or_else(|e| e.into_inner());
+                geracao = *g_pos;
+            }
             let carregado = CARREGADO.try_lock().map(|g| g.is_some()).unwrap_or(true);
             if !carregado {
                 VIGIA_ATIVO.store(false, Ordering::Release);
@@ -811,11 +828,7 @@ fn garantir_vigia() {
                 }
                 return;
             }
-            let prazo = prazo_ocioso();
-            let ultimo = *ULTIMO_USO.lock().unwrap();
-            if deve_descarregar_ocioso(Instant::now(), ultimo, prazo) {
-                let _ = descarregar();
-            }
+            let _ = descarregar_se_ocioso();
         }
     });
     if r.is_err() {
@@ -910,8 +923,53 @@ pub fn descarregar() -> bool {
     *g = None;
     *ULTIMO_USO.lock().unwrap() = None;
     drop(g);
+    acordar_vigia();
     crate::sistema::devolver_memoria();
     true
+}
+
+/// Descarrega o modelo somente se ele continuar ocioso sob o lock de `CARREGADO`,
+/// fechando a janela TOCTOU entre a verificação do watchdog e a liberação do modelo.
+fn descarregar_se_ocioso() -> bool {
+    if EM_TRANSCRICAO.load(Ordering::Acquire) > 0 {
+        return false;
+    }
+    let mut g = CARREGADO.lock().unwrap();
+    if g.is_none()
+        || EM_TRANSCRICAO.load(Ordering::Acquire) > 0
+        || em_uso(*ULTIMO_AUDIO.lock().unwrap())
+    {
+        return false;
+    }
+    let prazo = prazo_ocioso();
+    let ultimo = *ULTIMO_USO.lock().unwrap();
+    if !deve_descarregar_ocioso(Instant::now(), ultimo, prazo) {
+        return false;
+    }
+    *g = None;
+    *ULTIMO_USO.lock().unwrap() = None;
+    drop(g);
+    acordar_vigia();
+    crate::sistema::devolver_memoria();
+    true
+}
+
+/// Converte `descarregar_min` (em minutos, conforme `ditado.descarregar_min` da UI) para o prazo
+/// do watchdog em segundos: `0` → `Some(0)` (nunca), `N > 0` → `Some(N * 60)`, negativo (`-1`,
+/// "logo depois de cada ditado") → fallback curto de 5 s caso a UI suspenda.
+fn aplicar_descarregar_min(descarregar_min: Option<i64>) {
+    let Some(min) = descarregar_min else { return };
+    let seg = if min == 0 {
+        0
+    } else if min > 0 {
+        (min as u64).saturating_mul(60)
+    } else {
+        5
+    };
+    definir_prazo_ocioso(Some(seg));
+    if CARREGADO.try_lock().map(|g| g.is_some()).unwrap_or(false) {
+        garantir_vigia();
+    }
 }
 
 // ---------- API ----------
@@ -969,12 +1027,36 @@ pub async fn api_apagar(Query(q): Query<std::collections::HashMap<String, String
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
-/// `POST /api/ditado/nativo/inicio?repo=&arquivo=&idioma=&onde=gpu|cpu&recarregar=1`: onde o modelo ficou.
-pub async fn api_inicio(Query(q): Query<std::collections::HashMap<String, String>>) -> R {
+#[derive(Deserialize)]
+pub struct PedidoPrazo {
+    pub descarregar_min: Option<i64>,
+}
+
+/// `POST /api/ditado/nativo/prazo`: atualiza o prazo de ociosidade do watchdog (em minutos),
+/// mesmo quando o modelo já está carregado na memória.
+pub async fn api_prazo(Json(p): Json<PedidoPrazo>) -> R {
+    aplicar_descarregar_min(p.descarregar_min);
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+/// `POST /api/ditado/nativo/inicio?repo=&arquivo=&idioma=&onde=gpu|cpu&recarregar=1&descarregar_min=`: onde o modelo ficou.
+pub async fn api_inicio(
+    Query(q): Query<std::collections::HashMap<String, String>>,
+    corpo: axum::body::Bytes,
+) -> R {
     let modelo = modelo_de(&q)?;
     let idioma = q.get("idioma").cloned().unwrap_or_else(|| "auto".into());
     let recarregar = q.get("recarregar").is_some_and(|v| v == "1");
     let na_placa = q.get("onde").is_none_or(|v| v != "cpu");
+    let descarregar_min = q
+        .get("descarregar_min")
+        .and_then(|v| v.parse::<i64>().ok())
+        .or_else(|| {
+            (!corpo.is_empty())
+                .then(|| serde_json::from_slice::<PedidoPrazo>(&corpo).ok().and_then(|p| p.descarregar_min))
+                .flatten()
+        });
+    aplicar_descarregar_min(descarregar_min);
     Ok(Json(bloqueando(move || comecar(&modelo, &idioma, na_placa, recarregar)).await?))
 }
 
@@ -1068,5 +1150,39 @@ mod testes {
             Instant::now().checked_sub(Duration::from_secs(601)),
             None,
         ));
+    }
+
+    #[test]
+    fn descarregar_se_ocioso_revalida_sob_lock_e_respeita_descarregar_min() {
+        let _seq = TESTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let descarregado = Arc::new(AtomicBool::new(false));
+        *ULTIMO_AUDIO.lock().unwrap() = None;
+        *CARREGADO.lock().unwrap() = Some(Carregado {
+            modelo: Modelo { repo: "teste/toctou".into(), arquivo: Some("m.gguf".into()) },
+            na_placa: false,
+            motor: Motor::Simulado(TestMotor(descarregado.clone())),
+        });
+
+        // 0 min = nunca descarregar
+        aplicar_descarregar_min(Some(0));
+        assert_eq!(prazo_ocioso(), None);
+        *ULTIMO_USO.lock().unwrap() = Instant::now().checked_sub(Duration::from_secs(3600));
+        assert!(!descarregar_se_ocioso(), "prazo 0 não deve descarregar");
+        assert!(!descarregado.load(Ordering::Acquire));
+
+        // 5 min = 300 s; se ULTIMO_USO foi renovado logo antes do lock, não descarrega
+        aplicar_descarregar_min(Some(5));
+        assert_eq!(prazo_ocioso(), Some(Duration::from_secs(300)));
+        registrar_uso();
+        assert!(!descarregar_se_ocioso(), "uso recente revalidado sob lock não deve descarregar");
+        assert!(!descarregado.load(Ordering::Acquire));
+
+        // Com ULTIMO_USO expirado, descarrega atomicamente
+        *ULTIMO_USO.lock().unwrap() = Instant::now().checked_sub(Duration::from_secs(301));
+        assert!(descarregar_se_ocioso(), "ocioso expirado deve descarregar");
+        assert!(descarregado.load(Ordering::Acquire));
+        assert!(CARREGADO.lock().unwrap().is_none());
+
+        definir_prazo_ocioso(None);
     }
 }

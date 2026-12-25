@@ -430,6 +430,19 @@ impl Quadro {
         f["total_eventos"] = json!(total);
         f
     }
+
+    /// Monta a foto `op: "tudo"` com o histórico completo (`primeiro_seq: 0`, `tem_mais: false`)
+    /// para assinantes remotos (`saida_remota`), garantindo que `enxugar_foto_para_companion`
+    /// enxergue perguntas abertas antigas fora da janela de cauda do Desktop.
+    fn foto_completa(&self) -> Value {
+        let mut f = self.resumo();
+        f["op"] = json!("tudo");
+        f["eventos"] = json!(self.eventos);
+        f["primeiro_seq"] = json!(0usize);
+        f["tem_mais"] = json!(false);
+        f["total_eventos"] = json!(self.eventos.len());
+        f
+    }
 }
 
 /// Quanto o agente espera, com a aba fechada, antes de sair: recarregar a tela, a conexão oscilar ou a aba ir para outra
@@ -1535,7 +1548,7 @@ impl Ator {
                 &nova_linha.estado["equipe_ignorada"],
             );
 
-            let foto = self.q(|q| {
+            self.q(|q| {
                 q.linha = nova_linha;
                 q.eventos = novos_eventos;
                 q.equipe = equipe;
@@ -1543,9 +1556,8 @@ impl Ator {
                 q.trabalhando = false;
                 q.iniciando = false;
                 q.sugestao = None;
-                q.foto_desktop()
+                self.mandar_foto_em(q);
             });
-            self.mandar(foto);
             return;
         }
 
@@ -1589,7 +1601,7 @@ impl Ator {
         let perm_keys: HashSet<usize> = self.permissoes.keys().copied().collect();
         let form_keys: HashSet<usize> = self.formularios.keys().copied().collect();
 
-        let foto = self.q(|q| {
+        self.q(|q| {
             let total = eventos_db.len().max(q.eventos.len());
             let mut mesclados = Vec::with_capacity(total);
             for i in 0..total {
@@ -1619,9 +1631,8 @@ impl Ator {
                 &q.equipe,
                 &q.linha.estado["equipe_ignorada"],
             );
-            q.foto_desktop()
+            self.mandar_foto_em(q);
         });
-        self.mandar(foto);
     }
 
     /// Drena ou força parada deste ator e faz flush final + encerramento de agente (usado tanto em
@@ -1881,6 +1892,19 @@ impl Ator {
         self.viva.difundir(v);
     }
 
+    /// Envia `op: "tudo"` separando os dois canais: o WS Desktop recebe a cauda paginada
+    /// (`foto_desktop`), enquanto `saida_remota` (quando há assinantes) recebe a foto completa
+    /// (`primeiro_seq: 0, tem_mais: false`) para que `enxugar_foto_para_companion` preserve
+    /// perguntas abertas antigas fora da janela de cauda.
+    fn mandar_foto_em(&self, q: &Quadro) {
+        if self.viva.saida.receiver_count() > 0 {
+            let _ = self.viva.saida.send(q.foto_desktop().to_string());
+        }
+        if let Some(remoto) = self.viva.saida_remota_ativa() {
+            let _ = remoto.send(q.foto_completa().to_string());
+        }
+    }
+
     fn meta(&mut self) {
         let r = self.q(|q| q.resumo());
         let mut v = r;
@@ -2099,9 +2123,8 @@ impl Ator {
                 a.retain(|x| x["evento"].as_u64().is_none_or(|e| (e as usize) < desde));
             }
         });
-        // a tela recebe a conversa de novo (paginada se for grande)
-        let f = self.q(|q| q.foto_desktop());
-        self.mandar(f);
+        // a tela desktop recebe a cauda paginada e assinantes remotos recebem a foto completa
+        self.q(|q| self.mandar_foto_em(q));
     }
 
     fn desfazer(&mut self, evento: Option<usize>, caminho: Option<String>) {
@@ -4285,7 +4308,13 @@ pub async fn eventos_paginados(
     Query(q): Query<HashMap<String, String>>,
 ) -> R {
     let banc = workspace_de(&b)?.caminho;
-    let antes_de = q.get("antes_de").and_then(|s| s.parse::<i64>().ok());
+    let antes_de = match q.get("antes_de") {
+        None => None,
+        Some(s) => match s.parse::<i64>() {
+            Ok(v) if v >= 0 => Some(v),
+            _ => return Err(Erro::Invalido(format!("antes_de inválido: {s}"))),
+        },
+    };
     let limite = q
         .get("limite")
         .and_then(|s| s.parse::<usize>().ok())
@@ -6478,6 +6507,52 @@ mod testes_paginacao_e_ciclo_de_vida {
             msgs.iter().any(|m| m["op"] == "anexa" && m["i"] == 150 && m["trecho"] == "trecho"),
             "esperava op=anexa no seq absoluto 150: {msgs:?}"
         );
+
+        drop(ator);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn foto_tudo_ao_vivo_envia_cauda_no_desktop_e_preserva_pergunta_antiga_no_companion() {
+        let (dir, ator, _rx, _cid) = preparar_ator_em_disco(150);
+        // Coloca uma pergunta aberta antiga no seq = 2 (fora da cauda desktop de 120 eventos: 30..149)
+        ator.q(|q| {
+            q.eventos[2] = json!({
+                "tipo": "pergunta",
+                "texto": "Aprova o plano?",
+                "opcoes": ["Sim", "Não"],
+                "hora": "2026-12-25T10:00:00Z",
+            });
+        });
+
+        let mut sub_desktop = ator.viva.saida.subscribe();
+        let (_guard, mut sub_remoto, _foto_ini, _gen) = ator.viva.assinar_remota();
+
+        // Emite `op: "tudo"` ao vivo (mesmo caminho usado por `SyncAplicado` e `cortar`)
+        ator.q(|q| ator.mandar_foto_em(q));
+
+        let msg_desktop: Value = serde_json::from_str(&sub_desktop.try_recv().unwrap()).unwrap();
+        assert_eq!(msg_desktop["op"], "tudo");
+        assert_eq!(msg_desktop["primeiro_seq"], 30);
+        assert_eq!(msg_desktop["tem_mais"], true);
+        assert_eq!(msg_desktop["eventos"].as_array().unwrap().len(), 120);
+
+        let mut msg_remoto: Value = serde_json::from_str(&sub_remoto.try_recv().unwrap()).unwrap();
+        assert_eq!(msg_remoto["op"], "tudo");
+        assert_eq!(msg_remoto["primeiro_seq"], 0);
+        assert_eq!(msg_remoto["tem_mais"], false);
+        assert_eq!(msg_remoto["eventos"].as_array().unwrap().len(), 150);
+        assert_eq!(msg_remoto["eventos"][2]["tipo"], "pergunta");
+
+        #[cfg(feature = "rede")]
+        {
+            crate::rede::companion_rpc::enxugar_foto_para_companion(&mut msg_remoto);
+            let evs_comp = msg_remoto["eventos"].as_array().unwrap();
+            assert!(
+                evs_comp.iter().any(|e| e["tipo"] == "pergunta" && e["seq"] == 2 && e["texto"] == "Aprova o plano?"),
+                "pergunta aberta antiga (seq=2) deve chegar no Companion após enxugar_foto_para_companion: {evs_comp:?}"
+            );
+        }
 
         drop(ator);
         let _ = std::fs::remove_dir_all(&dir);

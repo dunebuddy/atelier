@@ -122,8 +122,17 @@ const BlocoTextoMd = memo(function BlocoTextoMd({ texto, emStreaming }: { texto:
 export const Texto = memo(function Texto({ texto, className = "", emAndamento = false }: { texto: string; className?: string; emAndamento?: boolean }) {
   // enquanto o agente escreve, o desenho fica atrás do texto em vez de travar a tela;
   // blocos já fechados ficam memoizados e só o último bloco em andamento é re-parseado.
+  // Quando estabilizada (`emAndamento === false`), renderiza com um único `<ReactMarkdown>` para
+  // preservar 100% de referências `[texto][ref]`, notas de rodapé GFM `[^1]`, listas soltas e fences aninhadas.
   const t = useDeferredValue(texto);
-  const blocos = useMemo(() => particionarMarkdown(t), [t]);
+  const blocos = useMemo(() => (emAndamento ? particionarMarkdown(t) : null), [emAndamento, t]);
+  if (!emAndamento || !blocos) {
+    return (
+      <div className={`nc-texto ${className}`}>
+        <BlocoTextoMd texto={texto} emStreaming={false} />
+      </div>
+    );
+  }
   return (
     <div className={`nc-texto ${className}`}>
       {blocos.map((b, idx) => {

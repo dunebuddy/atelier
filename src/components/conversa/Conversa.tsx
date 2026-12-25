@@ -560,32 +560,30 @@ function useConversa(id: number, visivel: boolean) {
     }
 
     const vivos = streamStore.consumirTodos();
-    setEventos((l) => {
-      const baseAtual = baseSeqRef.current;
-      const n = l.slice();
-      for (const [seq, delta] of vivos) {
-        const idx = seqParaLocal(seq, baseAtual);
-        if (idx < 0 || idx >= n.length) continue;
-        if (lote.get(seq)?.ev) continue;
-        const base = n[idx];
-        if (!base) continue;
-        n[idx] = { ...base, texto: (base.texto ?? "") + delta.texto, fim: delta.fim ?? base.fim };
-      }
-      const chaves = [...lote.keys()].sort((a, b) => a - b);
-      for (const seq of chaves) {
-        const idx = seqParaLocal(seq, baseAtual);
-        if (idx < 0 || idx > n.length) continue;
-        const { ev, trechos, fim } = lote.get(seq)!;
-        const base = ev ?? n[idx];
-        if (!base) continue;
-        n[idx] = trechos.length
-          ? { ...base, texto: (base.texto ?? "") + trechos.join(""), fim: fim ?? base.fim }
-          : base;
-      }
-      eventosAtualRef.current = n;
-      eventosLenRef.current = n.length;
-      return n;
-    });
+    const baseAtual = baseSeqRef.current;
+    const n = eventosAtualRef.current.slice();
+    for (const [seq, delta] of vivos) {
+      const idx = seqParaLocal(seq, baseAtual);
+      if (idx < 0 || idx >= n.length) continue;
+      if (lote.get(seq)?.ev) continue;
+      const base = n[idx];
+      if (!base) continue;
+      n[idx] = { ...base, texto: (base.texto ?? "") + delta.texto, fim: delta.fim ?? base.fim };
+    }
+    const chaves = [...lote.keys()].sort((a, b) => a - b);
+    for (const seq of chaves) {
+      const idx = seqParaLocal(seq, baseAtual);
+      if (idx < 0 || idx > n.length) continue;
+      const { ev, trechos, fim } = lote.get(seq)!;
+      const base = ev ?? n[idx];
+      if (!base) continue;
+      n[idx] = trechos.length
+        ? { ...base, texto: (base.texto ?? "") + trechos.join(""), fim: fim ?? base.fim }
+        : base;
+    }
+    eventosAtualRef.current = n;
+    eventosLenRef.current = n.length;
+    setEventos(n);
   }, [cancelarFlush, streamStore]);
 
   const agendarFlush = useCallback(() => {
@@ -825,15 +823,19 @@ function useConversa(id: number, visivel: boolean) {
             break;
           }
           if (seq < baseSeqRef.current) break;
-          setEventos((l) => {
-            const idx = seqParaLocal(seq, baseSeqRef.current);
-            if (idx < 0 || idx > l.length) return l;
-            const n = l.slice();
-            n[idx] = ev;
-            eventosAtualRef.current = n;
-            eventosLenRef.current = n.length;
-            return n;
-          });
+          const idx = seqParaLocal(seq, baseSeqRef.current);
+          const n = eventosAtualRef.current.slice();
+          if (idx < 0 || idx > n.length) {
+            aoPrecisarRecarregar?.();
+            break;
+          }
+          n[idx] = ev;
+          eventosAtualRef.current = n;
+          eventosLenRef.current = n.length;
+          if (seq === fimAtual) {
+            setTotalEventosServidor((t) => Math.max(t, fimAtual + 1));
+          }
+          setEventos(n);
         }
         break;
       }
@@ -926,6 +928,8 @@ function useConversa(id: number, visivel: boolean) {
       if (geracaoFotoRef.current !== geracaoInicio) {
         return { adicionados: 0, baseSeq: baseSeqRef.current, temMais: temMaisServidorRef.current };
       }
+      // Drena pendentes e streamStore antes do prepend para não sobrescrever eventos recentes nem regredir `eventosLenRef`
+      flushEventos(true);
       const aplicado = aplicarPaginaAnterior(
         eventosAtualRef.current,
         baseSeqRef.current,
@@ -959,7 +963,7 @@ function useConversa(id: number, visivel: boolean) {
       carregandoAnterioresRef.current = false;
       setCarregandoAnteriores(false);
     }
-  }, [id]);
+  }, [id, flushEventos]);
 
   const carregarAteSeq = useCallback(async (seqAlvo: number): Promise<boolean> => {
     const MAX_PAGINAS = 50;
@@ -1316,7 +1320,7 @@ interface MetaImagem { caminho: string; evento?: number; autor?: string; hora?: 
 /** Todas as imagens da conversa, na ordem (o visualizador passa por elas com ← →). */
 const ImagensDaConversa = createContext<MetaImagem[]>([]);
 
-function imagensDe(eventos: Ev[]): MetaImagem[] {
+function imagensDe(eventos: Ev[], baseSeq = 0): MetaImagem[] {
   const vistas = new Set<string>();
   const l: MetaImagem[] = [];
   const por = (caminho: string, evento: number, autor?: string, hora?: string) => {
@@ -1325,8 +1329,9 @@ function imagensDe(eventos: Ev[]): MetaImagem[] {
     l.push({ caminho, evento, autor, hora });
   };
   eventos.forEach((e, i) => {
-    if (e?.tipo === "imagem" && e.caminho) por(e.caminho, i, e.agente, e.hora);
-    for (const c of e?.imagens ?? []) por(c, i, e.agente, e.hora);
+    const seq = localParaSeq(i, baseSeq);
+    if (e?.tipo === "imagem" && e.caminho) por(e.caminho, seq, e.agente, e.hora);
+    for (const c of e?.imagens ?? []) por(c, seq, e.agente, e.hora);
   });
   return l;
 }
@@ -4717,7 +4722,7 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
     return false;
   }, [baseSeqRef, carregarAteSeq, garantirEventoVisivel, setColado, temMaisServidorRef]);
   const acoesReferencia = useMemo(() => ({ adicionar: adicionarReferencia, irPara: irParaReferencia }), [adicionarReferencia, irParaReferencia]);
-  const imagens = useMemo(() => imagensDe(eventos), [eventos]);
+  const imagens = useMemo(() => imagensDe(eventos, baseSeq), [eventos, baseSeq]);
   // o que espera por você: o indicador do cabeçalho leva de uma a outra
   const [fechadas, setFechadas] = useGuardada("lateral.fechadas");
   const nav = usePendencias(meta?.pendencias ?? SEM_PENDENCIAS, janela, (p) => {
@@ -4920,7 +4925,7 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
     </>,
   });
   // a imagem que voltou a aparecer no ciclo atual é dele
-  const caminhosAgora = new Set((ciclo.temLista ? imagensDe(eventos.slice(Math.max(0, seqParaLocal(ciclo.inicio, baseSeq)))) : imagens).map((m) => m.caminho));
+  const caminhosAgora = new Set((ciclo.temLista ? imagens.filter((m) => (m.evento ?? 0) >= ciclo.inicio) : imagens).map((m) => m.caminho));
   const imagensAgora = ciclo.temLista ? imagens.filter((m) => caminhosAgora.has(m.caminho)) : imagens;
   const imagensAntes = imagens.filter((m) => !caminhosAgora.has(m.caminho));
   if (imagens.length) secoes.push({

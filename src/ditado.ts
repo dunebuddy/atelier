@@ -144,6 +144,7 @@ let relogio: number | undefined;
 export const minutosParaDescarregar = (): number => ler("ditado.descarregar_min", 10);
 export function mudarMinutos(n: number) {
   guardar("ditado.descarregar_min", n);
+  void apiNativo("POST", "/prazo", JSON.stringify({ descarregar_min: n }), 5_000).catch(() => {});
   usado();
 }
 export const estadoDitado = () => estado;
@@ -192,7 +193,8 @@ async function apiNativo<T>(metodo: string, caminho: string, corpo?: BodyInit, m
   const timer = ms > 0 ? window.setTimeout(() => ctl.abort(), ms) : 0;
   let r: Response;
   try {
-    r = await fetch(`${BASE}/ditado/nativo${caminho}`, { method: metodo, body: corpo, signal: ctl.signal });
+    const headers = typeof corpo === "string" ? { "Content-Type": "application/json" } : undefined;
+    r = await fetch(`${BASE}/ditado/nativo${caminho}`, { method: metodo, headers, body: corpo, signal: ctl.signal });
   } catch (e) {
     if (ctl.signal.aborted) throw new Error(`o motor de voz não respondeu em ${Math.round(ms / 1000)} s`);
     throw e;
@@ -413,7 +415,13 @@ export function ditarStreaming({ aoTexto, aoRecuperar, aoDesistir }: {
   };
   const comecar = async (recarregar: boolean) => {
     if (nativo(m)) {
-      anotarMotor(await apiNativo<MotorNativo>("POST", `/inicio?${repoQ(m)}&idioma=auto&onde=${onde}${recarregar ? "&recarregar=1" : ""}`, undefined, 45_000));
+      const min = minutosParaDescarregar();
+      anotarMotor(await apiNativo<MotorNativo>(
+        "POST",
+        `/inicio?${repoQ(m)}&idioma=auto&onde=${onde}${recarregar ? "&recarregar=1" : ""}&descarregar_min=${encodeURIComponent(String(min))}`,
+        undefined,
+        45_000,
+      ));
     } else {
       if (recarregar) encerrarWorker("recarregando o ditado");
       const r = await pedir<{ dispositivo: Dispositivo }>({ t: "stream_inicio", modelo: m, dispositivo: onde });

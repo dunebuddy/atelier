@@ -1400,10 +1400,45 @@ pub fn listar(conn: &Connection, item: Option<i64>, arvore: bool, arquivadas: bo
         Some(v) => format!("WHERE c.item_id IN ({})", v.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",")),
         None => "WHERE 1".into(),
     };
-    let arq = if arquivadas { " AND c.pai_id IS NULL" } else { " AND c.pai_id IS NULL AND c.arquivada = 0" };
+    let arq = if arquivadas {
+        " AND c.pai_id IS NULL"
+    } else {
+        " AND c.pai_id IS NULL AND c.arquivada = 0 AND c.aposentada_em IS NULL"
+    };
     let mut st = conn.prepare(&format!("{} LIMIT 300", consulta_listagem(&format!("{filtro}{arq}"))))?;
     let v = st.query_map([], json_da_listagem)?.filter_map(|x| x.ok()).collect();
     Ok(v)
+}
+
+/// Metadados detalhados de uma única conversa (inclui arquivadas e aposentadas), no formato da listagem + `estado`.
+pub fn detalhe(conn: &Connection, id: i64) -> Res<Value> {
+    let mut st = conn.prepare(&consulta_listagem("WHERE c.id = ?1"))?;
+    let mut j = st
+        .query_row([id], |r| {
+            let l = da_linha(r)?;
+            let mut j = l.json();
+            j["documento"] = json!({
+                "id": l.item_id,
+                "codigo": r.get::<_, Option<String>>(22)?,
+                "titulo": r.get::<_, Option<String>>(23)?,
+            });
+            j["mensagens"] = json!(r.get::<_, i64>(24)?);
+            j["pendencias"] = json!(r.get::<_, i64>(25)?);
+            j["estado"] = l.estado.clone();
+            j["pasta"] = json!(l.cwd);
+            j["criado_em"] = json!(l.criada_em);
+            j["atualizado_em"] = json!(l.atualizada_em);
+            if let Some(modelo) = l.estado.get("escolhas").and_then(|e| e.get("model")).cloned() {
+                j["modelo"] = modelo;
+            }
+            Ok(j)
+        })
+        .optional()?
+        .ok_or_else(|| Erro::NaoEncontrado(format!("conversa {id}")))?;
+    if j.get("modelo").is_none() {
+        j["modelo"] = Value::Null;
+    }
+    Ok(j)
 }
 
 /// Escapa `%`, `_` e `\` para um `LIKE ... ESCAPE '\'`.
@@ -1430,7 +1465,8 @@ pub fn listar_pagina(
     deslocamento: usize,
 ) -> Res<Vec<Value>> {
     let mut filtro = String::from(
-        "WHERE c.pai_id IS NULL AND c.arquivada = 0 AND c.uuid IS NOT NULL AND c.uuid <> '' \
+        "WHERE c.pai_id IS NULL AND c.arquivada = 0 AND c.aposentada_em IS NULL \
+         AND c.uuid IS NOT NULL AND c.uuid <> '' \
          AND (trim(c.mandatario_device_id) = '' OR c.mandatario_device_id IS NULL OR trim(c.mandatario_device_id) = ?1)",
     );
     let mut parametros: Vec<String> = vec![dev_local.trim().to_string()];

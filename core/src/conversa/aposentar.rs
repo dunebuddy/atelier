@@ -547,6 +547,7 @@ fn aplicar_descarte_saidas(eventos: &mut [EventoExportado]) {
 
 fn validar_precondicoes(
     conn: &Connection,
+    workspace: &Path,
     id: i64,
     em_uso_em_vivas: bool,
 ) -> Res<(MetadadosConversa, Vec<MetadadosConversa>)> {
@@ -572,6 +573,23 @@ fn validar_precondicoes(
             continue;
         }
         filhas.push(ler_metadados_conversa(conn, *cid)?);
+    }
+
+    // Exige custódia local do Bastão quando a conversa já possui mandatário remoto definido
+    // (workspaces locais sem rede / mandatario_device_id vazio nunca são bloqueados).
+    let local_dev = db::contexto_sync(conn)
+        .map(|(d, _)| d.device_id)
+        .unwrap_or_default();
+    let eh_mandatario_local = |mand: &str| {
+        let m = mand.trim();
+        m.is_empty() || m == local_dev.trim()
+    };
+    if !eh_mandatario_local(&raiz.mandatario_device_id)
+        || filhas.iter().any(|f| !eh_mandatario_local(&f.mandatario_device_id))
+    {
+        return Err(erro(
+            "esta conversa está sob o controle de outro computador; assuma o controle aqui ou aposente no computador que está com o controle da conversa",
+        ));
     }
 
     if raiz.mandatario_turno_ativo == "executando"
@@ -601,6 +619,36 @@ fn validar_precondicoes(
         return Err(erro(
             "há subtarefas em andamento ou na fila nesta conversa; aguarde concluírem ou encerre antes de aposentar",
         ));
+    }
+
+    // Verifica se há anexos sob `conversas/<uuid>/` no manifesto `sync_arquivos` ainda não hidratados no disco local.
+    let uuids_arvore: Vec<&str> = std::iter::once(raiz.uuid.as_str())
+        .chain(filhas.iter().map(|f| f.uuid.as_str()))
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .collect();
+    for u in uuids_arvore {
+        let prefixo = format!("conversas/{u}");
+        if let Ok(ativos) = crate::sync::arquivos::listar_ativos_sob_prefixo(conn, &prefixo) {
+            let pendentes: Vec<String> = ativos
+                .into_iter()
+                .filter(|a| {
+                    let rel = a
+                        .caminho_local_efetivo
+                        .as_deref()
+                        .unwrap_or(&a.caminho_relativo);
+                    a.estado_local != "local" || !workspace.join(rel).exists()
+                })
+                .map(|a| a.caminho_relativo)
+                .collect();
+            if !pendentes.is_empty() {
+                return Err(erro(format!(
+                    "há {} anexo(s) desta conversa ainda não sincronizados no disco local (ex.: {}); aguarde a sincronização/download dos anexos antes de aposentar",
+                    pendentes.len(),
+                    pendentes[0],
+                )));
+            }
+        }
     }
 
     Ok((raiz, filhas))
@@ -793,6 +841,14 @@ pub fn renderizar_markdown(titulo: &str, agente: &str, criada_em: &str, eventos:
                 let de = agentes::nome(e["de"].as_str().unwrap_or(""));
                 let para = agentes::nome(e["para"].as_str().unwrap_or(""));
                 s.push_str(&format!("\n---\n*Conversa transferida de {de} para {para}.*\n---\n"));
+            }
+            "assunto" if e["desfeito"] != true => {
+                let nome = e["nome"].as_str().unwrap_or("").trim();
+                if nome.is_empty() {
+                    s.push_str("\n---\n\n## Novo assunto\n\n");
+                } else {
+                    s.push_str(&format!("\n---\n\n## Assunto: {nome}\n\n"));
+                }
             }
             "retorno" => {
                 for t in e["tarefas"].as_array().into_iter().flatten() {
@@ -1123,7 +1179,7 @@ pub fn analisar_conversa_com_estado(
     id: i64,
     em_uso_em_vivas: bool,
 ) -> Res<AnaliseAposentarConversa> {
-    let (raiz, filhas) = validar_precondicoes(conn, id, em_uso_em_vivas)?;
+    let (raiz, filhas) = validar_precondicoes(conn, workspace, id, em_uso_em_vivas)?;
 
     let (evs_raiz, mut bytes_banco, mut bytes_saidas) = ler_eventos_brutos(conn, raiz.id)?;
     let mut total_eventos = evs_raiz.len();
@@ -1193,7 +1249,7 @@ fn aposentar_conversa_interno(
     em_uso_em_vivas: bool,
     gancho_pos_escrita: Option<&dyn Fn(&Path) -> std::io::Result<()>>,
 ) -> Res<ResultadoAposentarConversa> {
-    let (mut raiz, mut filhas) = validar_precondicoes(conn, id, em_uso_em_vivas)?;
+    let (mut raiz, mut filhas) = validar_precondicoes(conn, workspace, id, em_uso_em_vivas)?;
 
     // Garante UUID persistido para raiz e filhas antes de empacotar e sincronizar
     if raiz.uuid.trim().is_empty() {
@@ -1650,34 +1706,75 @@ pub fn restaurar_conversa(
 
     let tx_res: Res<()> = (|| {
         let sp = SavepointGuard::iniciar(conn)?;
+        let ws_sync = workspace_dir.as_deref().or(Some(workspace));
 
-        let inserir_eventos = |cid: i64, evs: &[EventoExportado]| -> Res<()> {
+        let inserir_e_sincronizar_eventos = |cid: i64, evs: &[EventoExportado]| -> Res<()> {
             for ev in evs {
                 let dados_str = ev.dados.to_string();
                 let autor_str = ev.autor_json.to_string();
+                let evento_uuid = ev
+                    .evento_uuid
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+                let hlc_ant_ev: Option<String> = conn
+                    .query_row(
+                        "SELECT hlc FROM conversa_eventos WHERE conversa_id = ?1 AND seq = ?2",
+                        params![cid, ev.seq],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let nova_revisao = ev.revisao.saturating_add(1).max(1);
                 conn.execute(
-                    "INSERT OR IGNORE INTO conversa_eventos \
+                    "INSERT INTO conversa_eventos \
                      (conversa_id, seq, tipo, dados, hora, evento_uuid, mandatario_geracao, revisao, hlc, autor_json) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
+                     ON CONFLICT(conversa_id, seq) DO UPDATE SET \
+                         tipo = excluded.tipo, \
+                         dados = excluded.dados, \
+                         hora = excluded.hora, \
+                         evento_uuid = CASE WHEN conversa_eventos.evento_uuid IS NULL OR conversa_eventos.evento_uuid = '' \
+                                            THEN excluded.evento_uuid ELSE conversa_eventos.evento_uuid END, \
+                         mandatario_geracao = excluded.mandatario_geracao, \
+                         revisao = MAX(conversa_eventos.revisao, excluded.revisao) + 1, \
+                         hlc = excluded.hlc, \
+                         autor_json = excluded.autor_json",
                     params![
                         cid,
                         ev.seq,
                         ev.tipo,
                         dados_str,
                         ev.hora,
-                        ev.evento_uuid,
+                        evento_uuid,
                         ev.mandatario_geracao,
-                        ev.revisao,
+                        nova_revisao,
                         ev.hlc,
                         autor_str,
                     ],
+                )?;
+                let hlc_ev_prev = hlc_ant_ev
+                    .as_deref()
+                    .or(Some(ev.hlc.as_str()))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let dev_ev_prev = hlc_ev_prev.map(device_de_hlc).filter(|s| !s.is_empty());
+                sync_log::registrar_upsert(
+                    conn,
+                    "conversa_eventos",
+                    ChaveLocal::Par(cid, ev.seq),
+                    hlc_ev_prev,
+                    dev_ev_prev,
+                    &device,
+                    &autor,
+                    ws_sync,
                 )?;
             }
             Ok(())
         };
 
-        // Restaura eventos da conversa raiz
-        inserir_eventos(raiz.id, &eventos)?;
+        // 1. Primeiro atualiza e emite `sync_ops` de `conversas` da raiz (limpando `aposentada_em` antes dos eventos)
         let hlc_ant_raiz: Option<String> = conn
             .query_row("SELECT hlc FROM conversas WHERE id = ?1", [raiz.id], |r| r.get(0))
             .optional()?;
@@ -1698,12 +1795,13 @@ pub fn restaurar_conversa(
             dev_prev,
             &device,
             &autor,
-            workspace_dir.as_deref().or(Some(workspace)),
+            ws_sync,
         )?;
 
-        // Restaura eventuais conversas filhas
+        // 2. Garante e emite `sync_ops` de `conversas` de todas as filhas antes de re-emitir os eventos
         let mut uuid_para_id: BTreeMap<String, i64> = BTreeMap::new();
         uuid_para_id.insert(manifesto.conversa_uuid.clone(), raiz.id);
+        let mut filhas_restauradas: Vec<(i64, &[EventoExportado])> = Vec::with_capacity(filhas.len());
 
         for f in &filhas {
             total_eventos += f.eventos.len();
@@ -1719,7 +1817,6 @@ pub fn restaurar_conversa(
                          WHERE id = ?2",
                         params![agora, fid],
                     )?;
-                    inserir_eventos(fid, &f.eventos)?;
                     let hlc_p = hlc_ant_f.as_deref().filter(|s| !s.trim().is_empty());
                     let dev_p = hlc_p.map(device_de_hlc).filter(|s| !s.is_empty());
                     sync_log::registrar_upsert(
@@ -1730,7 +1827,7 @@ pub fn restaurar_conversa(
                         dev_p,
                         &device,
                         &autor,
-                        workspace_dir.as_deref().or(Some(workspace)),
+                        ws_sync,
                     )?;
                     fid
                 }
@@ -1761,7 +1858,6 @@ pub fn restaurar_conversa(
                         ],
                     )?;
                     let fid = conn.last_insert_rowid();
-                    inserir_eventos(fid, &f.eventos)?;
                     sync_log::registrar_upsert(
                         conn,
                         "conversas",
@@ -1770,12 +1866,19 @@ pub fn restaurar_conversa(
                         None,
                         &device,
                         &autor,
-                        workspace_dir.as_deref().or(Some(workspace)),
+                        ws_sync,
                     )?;
                     fid
                 }
             };
             uuid_para_id.insert(f.uuid.clone(), filha_id);
+            filhas_restauradas.push((filha_id, &f.eventos));
+        }
+
+        // 3. Re-insere e re-emite `sync_ops` para todos os `conversa_eventos` da raiz e das filhas
+        inserir_e_sincronizar_eventos(raiz.id, &eventos)?;
+        for (fid, evs_f) in filhas_restauradas {
+            inserir_e_sincronizar_eventos(fid, evs_f)?;
         }
 
         sp.commit()?;
@@ -2021,9 +2124,20 @@ mod testes {
         assert_eq!(rest.arquivos, 2);
         assert!(!ws.join(&res.zip).exists(), "zip deve ser removido após restauração");
 
-        // Eventos restaurados são 100% idênticos aos originais
+        // Eventos restaurados preservam todo o conteúdo e avançam `revisao` + `hlc` para re-sincronizar em P2P
         let (eventos_depois, _, _) = ler_eventos_brutos(&conn, cid).unwrap();
-        assert_eq!(eventos_depois, eventos_antes);
+        assert_eq!(eventos_depois.len(), eventos_antes.len());
+        for (antes, depois) in eventos_antes.iter().zip(eventos_depois.iter()) {
+            assert_eq!(depois.seq, antes.seq);
+            assert_eq!(depois.evento_uuid, antes.evento_uuid);
+            assert_eq!(depois.tipo, antes.tipo);
+            assert_eq!(depois.dados, antes.dados);
+            assert_eq!(depois.hora, antes.hora);
+            assert_eq!(depois.mandatario_geracao, antes.mandatario_geracao);
+            assert_eq!(depois.autor_json, antes.autor_json);
+            assert_eq!(depois.revisao, antes.revisao + 1);
+            assert!(depois.hlc > antes.hlc, "hlc deveria avançar na restauração: {} <= {}", depois.hlc, antes.hlc);
+        }
 
         // sessao e sessao_agente limpos; aposentada_em e aposentada_zip zerados
         let (sessao, sessao_ag, ap_em2, ap_zip2): (
@@ -2235,5 +2349,191 @@ mod testes {
         assert!(validar_caminho_zip_aposentado(ws, "aposentados/../secreto.zip").is_err());
         assert!(validar_caminho_zip_aposentado(ws, "aposentados/sub/conv.zip").is_err());
         assert!(validar_caminho_zip_aposentado(ws, "../fora.zip").is_err());
+    }
+
+    #[test]
+    fn p2p_aposentar_e_restaurar_em_a_recupera_eventos_em_b() {
+        let dir_a = PastaTemp::nova();
+        let dir_b = PastaTemp::nova();
+        let dev_a = crate::sync::DeviceLocal::para_teste("dev-p2p-apos-a", "linux");
+        let dev_b = crate::sync::DeviceLocal::para_teste("dev-p2p-apos-b", "windows");
+        let conn_a = db::abrir_com_device(&dir_a.0.join("atelier.db"), &dev_a).unwrap();
+        let conn_b = db::abrir_com_device(&dir_b.0.join("atelier.db"), &dev_b).unwrap();
+
+        let bid = "77777777-8888-4999-8aaa-bbbbbbbbbbbb";
+        for c in [&conn_a, &conn_b] {
+            c.execute(
+                "INSERT INTO sync_meta (chave, valor) VALUES ('bancada_id', ?1) \
+                 ON CONFLICT(chave) DO UPDATE SET valor = excluded.valor",
+                [bid],
+            )
+            .unwrap();
+        }
+
+        // Helper para ler sync_ops locais de A a partir de um seq e aplicar em B
+        let replicar_a_para_b = |desde_seq: i64| -> i64 {
+            let ops = sync_log::ler_ops_desde(&conn_a, desde_seq, 500).unwrap();
+            let mut ultimo = desde_seq;
+            let agora = chrono::Utc::now().timestamp_millis().max(0) as u64;
+            for op in ops {
+                if op.origem != "local" {
+                    ultimo = op.seq;
+                    continue;
+                }
+                let r = crate::sync::aplicador::aplicar_op_remota(
+                    &conn_b,
+                    &op,
+                    &dev_b,
+                    agora,
+                    Some(dir_b.0.as_path()),
+                )
+                .unwrap();
+                assert!(
+                    matches!(r, crate::sync::aplicador::ResultadoAplicacao::Aplicada { .. }),
+                    "op {} ({} {}) não foi aplicada em B: {:?}",
+                    op.op_id,
+                    op.tabela,
+                    op.entidade_uuid,
+                    r
+                );
+                ultimo = op.seq;
+            }
+            ultimo
+        };
+
+        // 1. Cria conversa raiz + filha + eventos em A e sincroniza para B
+        let cid_a = banco::criar(&conn_a, None, "claude", None, "Conversa P2P", &json!({})).unwrap();
+        let cuuid = banco::uuid_da_conversa(&conn_a, cid_a).unwrap();
+        banco::gravar_evento(
+            &conn_a,
+            cid_a,
+            0,
+            &json!({ "tipo": "usuario", "texto": "primeira msg", "hora": "2026-12-25T10:00:00Z" }),
+        )
+        .unwrap();
+        banco::gravar_evento(
+            &conn_a,
+            cid_a,
+            1,
+            &json!({ "tipo": "texto", "agente": "claude", "texto": "primeira resposta", "hora": "2026-12-25T10:00:05Z" }),
+        )
+        .unwrap();
+
+        let filha_a = banco::criar(&conn_a, None, "codex", None, "Filha P2P", &json!({})).unwrap();
+        let filha_uuid = banco::uuid_da_conversa(&conn_a, filha_a).unwrap();
+        conn_a
+            .execute("UPDATE conversas SET pai_id = ?1 WHERE id = ?2", params![cid_a, filha_a])
+            .unwrap();
+        sync_log::registrar_upsert(
+            &conn_a,
+            "conversas",
+            ChaveLocal::Id(filha_a),
+            None,
+            None,
+            &dev_a,
+            &Autor::humano_local(&dev_a),
+            Some(dir_a.0.as_path()),
+        )
+        .unwrap();
+        banco::gravar_evento(
+            &conn_a,
+            filha_a,
+            0,
+            &json!({ "tipo": "texto", "agente": "codex", "texto": "resultado da filha", "hora": "2026-12-25T10:01:00Z" }),
+        )
+        .unwrap();
+
+        let mut cursor = replicar_a_para_b(0);
+        let cid_b = banco::conversa_id_por_uuid(&conn_b, &cuuid).unwrap().unwrap();
+        let filha_b = banco::conversa_id_por_uuid(&conn_b, &filha_uuid).unwrap().unwrap();
+        assert_eq!(banco::contar_eventos(&conn_b, cid_b).unwrap(), 2);
+        assert_eq!(banco::contar_eventos(&conn_b, filha_b).unwrap(), 1);
+
+        // 2. Peer A aposenta -> replica para Peer B -> eventos somem em B e aposentada_em é preenchido
+        let ap = aposentar_conversa(&conn_a, dir_a.0.as_path(), cid_a, OpcoesAposentarConversa::default()).unwrap();
+        assert!(ap.aposentada);
+        cursor = replicar_a_para_b(cursor);
+
+        let linha_b_apos = banco::ler(&conn_b, cid_b).unwrap();
+        assert!(linha_b_apos.aposentada_em.is_some());
+        assert_eq!(banco::contar_eventos(&conn_b, cid_b).unwrap(), 0);
+        assert_eq!(banco::contar_eventos(&conn_b, filha_b).unwrap(), 0);
+
+        // 3. Peer A restaura (apagando o .zip em seguida) -> replica novas sync_ops para Peer B
+        let rest = restaurar_conversa(&conn_a, dir_a.0.as_path(), cid_a).unwrap();
+        assert!(rest.restaurada);
+        assert!(!dir_a.0.join(&ap.zip).exists(), "zip foi removido após restauração em A");
+
+        let _ = replicar_a_para_b(cursor);
+
+        // Peer B deve recuperar aposentada_em = None E TODOS os eventos (raiz e filha) intactos!
+        let linha_b_rest = banco::ler(&conn_b, cid_b).unwrap();
+        assert!(linha_b_rest.aposentada_em.is_none());
+        assert!(linha_b_rest.aposentada_zip.is_none());
+        let evs_b = banco::eventos(&conn_b, cid_b).unwrap();
+        assert_eq!(evs_b.len(), 2);
+        assert_eq!(evs_b[0]["texto"], json!("primeira msg"));
+        assert_eq!(evs_b[1]["texto"], json!("primeira resposta"));
+        let evs_filha_b = banco::eventos(&conn_b, filha_b).unwrap();
+        assert_eq!(evs_filha_b.len(), 1);
+        assert_eq!(evs_filha_b[0]["texto"], json!("resultado da filha"));
+    }
+
+    #[test]
+    fn bloqueia_mandatario_remoto_e_anexos_nao_hidratados_e_renderiza_assunto_markdown() {
+        let (conn, tmp) = preparar_banco();
+        let ws = tmp.0.as_path();
+        let (cid, uuid) = popular_conversa_basica(&conn, ws);
+
+        // 1. Mandatário de outro computador bloqueia análise e aposentadoria
+        conn.execute(
+            "UPDATE conversas SET mandatario_device_id = 'outro-pc-remoto' WHERE id = ?1",
+            [cid],
+        )
+        .unwrap();
+        let err_mand = analisar_conversa(&conn, ws, cid).unwrap_err();
+        assert!(err_mand.to_string().contains("outro computador"), "{err_mand}");
+        let err_mand2 = aposentar_conversa(&conn, ws, cid, OpcoesAposentarConversa::default()).unwrap_err();
+        assert!(err_mand2.to_string().contains("outro computador"), "{err_mand2}");
+
+        // Limpando mandatário (local) volta a permitir
+        conn.execute("UPDATE conversas SET mandatario_device_id = '' WHERE id = ?1", [cid]).unwrap();
+        assert!(analisar_conversa(&conn, ws, cid).is_ok());
+
+        // 2. Anexo pendente em sync_arquivos (remoto/não existente em disco) bloqueia aposentadoria
+        let rel_remoto = format!("conversas/{uuid}/anexos/pendente.pdf");
+        conn.execute(
+            "INSERT INTO sync_arquivos \
+             (arquivo_uuid, caminho_relativo, tamanho_bytes, sha256_total, chunks_json, executavel, hlc, device_id, modificado_em, estado_local, staging_baixados) \
+             VALUES ('arq-remoto-1', ?1, 1024, 'sha', '[]', 0, 'hlc1', 'dev-remoto', '2026-12-25T10:00:00Z', 'remoto', 0)",
+            [&rel_remoto],
+        )
+        .unwrap();
+        let err_anexo = analisar_conversa(&conn, ws, cid).unwrap_err();
+        assert!(err_anexo.to_string().contains("não sincronizados"), "{err_anexo}");
+
+        // Quando hidratado no disco e marcado como 'local', passa
+        std::fs::write(ws.join(&rel_remoto), b"pdf baixado").unwrap();
+        conn.execute(
+            "UPDATE sync_arquivos SET estado_local = 'local' WHERE arquivo_uuid = 'arq-remoto-1'",
+            [],
+        )
+        .unwrap();
+        assert!(analisar_conversa(&conn, ws, cid).is_ok());
+
+        // 3. renderizar_markdown renderiza evento "assunto" ativo e ignora desfeito
+        let md = renderizar_markdown(
+            "Teste Assuntos",
+            "claude",
+            "2026-12-25T10:00:00Z",
+            &[
+                json!({ "tipo": "usuario", "texto": "msg 1" }),
+                json!({ "tipo": "assunto", "nome": "Frente B", "desfeito": false }),
+                json!({ "tipo": "usuario", "texto": "msg 2" }),
+                json!({ "tipo": "assunto", "nome": "Desfeito", "desfeito": true }),
+            ],
+        );
+        assert!(md.contains("\n---\n\n## Assunto: Frente B\n\n"), "{md}");
+        assert!(!md.contains("Assunto: Desfeito"), "{md}");
     }
 }

@@ -530,7 +530,7 @@ pub fn rotas(banco: Banco) -> Router {
         .route("/api/conversas/codex/guardar-bancos", post(crate::conversa::guardar_bancos_codex))
         .route("/api/conversas/importaveis", get(crate::conversa::importaveis))
         .route("/api/conversas/importar", post(crate::conversa::importar))
-        .route("/api/conversas/{id}", patch(crate::conversa::mudar).delete(crate::conversa::apagar))
+        .route("/api/conversas/{id}", get(crate::conversa::detalhe).patch(crate::conversa::mudar).delete(crate::conversa::apagar))
         .route("/api/conversas/{id}/aposentar/analise", get(crate::conversa::analisar_aposentar))
         .route("/api/conversas/{id}/aposentar", post(crate::conversa::aposentar_rota))
         .route("/api/conversas/{id}/restaurar", post(crate::conversa::restaurar_rota))
@@ -4309,9 +4309,24 @@ mod testes_rotas_v2 {
         assert!(txt_b.contains("assunto dois msg"), "{txt_b}");
         assert!(!txt_b.contains("assunto um msg"), "{txt_b}");
 
-        // 2) Rotas HTTP #76: /aposentar/analise -> /aposentar -> bloqueio WS -> /restaurar
+        // 2) Rotas HTTP #76: abre WS real na conversa ociosa -> /aposentar/analise (200) -> /aposentar (200)
+        //    -> WS recebe meta aposentada -> GET /api/conversas/{cid} (200 com aposentada_em) -> novo WS 400 -> /restaurar
+        let mut req_ws_aberto = format!("ws://{addr}/api/conversas/{cid}/ws").into_client_request().unwrap();
+        req_ws_aberto.headers_mut().insert("host", "127.0.0.1".parse().unwrap());
+        req_ws_aberto.headers_mut().insert("origin", "http://localhost:1420".parse().unwrap());
+        let (mut ws_stream, _) = tokio_tungstenite::connect_async(req_ws_aberto)
+            .await
+            .expect("WS inicial na conversa ativa deve conectar");
+        use futures_util::StreamExt;
+        let foto_inicial = tokio::time::timeout(std::time::Duration::from_secs(3), ws_stream.next())
+            .await
+            .expect("timeout esperando foto inicial")
+            .expect("stream fechou")
+            .expect("erro lendo foto inicial");
+        assert!(foto_inicial.to_text().unwrap().contains("\"op\":\"tudo\""));
+
         let (st, _, analise) = pedir(addr, "GET", &format!("/api/conversas/{cid}/aposentar/analise"), "", Value::Null).await;
-        assert_eq!(st, 200, "{analise}");
+        assert_eq!(st, 200, "analise deve responder 200 mesmo com WS aberto na aba ociosa: {analise}");
         assert_eq!(analise["total_eventos"], 4);
         assert_eq!(analise["arquivos"], 1);
 
@@ -4323,10 +4338,48 @@ mod testes_rotas_v2 {
             json!({ "descartar_saidas_ferramentas": false, "lixeira_arquivos": [] }),
         )
         .await;
-        assert_eq!(st, 200, "{apos}");
+        assert_eq!(st, 200, "aposentar deve responder 200 mesmo com WS aberto na aba ociosa: {apos}");
         assert_eq!(apos["aposentada"], true);
         let zip_rel = apos["zip"].as_str().unwrap();
         assert!(std::path::Path::new(&principal).join(zip_rel).is_file());
+
+        // WS aberto recebe broadcast `op: "meta"` com `aposentada_em` preenchido
+        let mut recebeu_meta_aposentada = false;
+        while let Ok(Some(Ok(msg))) = tokio::time::timeout(std::time::Duration::from_secs(2), ws_stream.next()).await {
+            if let Ok(txt) = msg.to_text()
+                && let Ok(v) = serde_json::from_str::<Value>(txt)
+                && v["op"] == "meta"
+                && v["conversa"]["aposentada_em"].is_string()
+            {
+                recebeu_meta_aposentada = true;
+                break;
+            }
+        }
+        assert!(recebeu_meta_aposentada, "WS aberto deveria receber op: meta com aposentada_em");
+        drop(ws_stream);
+
+        // GET /api/conversas/{cid} retorna 200 com aposentada_em preenchido (sem subir Ator), e 404 para ID inexistente
+        let (st, _, det) = pedir(addr, "GET", &format!("/api/conversas/{cid}"), "", Value::Null).await;
+        assert_eq!(st, 200, "{det}");
+        assert_eq!(det["id"], cid);
+        assert!(det["aposentada_em"].is_string(), "{det}");
+        assert_eq!(det["aposentada_zip"], json!(zip_rel));
+        let (st_404, _, _) = pedir(addr, "GET", "/api/conversas/999999", "", Value::Null).await;
+        assert_eq!(st_404, 404);
+
+        // Listagem padrão (`arquivadas=0`) oculta conversa aposentada; `arquivadas=1` mantém visível para restaurar
+        let (st, _, lista_ativas) = pedir(addr, "GET", "/api/conversas", "", Value::Null).await;
+        assert_eq!(st, 200);
+        assert!(
+            !lista_ativas.as_array().unwrap().iter().any(|c| c["id"] == cid),
+            "listagem ativa não deve incluir conversa aposentada: {lista_ativas}"
+        );
+        let (st, _, lista_arq) = pedir(addr, "GET", "/api/conversas?arquivadas=1", "", Value::Null).await;
+        assert_eq!(st, 200);
+        assert!(
+            lista_arq.as_array().unwrap().iter().any(|c| c["id"] == cid),
+            "listagem arquivadas=1 deve incluir conversa aposentada para restauração: {lista_arq}"
+        );
 
         // Abertura de WS em conversa aposentada retorna 400 orientando restaurar (sem travar)
         let mut req_ws = format!("ws://{addr}/api/conversas/{cid}/ws").into_client_request().unwrap();
@@ -4348,6 +4401,10 @@ mod testes_rotas_v2 {
         assert_eq!(rest["restaurada"], true);
         assert_eq!(rest["total_eventos"], 4);
         assert!(pasta_conv.join("nota.txt").is_file());
+
+        let (st, _, det_rest) = pedir(addr, "GET", &format!("/api/conversas/{cid}"), "", Value::Null).await;
+        assert_eq!(st, 200, "{det_rest}");
+        assert!(det_rest["aposentada_em"].is_null(), "{det_rest}");
 
         // 3) Rotas HTTP #150 Detector: exigem x-atelier-rede-token
         let (st, _, sem_tok) = pedir(addr, "GET", "/api/rede/tela/detector", "", Value::Null).await;

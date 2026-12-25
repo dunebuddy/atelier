@@ -254,7 +254,8 @@ fn conversas_raiz(conn: &Connection) -> Result<Vec<ConversaRaiz>, ErroCompanion>
             // Conversa de documento na lixeira não vai para a Geral: some junto com o documento.
             "SELECT c.id, c.uuid, i.id, c.agente
          FROM conversas c LEFT JOIN itens i ON i.id = c.item_id
-         WHERE c.pai_id IS NULL AND c.arquivada = 0 AND c.uuid IS NOT NULL AND c.uuid <> ''
+         WHERE c.pai_id IS NULL AND c.arquivada = 0 AND c.aposentada_em IS NULL
+           AND c.uuid IS NOT NULL AND c.uuid <> ''
            AND NOT (c.item_id IS NOT NULL AND i.apagado_em IS NOT NULL)
          ORDER BY c.atualizada_em DESC, c.id",
         )
@@ -508,7 +509,8 @@ fn listar_mesas(
         .prepare(
             "SELECT c.id, c.uuid, c.titulo, i.id
          FROM conversas c LEFT JOIN itens i ON i.id = c.item_id AND i.apagado_em IS NULL
-         WHERE c.pai_id IS NULL AND c.arquivada = 0 AND c.uuid IS NOT NULL AND c.uuid <> ''
+         WHERE c.pai_id IS NULL AND c.arquivada = 0 AND c.aposentada_em IS NULL
+           AND c.uuid IS NOT NULL AND c.uuid <> ''
          ORDER BY c.atualizada_em DESC, c.id",
         )
         .map_err(erro_interno)?;

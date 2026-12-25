@@ -38,8 +38,6 @@ pub const TIMER_MAX_VEZES: i64 = 12;
 pub const TIMER_JANELA_TOLERANCIA_MS: i64 = 15 * 60 * 1000;
 /// Atraso mínimo para acrescentar nota de atraso ao acordar o agente.
 const TIMER_NOTA_ATRASO_MIN_MS: i64 = 60 * 1000;
-/// Marcador interno usado em `Cmd::EsperaConcluida` na Onda 1 enquanto `Cmd::TimerVencido` não está ligado em `mod.rs`.
-const STATUS_EXTERNO_TIMER: &str = "__timer__";
 
 /// Intervalo entre consultas do vigia de CI (segundos).
 const POLL_INICIAL_SEGS: u64 = 3;
@@ -818,16 +816,11 @@ pub fn proximo_timer_ativo_db(conn: &Connection) -> db::Res<Option<RegistroTimer
     .map_err(db::Erro::from)
 }
 
-/// Avança um timer ativo atomicamente:
-/// - se `vez_atual < max_vezes && repetir_cada_seg > 0`, incrementa `vez_atual` e reagenda `disparar_em`;
-/// - caso contrário, marca `estado = 'disparado'`.
-/// Retorna `None` se o timer não existir ou não estiver mais `'ativo'`.
-pub fn marcar_timer_disparado_ou_reagendar_db(
+fn marcar_timer_disparado_ou_reagendar_na_tx(
     conn: &Connection,
     timer_id: i64,
     agora_ms: i64,
 ) -> db::Res<Option<ProximoPassoTimer>> {
-    let tx = db::TxGuard::iniciar(conn)?;
     let row: Option<(i64, i64, i64, String)> = conn
         .query_row(
             "SELECT vez_atual, max_vezes, repetir_cada_seg, estado FROM conversa_timers WHERE id = ?1",
@@ -836,11 +829,9 @@ pub fn marcar_timer_disparado_ou_reagendar_db(
         )
         .optional()?;
     let Some((vez_atual, max_vezes, repetir_cada_seg, estado)) = row else {
-        tx.commit()?;
         return Ok(None);
     };
     if estado != "ativo" {
-        tx.commit()?;
         return Ok(None);
     }
     let resultado = if vez_atual < max_vezes && repetir_cada_seg > 0 {
@@ -862,8 +853,22 @@ pub fn marcar_timer_disparado_ou_reagendar_db(
         )?;
         ProximoPassoTimer::Disparado
     };
-    tx.commit()?;
     Ok(Some(resultado))
+}
+
+/// Avança um timer ativo atomicamente:
+/// - se `vez_atual < max_vezes && repetir_cada_seg > 0`, incrementa `vez_atual` e reagenda `disparar_em`;
+/// - caso contrário, marca `estado = 'disparado'`.
+/// Retorna `None` se o timer não existir ou não estiver mais `'ativo'`.
+pub fn marcar_timer_disparado_ou_reagendar_db(
+    conn: &Connection,
+    timer_id: i64,
+    agora_ms: i64,
+) -> db::Res<Option<ProximoPassoTimer>> {
+    let tx = db::TxGuard::iniciar(conn)?;
+    let resultado = marcar_timer_disparado_ou_reagendar_na_tx(conn, timer_id, agora_ms)?;
+    tx.commit()?;
+    Ok(resultado)
 }
 
 /// Marca um timer ativo como `'expirado'`. Retorna `true` se a linha mudou.
@@ -889,16 +894,35 @@ fn marcar_timer_expirado_por_espera_db(
 }
 
 /// Revalida o timer vencido no SQLite, aplica a janela de tolerância de 15 min, atualiza
-/// `conversa_timers` e o espelho visual `conversas.estado["esperas"]`, e devolve a [`DecisaoTimer`].
+/// `conversa_timers` e o espelho visual `conversas.estado["esperas"]` na mesma transação SQLite,
+/// e devolve a [`DecisaoTimer`].
 pub fn processar_vencimento_timer_db(
     conn: &Connection,
     timer: &RegistroTimer,
     agora_ms: i64,
     agora_dt: DateTime<FixedOffset>,
 ) -> db::Res<DecisaoTimer> {
+    processar_vencimento_timer_db_com_opcoes(conn, timer, agora_ms, agora_dt, true, true)
+}
+
+/// Variante interna usada pelo scheduler:
+/// - `gravar_estado_se_expirado`: quando `true` (conversa fora de `VIVAS`), atualiza `conversas.estado`
+///   na mesma transação SQLite em caso de expiração silenciosa (`> 15 min`);
+/// - `gravar_estado_ao_disparar`: quando `false`, delega a escrita de `conversas.estado["esperas"]`
+///   exclusivamente ao `Ator::processar_timer_vencido` (evitando corrida com o `Ator` em memória).
+fn processar_vencimento_timer_db_com_opcoes(
+    conn: &Connection,
+    timer: &RegistroTimer,
+    agora_ms: i64,
+    agora_dt: DateTime<FixedOffset>,
+    gravar_estado_se_expirado: bool,
+    gravar_estado_ao_disparar: bool,
+) -> db::Res<DecisaoTimer> {
     let local_dev = db::contexto_sync(conn)
         .map(|(d, _)| d.device_id)
         .unwrap_or_default();
+
+    let tx = db::TxGuard::iniciar(conn)?;
 
     let aposentada: Option<Option<String>> = conn
         .query_row(
@@ -910,19 +934,23 @@ pub fn processar_vencimento_timer_db(
 
     let Some(aposentada_em) = aposentada else {
         let _ = cancelar_timer_db(conn, timer.conversa_id, timer.espera_id);
+        tx.commit()?;
         return Ok(DecisaoTimer::IgnoradoCancelado);
     };
     if aposentada_em.is_some() {
         let _ = cancelar_timer_db(conn, timer.conversa_id, timer.espera_id);
+        tx.commit()?;
         return Ok(DecisaoTimer::IgnoradoCancelado);
     }
 
     let Ok(mut linha) = banco::ler(conn, timer.conversa_id) else {
         let _ = cancelar_timer_db(conn, timer.conversa_id, timer.espera_id);
+        tx.commit()?;
         return Ok(DecisaoTimer::IgnoradoCancelado);
     };
     if linha.arquivada || !banco::eh_mandatario_local(&linha, &local_dev) {
         let _ = cancelar_timer_db(conn, timer.conversa_id, timer.espera_id);
+        tx.commit()?;
         return Ok(DecisaoTimer::IgnoradoCancelado);
     }
 
@@ -932,40 +960,50 @@ pub fn processar_vencimento_timer_db(
         .position(|e| e["id"] == timer.espera_id && e["fim"].is_null());
     let Some(idx) = idx else {
         let _ = cancelar_timer_db(conn, timer.conversa_id, timer.espera_id);
+        tx.commit()?;
         return Ok(DecisaoTimer::IgnoradoCancelado);
     };
 
     let atraso_ms = agora_ms.saturating_sub(timer.disparar_em);
     if atraso_ms > TIMER_JANELA_TOLERANCIA_MS {
         if !marcar_timer_expirado_db(conn, timer.id)? {
+            tx.commit()?;
             return Ok(DecisaoTimer::IgnoradoCancelado);
         }
-        l[idx]["fim"] = json!("sem_noticia");
-        l[idx]["terminou_em"] = escrita(agora_dt);
-        linha.estado["esperas"] = json!(l);
-        banco::gravar(conn, &linha)?;
+        if gravar_estado_se_expirado {
+            l[idx]["fim"] = json!("sem_noticia");
+            l[idx]["terminou_em"] = escrita(agora_dt);
+            linha.estado["esperas"] = json!(l);
+            banco::gravar(conn, &linha)?;
+        }
+        tx.commit()?;
         return Ok(DecisaoTimer::Expirado);
     }
 
-    let Some(proximo) = marcar_timer_disparado_ou_reagendar_db(conn, timer.id, agora_ms)? else {
+    let Some(proximo) = marcar_timer_disparado_ou_reagendar_na_tx(conn, timer.id, agora_ms)? else {
+        tx.commit()?;
         return Ok(DecisaoTimer::IgnoradoCancelado);
     };
 
-    match proximo {
-        ProximoPassoTimer::Reagendado {
-            nova_vez,
-            novo_disparar_em,
-        } => {
-            l[idx]["vez"] = json!(nova_vez);
-            l[idx]["vence_em"] = json!(novo_disparar_em);
+    if gravar_estado_ao_disparar {
+        match proximo {
+            ProximoPassoTimer::Reagendado {
+                nova_vez,
+                novo_disparar_em,
+            } => {
+                l[idx]["vez"] = json!(nova_vez);
+                l[idx]["vence_em"] = json!(novo_disparar_em);
+            }
+            ProximoPassoTimer::Disparado => {
+                l[idx]["fim"] = json!("ok");
+                l[idx]["terminou_em"] = escrita(agora_dt);
+            }
         }
-        ProximoPassoTimer::Disparado => {
-            l[idx]["fim"] = json!("ok");
-            l[idx]["terminou_em"] = escrita(agora_dt);
-        }
+        linha.estado["esperas"] = json!(l);
+        banco::gravar(conn, &linha)?;
     }
-    linha.estado["esperas"] = json!(l);
-    banco::gravar(conn, &linha)?;
+
+    tx.commit()?;
 
     let nota_atraso = if atraso_ms >= TIMER_NOTA_ATRASO_MIN_MS {
         let mins = (atraso_ms / 60_000).max(1);
@@ -1020,13 +1058,22 @@ pub fn iniciar_scheduler_workspace(workspace: String) {
         retomar_vigias_do_workspace(&workspace).await;
         loop {
             let banc = workspace.clone();
-            let proximo = tokio::task::spawn_blocking(move || {
-                let conn = conexao(&banc).ok()?;
-                proximo_timer_ativo_db(&conn).ok().flatten()
+            let proximo_res = tokio::task::spawn_blocking(move || -> db::Res<Option<RegistroTimer>> {
+                let conn = conexao(&banc)?;
+                proximo_timer_ativo_db(&conn)
             })
-            .await
-            .ok()
-            .flatten();
+            .await;
+
+            let proximo = match proximo_res {
+                Ok(Ok(p)) => p,
+                Ok(Err(_)) | Err(_) => {
+                    tokio::select! {
+                        _ = tokio::time::sleep(StdDuration::from_secs(2)) => {}
+                        _ = notify.notified() => {}
+                    }
+                    continue;
+                }
+            };
 
             let Some(timer) = proximo else {
                 notify.notified().await;
@@ -1045,7 +1092,12 @@ pub fn iniciar_scheduler_workspace(workspace: String) {
                 continue;
             }
 
-            executar_timer_vencido_no_workspace(&workspace, timer).await;
+            if executar_timer_vencido_no_workspace(&workspace, timer).await.is_err() {
+                tokio::select! {
+                    _ = tokio::time::sleep(StdDuration::from_secs(2)) => {}
+                    _ = notify.notified() => {}
+                }
+            }
         }
     });
 }
@@ -1096,24 +1148,34 @@ async fn retomar_vigias_do_workspace(workspace: &str) {
     }
 }
 
-async fn executar_timer_vencido_no_workspace(workspace: &str, timer: RegistroTimer) {
+async fn executar_timer_vencido_no_workspace(workspace: &str, timer: RegistroTimer) -> Result<(), String> {
     let banc = workspace.to_string();
     let timer_clone = timer.clone();
+    let conversa_viva = viva_se_houver(workspace, timer.conversa_id).is_some();
     let decisao = tokio::task::spawn_blocking(move || {
         let conn = conexao(&banc)?;
         let agora_ms = Utc::now().timestamp_millis();
         let agora_dt = Local::now().fixed_offset();
-        processar_vencimento_timer_db(&conn, &timer_clone, agora_ms, agora_dt)
+        // Quando a conversa está viva em `VIVAS`, o `Ator` é o único dono de `conversas.estado`.
+        // Quando não está viva, apenas a expiração silenciosa (`> 15 min`) grava `conversas.estado`
+        // na mesma transação SQLite; no disparo, `obter()` sobe o `Ator` e `processar_timer_vencido` grava.
+        processar_vencimento_timer_db_com_opcoes(
+            &conn,
+            &timer_clone,
+            agora_ms,
+            agora_dt,
+            !conversa_viva,
+            false,
+        )
     })
     .await
-    .ok()
-    .and_then(Result::ok);
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
 
-    let Some(decisao) = decisao else { return };
     match decisao {
         DecisaoTimer::IgnoradoCancelado => {}
         DecisaoTimer::Expirado => {
-            // Nunca acorda o agente nem sobe Ator; só atualiza a tela se a conversa já estiver aberta.
+            // Nunca acorda o agente nem sobe Ator; se já estiver viva, `cuidar_das_esperas` atualiza a tela.
             if let Some(viva) = viva_se_houver(workspace, timer.conversa_id) {
                 let _ = viva.cmd.send(Cmd::Mudou);
             }
@@ -1135,27 +1197,20 @@ async fn executar_timer_vencido_no_workspace(workspace: &str, timer: RegistroTim
                     novo_disparar_em,
                 } => Some((nova_vez, novo_disparar_em)),
             };
-            let payload = json!({
-                "motivo": motivo,
-                "mensagem": mensagem,
-                "nota_atraso": nota_atraso,
-                "vez_disparada": vez_disparada,
-                "max_vezes": max_vezes,
-                "proxima_vez": proxima_vez.map(|(v, ts)| json!([v, ts])),
-            })
-            .to_string();
             if let Ok(viva) = obter(workspace, conversa_id) {
-                let _ = viva.cmd.send(Cmd::EsperaConcluida {
-                    id: espera_id,
-                    fim: "ok".into(),
-                    resumo: payload,
-                    status_externo: Some(STATUS_EXTERNO_TIMER.into()),
-                    conclusao: None,
-                    detalhe: None,
+                let _ = viva.cmd.send(Cmd::TimerVencido {
+                    espera_id,
+                    motivo,
+                    mensagem,
+                    nota_atraso,
+                    vez_disparada,
+                    max_vezes,
+                    proxima_vez,
                 });
             }
         }
     }
+    Ok(())
 }
 
 /// Cancela todos os vigias de CI e todos os timers ativos de uma conversa (ao arquivar, apagar ou ceder bastão),
@@ -1604,8 +1659,8 @@ impl Ator {
         Ok(())
     }
 
-    /// Processa um timer que venceu dentro da janela de tolerância, atualizando o estado em RAM
-    /// (se ainda desatualizado) e acordando o agente (ou enfileirando como `so_agente` se ocupado).
+    /// Processa um timer que venceu dentro da janela de tolerância, validando que o timer/espera
+    /// não foi cancelado nem encerrado em corrida antes de atualizar o estado e acordar o agente.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn processar_timer_vencido(
         &mut self,
@@ -1621,26 +1676,49 @@ impl Ator {
             let _ = cancelar_timer_db(&self.conn, self.id, id);
             return;
         }
+        // (a) Garante no SQLite que a linha em `conversa_timers` não foi cancelada/expirada em corrida.
+        let estado_timer_db: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT estado FROM conversa_timers \
+                 WHERE conversa_id = ?1 AND espera_id = ?2 \
+                 ORDER BY id DESC LIMIT 1",
+                params![self.id, id as i64],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap_or(None);
+        if matches!(estado_timer_db.as_deref(), Some("cancelado" | "expirado")) {
+            return;
+        }
+
+        // (b) Garante em RAM que a espera ainda existe e está aberta (`fim == null`).
+        let Some(mut l) = self.q(|q| q.linha.estado["esperas"].as_array().cloned()) else {
+            return;
+        };
+        let Some(e) = l.iter_mut().find(|e| e["id"] == id) else {
+            let _ = cancelar_timer_db(&self.conn, self.id, id);
+            return;
+        };
+        if !e["fim"].is_null() {
+            let _ = cancelar_timer_db(&self.conn, self.id, id);
+            return;
+        }
+
         let agora = Local::now().fixed_offset();
-        if let Some(mut l) = self.q(|q| q.linha.estado["esperas"].as_array().cloned()) {
-            if let Some(e) = l.iter_mut().find(|e| e["id"] == id) {
-                match proxima_vez {
-                    Some((nova_vez, novo_vence_em)) => {
-                        e["fim"] = Value::Null;
-                        e["vez"] = json!(nova_vez);
-                        e["vence_em"] = json!(novo_vence_em);
-                    }
-                    None => {
-                        if e["fim"].is_null() {
-                            e["fim"] = json!("ok");
-                            e["terminou_em"] = escrita(agora);
-                        }
-                    }
-                }
-                self.mudar_linha(|x| x.estado["esperas"] = json!(l));
-                self.gravar();
+        match proxima_vez {
+            Some((nova_vez, novo_vence_em)) => {
+                e["vez"] = json!(nova_vez);
+                e["vence_em"] = json!(novo_vence_em);
+            }
+            None => {
+                e["fim"] = json!("ok");
+                e["terminou_em"] = escrita(agora);
             }
         }
+        self.mudar_linha(|x| x.estado["esperas"] = json!(l));
+        self.gravar();
+
         let msg = montar_mensagem_timer(
             id,
             &motivo,
@@ -1699,7 +1777,7 @@ impl Ator {
         }
     }
 
-    /// Encerra uma espera concluída pelo vigia (ou encaminha disparo de timer) e acorda o agente 1 única vez.
+    /// Encerra uma espera concluída pelo vigia e acorda o agente 1 única vez.
     pub(super) async fn concluir_espera(
         &mut self,
         id: u64,
@@ -1709,29 +1787,6 @@ impl Ator {
         conclusao: Option<String>,
         detalhe: Option<String>,
     ) {
-        if status_externo.as_deref() == Some(STATUS_EXTERNO_TIMER) {
-            if let Ok(v) = serde_json::from_str::<Value>(&resumo) {
-                let motivo = v["motivo"].as_str().unwrap_or("").to_string();
-                let mensagem = v["mensagem"].as_str().unwrap_or("").to_string();
-                let nota_atraso = v["nota_atraso"].as_str().map(String::from);
-                let vez_disparada = v["vez_disparada"].as_i64().unwrap_or(1);
-                let max_vezes = v["max_vezes"].as_i64().unwrap_or(1);
-                let proxima_vez = v["proxima_vez"].as_array().and_then(|arr| {
-                    Some((arr.first()?.as_i64()?, arr.get(1)?.as_i64()?))
-                });
-                self.processar_timer_vencido(
-                    id,
-                    motivo,
-                    mensagem,
-                    nota_atraso,
-                    vez_disparada,
-                    max_vezes,
-                    proxima_vez,
-                )
-                .await;
-            }
-            return;
-        }
         // Sem o bastão deste dispositivo, nada é gravado nem enviado: o vigia se encerra.
         if self.verificar_mandatario_local().is_err() {
             cancelar_vigia(&self.workspace, self.id, id);
@@ -2266,5 +2321,84 @@ mod testes {
         assert!(proximo_timer_ativo_db(&conn2).unwrap().is_none(), "todos os timers da conversa devem ser cancelados");
         drop(conn2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn corrida_cancelamento_timer_unico_e_recorrente_nao_ressuscita_nem_acorda() {
+        let t0 = h("10:00");
+        let vence = t0.timestamp_millis() + 60_000;
+        let (mut ator, cid) = super::super::testes_issue_135::ator_de_teste(json!({
+            "esperas": [
+                {
+                    "id": 1, "o_que": "Timer único", "desde": escrita(t0), "fim": null,
+                    "tipo": "timer", "vence_em": vence, "vez": 1, "max_vezes": 1
+                },
+                {
+                    "id": 2, "o_que": "Timer recorrente", "desde": escrita(t0), "fim": null,
+                    "tipo": "timer", "vence_em": vence, "vez": 1, "max_vezes": 3
+                }
+            ],
+            "esperas_n": 2
+        }));
+        criar_timer_db(&ator.conn, cid, 1, "Timer único", "Msg único", vence, 0, 1, "2026-12-17T10:00:00-03:00").unwrap();
+        criar_timer_db(&ator.conn, cid, 2, "Timer recorrente", "Msg recorrente", vence, 60, 3, "2026-12-17T10:00:00-03:00").unwrap();
+
+        // Marca ocupado para verificar facilmente que NADA entra na fila nem grava eventos
+        ator.q(|q| q.trabalhando = true);
+        let evs_antes = ator.q(|q| q.eventos.len());
+
+        // Cancela ambos antes de `processar_timer_vencido` rodar
+        ator.cancelar_espera_pela_tela(1).unwrap();
+        ator.cancelar_espera_pela_tela(2).unwrap();
+
+        // Caso 1: timer único cancelado -> processar_timer_vencido não ressuscita nem acorda
+        ator.processar_timer_vencido(
+            1,
+            "Timer único".into(),
+            "Msg único".into(),
+            None,
+            1,
+            1,
+            None,
+        )
+        .await;
+
+        // Caso 2: timer recorrente cancelado -> processar_timer_vencido não ressuscita `fim = null` nem acorda
+        ator.processar_timer_vencido(
+            2,
+            "Timer recorrente".into(),
+            "Msg recorrente".into(),
+            None,
+            1,
+            3,
+            Some((2, vence + 60_000)),
+        )
+        .await;
+
+        // Mesmo se a linha em `conversa_timers` já tivesse sido marcada `'disparado'` antes do cancelamento:
+        ator.conn
+            .execute(
+                "UPDATE conversa_timers SET estado = 'disparado' WHERE conversa_id = ?1 AND espera_id = 1",
+                [cid],
+            )
+            .unwrap();
+        ator.processar_timer_vencido(
+            1,
+            "Timer único".into(),
+            "Msg único".into(),
+            None,
+            1,
+            1,
+            None,
+        )
+        .await;
+
+        ator.q(|q| {
+            assert_eq!(q.linha.estado["esperas"][0]["fim"], json!("cancelado"));
+            assert_eq!(q.linha.estado["esperas"][1]["fim"], json!("cancelado"));
+            assert_eq!(q.linha.estado["esperas"][1]["vez"], json!(1));
+            assert!(q.fila.is_empty(), "corrida de cancelamento não pode acordar/enfileirar o agente");
+            assert_eq!(q.eventos.len(), evs_antes, "corrida de cancelamento não pode gravar eventos");
+        });
     }
 }

@@ -1180,6 +1180,7 @@ pub fn validar_politica_rpc(
             | OperacaoPoliticaRpc::Anexo { .. }
             | OperacaoPoliticaRpc::ChatChamar { .. }
             | OperacaoPoliticaRpc::CompanionRpc { .. }
+            | OperacaoPoliticaRpc::TelaAtencao
     );
     if ctx.controle_remoto_bloqueado && bloqueavel_por_kill_switch {
         return Err(NegacaoPoliticaRpc::nova(
@@ -2571,6 +2572,17 @@ mod testes {
             chave_p256_pinada: None,
         };
         assert!(validar_politica_rpc(&ctx_par, OperacaoPoliticaRpc::TelaAtencao).is_ok());
+
+        let ctx_kill = ContextoPoliticaRpc {
+            controle_remoto_bloqueado: true,
+            ..ctx_par
+        };
+        assert_eq!(
+            validar_politica_rpc(&ctx_kill, OperacaoPoliticaRpc::TelaAtencao)
+                .unwrap_err()
+                .codigo,
+            "controle_remoto_bloqueado"
+        );
 
         let ctx_comp = ContextoPoliticaRpc {
             papel_autenticado: PapelDispositivo::Companion,

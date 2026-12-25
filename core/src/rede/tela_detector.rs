@@ -1102,9 +1102,7 @@ impl EstadoDetectorJanelas {
                     id: id.clone(),
                     ..Default::default()
                 });
-                if !nova.titulo.is_empty() {
-                    janela.titulo = nova.titulo;
-                }
+                janela.titulo = nova.titulo;
                 if !nova.app.is_empty() {
                     janela.app = nova.app;
                 }
@@ -1734,11 +1732,13 @@ mod windows_nativo {
         CreateWindowExW, DefWindowProcW, DeregisterShellHookWindow, DestroyWindow,
         DispatchMessageW, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_NAMECHANGE,
         EVENT_SYSTEM_ALERT, EVENT_SYSTEM_FOREGROUND, GetClassNameW, GetMessageW, GetWindowTextW,
-        GetWindowThreadProcessId, HSHELL_FLASH, IsWindowVisible, MSG, RegisterClassW,
-        RegisterShellHookWindow, RegisterWindowMessageW, TranslateMessage, WINEVENT_OUTOFCONTEXT,
-        WINEVENT_SKIPOWNPROCESS, WNDCLASSW, WS_POPUP,
+        GetWindowThreadProcessId, HSHELL_HIGHBIT, HSHELL_REDRAW, IsWindowVisible, MSG,
+        RegisterClassW, RegisterShellHookWindow, RegisterWindowMessageW, TranslateMessage,
+        WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WNDCLASSW, WS_POPUP,
     };
     use windows::core::{PWSTR, w};
+
+    const HSHELL_FLASH: u32 = HSHELL_REDRAW | HSHELL_HIGHBIT;
 
     struct ContextoThreadWindows {
         cfg_rx: watch::Receiver<ConfigDetectorTela>,
@@ -2377,6 +2377,76 @@ mod testes {
         assert!(!fim.ativo);
         assert_eq!(fim.episodio_id, s1.episodio_id);
         assert_eq!(fim.ttl_segs, 0);
+    }
+
+    #[test]
+    fn estado_detector_limpa_titulo_vazio_e_encerra_match_de_titulo() {
+        let mut st = EstadoDetectorJanelas::novo().com_cooldown(Duration::from_secs(30));
+        let cfg = ConfigDetectorTela {
+            habilitado: true,
+            silencio_agente_segs: 12,
+            detectar_urgencia_so: false,
+            incluir_titulo_janela: false,
+            regras: vec![RegraJanela {
+                nome: "Aprovar".into(),
+                titulo_contem: Some("Confirmar".into()),
+                app_contem: None,
+                executavel_contem: None,
+                so_durante_turno_ativo: false,
+            }],
+        };
+        let t0 = Instant::now();
+
+        let s1 = st
+            .processar(
+                EventoJanelaNativa::Atualizada(InfoJanela {
+                    id: "win-t".into(),
+                    titulo: "Confirmar operação".into(),
+                    app: "dialog".into(),
+                    executavel: String::new(),
+                    urgente: false,
+                }),
+                &cfg,
+                false,
+                t0,
+            )
+            .expect("regra de título deve disparar");
+        assert!(s1.ativo);
+
+        // Quando a janela limpa o título (`""`), não deve manter o match antigo e deve encerrar o episódio
+        let fim = st
+            .processar(
+                EventoJanelaNativa::Atualizada(InfoJanela {
+                    id: "win-t".into(),
+                    titulo: String::new(),
+                    app: "dialog".into(),
+                    executavel: String::new(),
+                    urgente: false,
+                }),
+                &cfg,
+                false,
+                t0 + Duration::from_secs(2),
+            )
+            .expect("limpar o título deve encerrar episódio de match de título");
+        assert!(!fim.ativo);
+        assert_eq!(fim.episodio_id, s1.episodio_id);
+
+        // Nova atualização sem título continua sem casar
+        assert!(
+            st.processar(
+                EventoJanelaNativa::Atualizada(InfoJanela {
+                    id: "win-t".into(),
+                    titulo: String::new(),
+                    app: "dialog".into(),
+                    executavel: String::new(),
+                    urgente: false,
+                }),
+                &cfg,
+                false,
+                t0 + Duration::from_secs(40),
+            )
+            .is_none()
+        );
     }
 
     #[test]

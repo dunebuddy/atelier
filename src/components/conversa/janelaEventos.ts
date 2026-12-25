@@ -62,3 +62,84 @@ export function expandirParaIncluir(
     visiveis: novosVisiveis,
   };
 }
+
+/** Converte `seq` absoluto do servidor para índice local no array `eventos`. */
+export function seqParaLocal(seq: number, baseSeq: number): number {
+  return seq - baseSeq;
+}
+
+/** Converte índice local no array `eventos` para `seq` absoluto do servidor. */
+export function localParaSeq(idxLocal: number, baseSeq: number): number {
+  return baseSeq + idxLocal;
+}
+
+/** Soma eventos ocultos na janela local + eventos ainda não carregados do servidor (`baseSeq`). */
+export function totalOcultosComServidor(
+  ocultosLocais: number,
+  baseSeq: number,
+  temMaisServidor: boolean,
+): number {
+  return Math.max(0, ocultosLocais) + (temMaisServidor ? Math.max(0, baseSeq) : 0);
+}
+
+/**
+ * Faz prepend de uma página anterior vinda de `GET /api/conversas/{id}/eventos?antes_de=...`,
+ * removendo qualquer sobreposição caso `primeiro_seq + eventos.length > baseSeqAtual`.
+ */
+export function aplicarPaginaAnterior<T>(
+  atuais: T[],
+  baseSeqAtual: number,
+  pagina: { eventos: T[]; primeiro_seq: number; tem_mais: boolean },
+): { eventos: T[]; baseSeq: number; temMaisServidor: boolean; adicionados: number } {
+  const recebidos = Array.isArray(pagina.eventos) ? pagina.eventos : [];
+  if (recebidos.length === 0) {
+    return {
+      eventos: atuais,
+      baseSeq: baseSeqAtual,
+      temMaisServidor: false,
+      adicionados: 0,
+    };
+  }
+  const inicioPagina = Math.max(0, Math.trunc(pagina.primeiro_seq));
+  const fimEsperado = Math.max(0, baseSeqAtual);
+  const cabem = Math.max(0, Math.min(recebidos.length, fimEsperado - inicioPagina));
+  if (cabem === 0) {
+    return {
+      eventos: atuais,
+      baseSeq: baseSeqAtual,
+      temMaisServidor: Boolean(pagina.tem_mais) && baseSeqAtual > 0,
+      adicionados: 0,
+    };
+  }
+  const novos = cabem === recebidos.length ? recebidos : recebidos.slice(0, cabem);
+  const novoBaseSeq = inicioPagina;
+  return {
+    eventos: [...novos, ...atuais],
+    baseSeq: novoBaseSeq,
+    temMaisServidor: Boolean(pagina.tem_mais) && novoBaseSeq > 0,
+    adicionados: novos.length,
+  };
+}
+
+/** Após prepend de eventos vindos do servidor, amplia a janela para exibi-los imediatamente. */
+export function expandirAposPrepend(
+  estado: EstadoJanelaEventos,
+  adicionados: number,
+): EstadoJanelaEventos {
+  if (adicionados <= 0) return estado;
+  return {
+    ...estado,
+    visiveis: estado.visiveis + adicionados,
+  };
+}
+
+/** Variante de `expandirParaIncluir` que recebe o `seq` absoluto do servidor e o `baseSeq` atual. */
+export function expandirParaIncluirSeq(
+  estado: EstadoJanelaEventos,
+  totalLocais: number,
+  baseSeq: number,
+  seqAlvo: number,
+  margem = 20,
+): EstadoJanelaEventos {
+  return expandirParaIncluir(estado, totalLocais, seqParaLocal(seqAlvo, baseSeq), margem);
+}

@@ -72,6 +72,20 @@ pub struct Estado {
     /// Rede Pessoal P2P (v0.5.0): nasce desligada, zero socket até ativação explícita
     #[cfg(feature = "rede")]
     pub rede: Arc<crate::rede::gerente::RedeGerente>,
+    /// Caminho do `config.toml` quando `rede` está desabilitado (em testes, aponta para `tempdir`).
+    #[cfg(not(feature = "rede"))]
+    caminho_config: std::path::PathBuf,
+}
+
+fn salvar_config(b: &Banco, cfg: &Config) -> db::Res<()> {
+    #[cfg(feature = "rede")]
+    {
+        workspace::salvar_em(&b.rede.caminho_config(), cfg)
+    }
+    #[cfg(not(feature = "rede"))]
+    {
+        workspace::salvar_em(&b.caminho_config, cfg)
+    }
 }
 
 /// Pedidos do agente ao cofre: cada um espera a pessoa responder na tela ("Permitir por 5 min", "Só desta vez",
@@ -127,6 +141,8 @@ impl Estado {
             cofre: Cofre::default(),
             #[cfg(feature = "rede")]
             rede,
+            #[cfg(not(feature = "rede"))]
+            caminho_config: workspace::arquivo_config(),
         }))
     }
 
@@ -499,6 +515,7 @@ pub fn rotas(banco: Banco) -> Router {
         .merge(rotas_medicao(crate::conversa::medicao::caminho()))
         .route("/api/conversas/{id}/tarefas/{tarefa}", get(crate::conversa::orquestra::mudancas).post(crate::conversa::orquestra::mexer))
         .route("/api/conversas/{id}/tarefas/{tarefa}/ferramentas", get(crate::conversa::orquestra::ferramentas))
+        .route("/api/conversas/{id}/eventos", get(crate::conversa::eventos_paginados))
         .route("/api/conversas/{id}/texto", get(crate::conversa::texto))
         .route(
             "/api/conversas/{id}/anexo",
@@ -2853,10 +2870,7 @@ async fn mudar_canal_atualizacao(State(b): State<Banco>, Json(d): Json<Value>) -
     let mut cfg = cfg_de(&b);
     if cfg.local.canal_atualizacao != novo {
         cfg.local.canal_atualizacao = novo.clone();
-        #[cfg(feature = "rede")]
-        workspace::salvar_em(&b.rede.caminho_config(), &cfg)?;
-        #[cfg(not(feature = "rede"))]
-        workspace::salvar(&cfg)?;
+        salvar_config(&b, &cfg)?;
     }
     Ok(Json(resposta_canal(&novo)))
 }
@@ -2935,10 +2949,7 @@ fn gravar_preferencias(b: &Banco, d: &Value) -> db::Res<workspace::Preferencias>
     if (j.iniciar_com_sistema, j.iniciar_escondido) != (antes.iniciar_com_sistema, antes.iniciar_escondido) {
         crate::arvore::iniciar_com_sistema(j.iniciar_com_sistema, j.iniciar_escondido).map_err(Erro::Invalido)?;
     }
-    #[cfg(feature = "rede")]
-    workspace::salvar_em(&b.rede.caminho_config(), &cfg)?;
-    #[cfg(not(feature = "rede"))]
-    workspace::salvar(&cfg)?;
+    salvar_config(b, &cfg)?;
     if d.get("orquestrador").is_some() {
         let workspaces: Vec<String> = cfg.workspaces.iter().map(|x| x.caminho.clone()).collect();
         tokio::task::spawn_blocking(move || crate::conversa::orquestra::reavaliar(&workspaces));
@@ -2989,10 +3000,7 @@ async fn criar_ou_abrir_workspace(b: &Banco, d: &Value, alocar: bool) -> R {
         if banco_novo {
             documento_do_workspace(&conn, &nova)?;
         }
-        #[cfg(feature = "rede")]
-        workspace::salvar_em(&b2.rede.caminho_config(), &cfg)?;
-        #[cfg(not(feature = "rede"))]
-        workspace::salvar(&cfg)?;
+        salvar_config(&b2, &cfg)?;
         crate::conversa::chat::workspaces_mudaram();
         Ok((nova, banco_novo))
     })
@@ -3043,10 +3051,7 @@ async fn ativar(b: &Banco, caminho: &str) -> db::Res<Workspace> {
         let mut cfg = cfg_de(&b2);
         *b2.conn.lock().unwrap_or_else(|e| e.into_inner()) = nova;
         cfg.ativa = Some(alvo_caminho);
-        #[cfg(feature = "rede")]
-        workspace::salvar_em(&b2.rede.caminho_config(), &cfg)?;
-        #[cfg(not(feature = "rede"))]
-        workspace::salvar(&cfg)?;
+        salvar_config(&b2, &cfg)?;
         Ok(())
     })
     .await
@@ -3063,10 +3068,7 @@ async fn ativar_workspace(State(b): State<Banco>, Json(d): Json<Value>) -> R {
 async fn renomear_workspace(State(b): State<Banco>, Json(d): Json<Value>) -> R {
     let mut cfg = cfg_de(&b);
     cfg.renomear(&caminho_de(&d)?, d.get("nome").and_then(|v| v.as_str()).unwrap_or(""))?;
-    #[cfg(feature = "rede")]
-    workspace::salvar_em(&b.rede.caminho_config(), &cfg)?;
-    #[cfg(not(feature = "rede"))]
-    workspace::salvar(&cfg)?;
+    salvar_config(&b, &cfg)?;
     crate::conversa::chat::workspaces_mudaram();
     notificar_sync_renomeacao_workspace(&b);
     Ok(Json(json!({ "ok": true })))
@@ -3077,10 +3079,7 @@ async fn remover_workspace(State(b): State<Banco>, Json(d): Json<Value>) -> R {
     {
         let mut cfg = cfg_de(&b);
         cfg.remover(&caminho)?;
-        #[cfg(feature = "rede")]
-        workspace::salvar_em(&b.rede.caminho_config(), &cfg)?;
-        #[cfg(not(feature = "rede"))]
-        workspace::salvar(&cfg)?;
+        salvar_config(&b, &cfg)?;
     }
     #[cfg(feature = "rede")]
     {
@@ -3166,6 +3165,8 @@ mod testes_workspace_novo {
             cofre: super::Cofre::default(),
             #[cfg(feature = "rede")]
             rede,
+            #[cfg(not(feature = "rede"))]
+            caminho_config: dir.join("config.toml"),
         })
     }
 
@@ -3211,6 +3212,70 @@ mod testes_workspace_novo {
     }
 
     #[tokio::test]
+    async fn http_eventos_paginados_e_texto_leem_por_seq_sem_carregar_tudo() {
+        let dir = std::env::temp_dir().join(format!("atelier-http-eventos-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let b = estado_de_config_para_teste(&dir);
+
+        let cid = {
+            let conn = b.conn.lock().unwrap();
+            let id = crate::conversa::banco::criar(&conn, None, "claude", None, "HTTP", &serde_json::json!({})).unwrap();
+            for i in 0..35 {
+                let ev = if i == 12 {
+                    serde_json::json!({
+                        "tipo": "ferramenta",
+                        "id": "call-12",
+                        "nome": "Bash",
+                        "entrada": "echo ok",
+                        "saida": "saida-da-ferramenta-12",
+                        "hora": "2026-12-25T10:00:00Z",
+                    })
+                } else {
+                    serde_json::json!({ "tipo": "texto", "texto": format!("msg-{i}"), "hora": "2026-12-25T10:00:00Z" })
+                };
+                crate::conversa::banco::gravar_evento(&conn, id, i, &ev).unwrap();
+            }
+            id
+        };
+
+        // GET /api/conversas/{id}/eventos?antes_de=30&limite=10 -> seq 20..29
+        let mut q1 = std::collections::HashMap::new();
+        q1.insert("antes_de".into(), "30".into());
+        q1.insert("limite".into(), "10".into());
+        let p1 = crate::conversa::eventos_paginados(
+            axum::extract::State(b.clone()),
+            axum::extract::Path(cid),
+            axum::extract::Query(q1),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(p1["primeiro_seq"], 20);
+        assert_eq!(p1["tem_mais"], true);
+        assert_eq!(p1["total"], 35);
+        assert_eq!(p1["eventos"].as_array().unwrap().len(), 10);
+        assert_eq!(p1["eventos"][0]["texto"], "msg-20");
+        assert_eq!(p1["eventos"][9]["texto"], "msg-29");
+
+        // GET /api/conversas/{id}/texto?evento=12&ferramenta=call-12&campo=saida -> leitura direta por seq
+        let mut qt = std::collections::HashMap::new();
+        qt.insert("evento".into(), "12".into());
+        qt.insert("ferramenta".into(), "call-12".into());
+        qt.insert("campo".into(), "saida".into());
+        let txt = crate::conversa::texto(
+            axum::extract::State(b.clone()),
+            axum::extract::Path(cid),
+            axum::extract::Query(qt),
+        )
+        .await
+        .unwrap();
+        assert_eq!(txt, "saida-da-ferramenta-12");
+
+        drop(b);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn sync_notificar_valido_workspace_e_responde_ativo_conforme_feature() {
         let dir = std::env::temp_dir().join(format!("atelier-sync-notif-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -3242,6 +3307,8 @@ mod testes_workspace_novo {
             cofre: super::Cofre::default(),
             #[cfg(feature = "rede")]
             rede,
+            #[cfg(not(feature = "rede"))]
+            caminho_config: dir.join("config.toml"),
         });
 
         let ok = super::sync_notificar(
@@ -3376,6 +3443,8 @@ mod testes_workspace_novo {
             cofre: super::Cofre::default(),
             #[cfg(feature = "rede")]
             rede,
+            #[cfg(not(feature = "rede"))]
+            caminho_config: dir.join("config.toml"),
         });
 
         let caminho_grande_abs = dir.join("itens/proj/grande.png").to_string_lossy().to_string();
@@ -3576,6 +3645,8 @@ mod testes_workspace_novo {
             cofre: super::Cofre::default(),
             #[cfg(feature = "rede")]
             rede,
+            #[cfg(not(feature = "rede"))]
+            caminho_config: dir.join("config.toml"),
         });
 
         // Sem WORKSPACE_DO_PEDIDO: lê o workspace ativo ("Principal")

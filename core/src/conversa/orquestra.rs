@@ -2050,6 +2050,8 @@ impl Ator {
                 eprintln!("atelier: tarefa da conversa {}: {}", self.id, e.to_string());
             }
         }
+        // Relato entregue e agente já encerrado: libera a tarefa filha de VIVAS assim que não houver assinantes.
+        self.soltar_logo = true;
         andar(&workspace);
     }
 }

@@ -13335,14 +13335,21 @@ impl RedeGerente {
 
                 match prep {
                     Ok(Ok((caminho, conv_id, mut geracao_atual, papel_assinante))) => {
-                        match crate::conversa::assinar_conversa_remota(&caminho, conv_id) {
-                            Ok((guard_remoto, mut rx_ev, mut foto_inicial, geracao_inicial)) => {
-                                // Companion: foto enxuta (última página leve) + deltas compactos; as páginas
-                                // anteriores vêm sob demanda por `conversa_historico_req`. `Par` não muda nada.
-                                let para_companion = papel_assinante == PapelDispositivo::Companion;
-                                if para_companion {
-                                    companion_rpc::enxugar_foto_para_companion(&mut foto_inicial);
-                                }
+                        // Companion: foto enxuta (última página leve, fatiada direto sem clonar o histórico)
+                        // + deltas compactos; as páginas anteriores vêm sob demanda por `conversa_historico_req`.
+                        // `Par` não muda nada.
+                        let para_companion = papel_assinante == PapelDispositivo::Companion;
+                        let assinatura = if para_companion {
+                            crate::conversa::assinar_conversa_remota_com(
+                                &caminho,
+                                conv_id,
+                                |foto, eventos| companion_rpc::preencher_foto_para_companion(foto, eventos, 0, false),
+                            )
+                        } else {
+                            crate::conversa::assinar_conversa_remota(&caminho, conv_id)
+                        };
+                        match assinatura {
+                            Ok((guard_remoto, mut rx_ev, foto_inicial, geracao_inicial)) => {
                                 geracao_atual = geracao_inicial.max(geracao_atual);
                                 let sub_id = self.prox_sub_id.fetch_add(1, Ordering::Relaxed);
                                 let tx_stream = tx_out.clone();

@@ -586,6 +586,13 @@ export interface AvaliacaoPauloOrq {
   motivo_retorno?: string | null;
 }
 
+export interface PaginaEventosConversa {
+  eventos: Record<string, unknown>[];
+  primeiro_seq: number;
+  tem_mais: boolean;
+  total: number;
+}
+
 export const api = {
   esquema: () => reqComCache<Esquema>("/esquema"),
 
@@ -931,6 +938,11 @@ export const api = {
     reqRedeMutante<{ ok: boolean }>("POST", `/rede/conversas/${conversaId}/assinar`),
   redeDesassinarConversa: (conversaId: number) =>
     reqRedeMutante<{ ok: boolean }>("POST", `/rede/conversas/${conversaId}/desassinar`),
+  eventosAnterioresConversa: (id: number, antesDe: number, limite = 100) =>
+    req<PaginaEventosConversa>(
+      "GET",
+      `/conversas/${id}/eventos?antes_de=${encodeURIComponent(String(antesDe))}&limite=${encodeURIComponent(String(limite))}`,
+    ),
   redeEnviarHandoff: (dados: { item_id?: number; conversa_id?: number }) =>
     reqRedeMutante<HandoffTelaInfo>("POST", "/rede/handoff", dados),
   redeResolverHandoff: (dados: { bancada_id: string; item_uuid?: string | null; conversa_uuid?: string | null }) =>

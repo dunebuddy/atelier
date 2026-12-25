@@ -1,6 +1,9 @@
 import type { MesaAbertaTela } from "./bancadas";
 import type { CanalAtualizacao } from "./atualizador";
+import type { AnaliseAposentarConversa, OpcoesAposentarConversa } from "./components/AposentarConversa";
 // Cliente da API local do atelier (a mesma que o Claude e o MCP usam).
+
+export type { AnaliseAposentarConversa, OpcoesAposentarConversa };
 
 // o teste sem janela (`bun run teste`) aponta para outra porta, ao lado do app aberto
 import { WORKSPACE_DA_JANELA, workspaceNaQuery, marcarTrocaLocal } from "./janela";
@@ -943,6 +946,12 @@ export const api = {
       "GET",
       `/conversas/${id}/eventos?antes_de=${encodeURIComponent(String(antesDe))}&limite=${encodeURIComponent(String(limite))}`,
     ),
+  analisarAposentarConversa: (id: number) =>
+    req<AnaliseAposentarConversa>("GET", `/conversas/${id}/aposentar/analise`),
+  aposentarConversa: (id: number, opcoes: OpcoesAposentarConversa) =>
+    req<ResultadoAposentarConversa>("POST", `/conversas/${id}/aposentar`, opcoes),
+  restaurarConversa: (id: number) =>
+    req<ResultadoRestaurarConversa>("POST", `/conversas/${id}/restaurar`),
   redeEnviarHandoff: (dados: { item_id?: number; conversa_id?: number }) =>
     reqRedeMutante<HandoffTelaInfo>("POST", "/rede/handoff", dados),
   redeResolverHandoff: (dados: { bancada_id: string; item_uuid?: string | null; conversa_uuid?: string | null }) =>
@@ -1305,6 +1314,26 @@ export interface ConversaMetaBastao {
   mandatario_turno_ativo?: string;
   mandatario_turno_id?: string | null;
   ultimo_os?: string;
+  aposentada_em?: string | null;
+  aposentada_zip?: string | null;
+}
+
+export interface ConversaResumo extends ConversaMetaBastao {
+  id: number;
+  item_id: number | null;
+  pai_id?: number | null;
+  titulo: string;
+  agente: string;
+  cwd: string | null;
+  yolo: boolean;
+  arquivada: boolean;
+  atualizada_em: string;
+  mensagens: number;
+  trabalhando?: boolean;
+  pendencias?: number;
+  documento: { id: number | null; codigo: string | null; titulo: string | null };
+  aposentada_em?: string | null;
+  aposentada_zip?: string | null;
 }
 
 export interface ArquivosBaixandoUi {
@@ -1742,6 +1771,34 @@ export interface ResultadoAposentar {
   bytes_zip?: number;
   lixeira?: number;
   bytes_lixeira?: number;
+  aviso?: string | null;
+}
+
+export interface ResultadoAposentarConversa {
+  aposentada: boolean;
+  conversa_id: number;
+  conversa_uuid: string;
+  zip: string;
+  aposentada_em: string;
+  total_eventos: number;
+  arquivos: number;
+  filhas: number;
+  bytes_banco: number;
+  bytes_pasta: number;
+  bytes_zip: number;
+  lixeira: number;
+  bytes_lixeira: number;
+  saidas_ferramentas_incluidas: boolean;
+  aviso?: string | null;
+}
+
+export interface ResultadoRestaurarConversa {
+  restaurada: boolean;
+  conversa_id: number;
+  conversa_uuid: string;
+  total_eventos: number;
+  arquivos: number;
+  filhas: number;
   aviso?: string | null;
 }
 

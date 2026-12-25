@@ -1,9 +1,10 @@
 // O texto do agente (e o dos blocos de texto): markdown com código, tabela e o botão de copiar.
-import { isValidElement, memo, useContext, useDeferredValue, useRef, type ReactNode } from "react";
+import { isValidElement, memo, useContext, useDeferredValue, useMemo, useRef, type ReactNode } from "react";
 import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Reply } from "lucide-react";
-import { Codigo } from "./Codigo";
+import { Codigo, CodigoEmStreamingContext } from "./Codigo";
+import { particionarMarkdown } from "./blocosMarkdown";
 import { ComCopiar, copiarTabela } from "./Copiar";
 import { ImagemExterna } from "./ImagemExterna";
 import { imagemExterna } from "./urlImagem";
@@ -104,13 +105,41 @@ const PARTES = {
   },
 };
 
+function vincularCodigos(texto: string): string {
+  return texto.replace(/(^|[\s(])#([0-9a-f]{7})\b/g, "$1[#$2](atelier://doc/$2)");
+}
+
+const BlocoTextoMd = memo(function BlocoTextoMd({ texto, emStreaming }: { texto: string; emStreaming: boolean }) {
+  const preparado = useMemo(() => vincularCodigos(texto), [texto]);
+  return (
+    <CodigoEmStreamingContext.Provider value={emStreaming}>
+      <ReactMarkdown remarkPlugins={PLUGINS} urlTransform={endereco} components={PARTES}>{preparado}</ReactMarkdown>
+    </CodigoEmStreamingContext.Provider>
+  );
+});
+
 /** Quem clica nos links é quem está em volta (Markdown.tsx e o programa do `mostrar`). */
-export const Texto = memo(function Texto({ texto, className = "" }: { texto: string; className?: string }) {
-  // enquanto o agente escreve, o desenho fica atrás do texto em vez de travar a tela
-  const t = useDeferredValue(texto).replace(/(^|[\s(])#([0-9a-f]{7})\b/g, "$1[#$2](atelier://doc/$2)");
+export const Texto = memo(function Texto({ texto, className = "", emAndamento = false }: { texto: string; className?: string; emAndamento?: boolean }) {
+  // enquanto o agente escreve, o desenho fica atrás do texto em vez de travar a tela;
+  // blocos já fechados ficam memoizados e só o último bloco em andamento é re-parseado.
+  // Quando estabilizada (`emAndamento === false`), renderiza com um único `<ReactMarkdown>` para
+  // preservar 100% de referências `[texto][ref]`, notas de rodapé GFM `[^1]`, listas soltas e fences aninhadas.
+  const t = useDeferredValue(texto);
+  const blocos = useMemo(() => (emAndamento ? particionarMarkdown(t) : null), [emAndamento, t]);
+  if (!emAndamento || !blocos) {
+    return (
+      <div className={`nc-texto ${className}`}>
+        <BlocoTextoMd texto={texto} emStreaming={false} />
+      </div>
+    );
+  }
   return (
     <div className={`nc-texto ${className}`}>
-      <ReactMarkdown remarkPlugins={PLUGINS} urlTransform={endereco} components={PARTES}>{t}</ReactMarkdown>
+      {blocos.map((b, idx) => {
+        const ehUltimo = idx === blocos.length - 1;
+        const blocoEmStreaming = ehUltimo && (emAndamento || b.emCodigoAberto);
+        return <BlocoTextoMd key={idx} texto={b.texto} emStreaming={blocoEmStreaming} />;
+      })}
     </div>
   );
 });

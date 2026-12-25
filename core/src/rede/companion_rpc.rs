@@ -2336,12 +2336,28 @@ pub fn fatiar_pagina_companion(
     limite_visiveis: usize,
     max_bytes: usize,
 ) -> (Vec<Value>, bool, Option<i64>) {
-    let limite_sup = antes_de.map(|a| (a.max(0) as usize).min(eventos.len())).unwrap_or(eventos.len());
+    fatiar_pagina_companion_com_base(eventos, 0, false, antes_de, limite_visiveis, max_bytes)
+}
+
+/// Variante de [`fatiar_pagina_companion`] quando `eventos` já é uma cauda deslocada a partir de `base_seq`
+/// (por exemplo, um `op: "tudo"` paginado emitido pelo ator após `SyncAplicado`).
+pub fn fatiar_pagina_companion_com_base(
+    eventos: &[Value],
+    base_seq: usize,
+    tem_mais_antes: bool,
+    antes_de: Option<i64>,
+    limite_visiveis: usize,
+    max_bytes: usize,
+) -> (Vec<Value>, bool, Option<i64>) {
+    let limite_sup = antes_de
+        .map(|a| (a.max(0) as usize).saturating_sub(base_seq).min(eventos.len()))
+        .unwrap_or(eventos.len());
     let mut fatia: Vec<Value> = Vec::new();
     let mut visiveis = 0usize;
     let mut bytes = 0usize;
     for idx in (0..limite_sup).rev() {
-        let Some(mut c) = compactar_evento_companion(idx, &eventos[idx]) else { continue };
+        let seq = base_seq + idx;
+        let Some(mut c) = compactar_evento_companion(seq, &eventos[idx]) else { continue };
         let visivel = evento_visivel_companion(&c);
         if visivel && visiveis >= limite_visiveis {
             break;
@@ -2367,12 +2383,16 @@ pub fn fatiar_pagina_companion(
     }
     fatia.reverse();
     let primeiro_seq = fatia.first().and_then(|e| e["seq"].as_i64());
-    let corte = primeiro_seq.map(|p| p as usize).unwrap_or(limite_sup);
-    let tem_mais = (0..corte).any(|i| compactar_evento_companion(i, &eventos[i]).is_some_and(|c| evento_visivel_companion(&c)));
+    let corte_local = primeiro_seq
+        .map(|p| (p.max(0) as usize).saturating_sub(base_seq))
+        .unwrap_or(limite_sup);
+    let tem_mais_local = (0..corte_local)
+        .any(|i| compactar_evento_companion(base_seq + i, &eventos[i]).is_some_and(|c| evento_visivel_companion(&c)));
+    let tem_mais = tem_mais_local || tem_mais_antes;
     if antes_de.is_none() {
-        let mut abertas: Vec<Value> = (0..corte)
+        let mut abertas: Vec<Value> = (0..corte_local)
             .filter(|&i| pergunta_aberta_companion(&eventos[i]))
-            .filter_map(|i| compactar_evento_companion(i, &eventos[i]))
+            .filter_map(|i| compactar_evento_companion(base_seq + i, &eventos[i]))
             .collect();
         if !abertas.is_empty() {
             abertas.append(&mut fatia);
@@ -2380,6 +2400,112 @@ pub fn fatiar_pagina_companion(
         }
     }
     (fatia, tem_mais, primeiro_seq)
+}
+
+/// Pagina o histórico para o Companion lendo em lotes diretamente do SQLite (sem carregar a conversa inteira
+/// quando ela não está em `VIVAS`), preservando 100% da semântica de [`fatiar_pagina_companion`].
+fn fatiar_pagina_companion_sqlite(
+    conn: &rusqlite::Connection,
+    conv_id: i64,
+    antes_de: Option<i64>,
+    limite_visiveis: usize,
+    max_bytes: usize,
+) -> Result<(Vec<Value>, bool, Option<i64>), String> {
+    let mut cursor = antes_de;
+    let mut fatia: Vec<Value> = Vec::new();
+    let mut visiveis = 0usize;
+    let mut bytes = 0usize;
+    let mut tem_mais = false;
+    let mut primeiro_seq: Option<i64> = None;
+    let tamanho_lote = (limite_visiveis * 4).clamp(64, 256);
+
+    'outer: loop {
+        let (lote, ha_mais_no_banco, _) = crate::conversa::banco::eventos_janela_com_seq(
+            conn,
+            conv_id,
+            cursor,
+            tamanho_lote,
+            0,
+        )
+        .map_err(|e| e.to_string())?;
+        if lote.is_empty() {
+            break;
+        }
+        let menor_seq_lote = lote[0].0;
+        for (seq, ev) in lote.into_iter().rev() {
+            let Some(mut c) = compactar_evento_companion(seq as usize, &ev) else {
+                continue;
+            };
+            let visivel = evento_visivel_companion(&c);
+            if visivel && visiveis >= limite_visiveis {
+                tem_mais = true;
+                break 'outer;
+            }
+            let mut tam = c.to_string().len();
+            if tam > max_bytes {
+                for campo in ["texto", "comando"] {
+                    if let Some(t) = c[campo].as_str() {
+                        c[campo] = json!(cortar_texto_companion(t, max_bytes / 2));
+                    }
+                }
+                tam = c.to_string().len();
+            }
+            if !fatia.is_empty() && bytes + tam > max_bytes {
+                if visivel {
+                    tem_mais = true;
+                }
+                break 'outer;
+            }
+            bytes += tam;
+            if visivel {
+                visiveis += 1;
+            }
+            primeiro_seq = Some(seq);
+            fatia.push(c);
+        }
+        if !ha_mais_no_banco || menor_seq_lote <= 0 {
+            break;
+        }
+        cursor = Some(menor_seq_lote);
+    }
+
+    fatia.reverse();
+    let corte = primeiro_seq.or(antes_de).unwrap_or(0);
+    if !tem_mais && corte > 0 && primeiro_seq.is_some() {
+        let mut cur = Some(corte);
+        loop {
+            let (lote, mais, _) = crate::conversa::banco::eventos_janela_com_seq(conn, conv_id, cur, 64, 0)
+                .map_err(|e| e.to_string())?;
+            if lote.is_empty() {
+                break;
+            }
+            let menor = lote[0].0;
+            if lote.iter().rev().any(|(s, e)| {
+                compactar_evento_companion(*s as usize, e).is_some_and(|c| evento_visivel_companion(&c))
+            }) {
+                tem_mais = true;
+                break;
+            }
+            if !mais || menor <= 0 {
+                break;
+            }
+            cur = Some(menor);
+        }
+    }
+    if antes_de.is_none() && corte > 0 {
+        let abertas_raw = crate::conversa::banco::perguntas_abertas_antes_de(conn, conv_id, corte)
+            .map_err(|e| e.to_string())?;
+        let mut abertas: Vec<Value> = abertas_raw
+            .into_iter()
+            .filter(|(_, ev)| pergunta_aberta_companion(ev))
+            .filter_map(|(seq, ev)| compactar_evento_companion(seq as usize, &ev))
+            .collect();
+        if !abertas.is_empty() {
+            abertas.append(&mut fatia);
+            fatia = abertas;
+        }
+    }
+    Ok((fatia, tem_mais, primeiro_seq))
 }
 
 fn agente_nao_vazio(valor: &Value) -> Option<&str> {
@@ -2393,10 +2519,14 @@ pub(super) fn filtrar_fila_para_companion(quadro: &mut Value) {
     }
 }
 
-/// Troca os `eventos` de uma foto `op: "tudo"` pela última página leve e anota `tem_mais` e `primeiro_seq`
-/// (campo ausente quando a página é vazia). Vale para a foto inicial de `conversa_assinar` e para qualquer `tudo`
-/// que o ator emitir depois (sync aplicado, desfazer...): o Companion nunca recebe o histórico inteiro.
-pub fn enxugar_foto_para_companion(foto: &mut Value) {
+/// Preenche `foto` (`op: "tudo"`) diretamente a partir de um slice `&[Value]` de eventos sem clonar
+/// o histórico inteiro, anotando `tem_mais` e `primeiro_seq`.
+pub fn preencher_foto_para_companion(
+    foto: &mut Value,
+    eventos: &[Value],
+    base_seq: usize,
+    tem_mais_antes: bool,
+) {
     filtrar_fila_para_companion(foto);
     if agente_nao_vazio(&foto["meta"]["agente"]).is_none()
         && let Some(agente) = agente_nao_vazio(&foto["conversa"]["agente"])
@@ -2404,10 +2534,14 @@ pub fn enxugar_foto_para_companion(foto: &mut Value) {
     {
         foto["meta"]["agente"] = json!(agente);
     }
-    let bruto = foto.get_mut("eventos").map(Value::take).unwrap_or(Value::Null);
-    let eventos: &[Value] = bruto.as_array().map(Vec::as_slice).unwrap_or(&[]);
-    let (pagina, tem_mais, primeiro_seq) =
-        fatiar_pagina_companion(eventos, None, LIMITE_VISIVEIS_FOTO_COMPANION, MAX_BYTES_PAGINA_COMPANION);
+    let (pagina, tem_mais, primeiro_seq) = fatiar_pagina_companion_com_base(
+        eventos,
+        base_seq,
+        tem_mais_antes,
+        None,
+        LIMITE_VISIVEIS_FOTO_COMPANION,
+        MAX_BYTES_PAGINA_COMPANION,
+    );
     foto["op"] = json!("tudo");
     foto["eventos"] = json!(pagina);
     foto["tem_mais"] = json!(tem_mais);
@@ -2419,6 +2553,17 @@ pub fn enxugar_foto_para_companion(foto: &mut Value) {
             }
         }
     }
+}
+
+/// Troca os `eventos` de uma foto `op: "tudo"` pela última página leve e anota `tem_mais` e `primeiro_seq`
+/// (campo ausente quando a página é vazia). Vale para a foto inicial de `conversa_assinar` e para qualquer `tudo`
+/// que o ator emitir depois (sync aplicado, desfazer...): o Companion nunca recebe o histórico inteiro.
+pub fn enxugar_foto_para_companion(foto: &mut Value) {
+    let base_seq = foto["primeiro_seq"].as_u64().unwrap_or(0) as usize;
+    let tem_mais_antes = foto["tem_mais"] == true;
+    let bruto = foto.get_mut("eventos").map(Value::take).unwrap_or(Value::Null);
+    let eventos: &[Value] = bruto.as_array().map(Vec::as_slice).unwrap_or(&[]);
+    preencher_foto_para_companion(foto, eventos, base_seq, tem_mais_antes);
 }
 
 // ---------- Handlers no gerente (colagem em `gerente.rs`: `tratar_mensagem_rpc` chama `tratar_rpc_companion`) ----------
@@ -2866,10 +3011,11 @@ impl RedeGerente {
         let resolver = |c: &mut ConversaParaListar| {
             c.tem_pasta_trabalho =
                 resolver_pasta_trabalho(Path::new(&ctx.caminho), &conn, c.item_id, &c.uuid).is_ok();
-            if crate::conversa::na_memoria(&ctx.caminho, c.id)
-                && let Ok((_, eventos)) = crate::conversa::resumo_para_rpc(&ctx.caminho, c.id)
+            if let Some((perguntas, permissoes)) =
+                crate::conversa::com_eventos_se_viva(&ctx.caminho, c.id, |_, eventos| {
+                    contar_pendencias_eventos(eventos, true)
+                })
             {
-                let (perguntas, permissoes) = contar_pendencias_eventos(&eventos, true);
                 c.pendencias = perguntas + permissoes;
             }
             c.pendencias += ajudas.get(&c.uuid).copied().unwrap_or(0);
@@ -3039,8 +3185,12 @@ impl RedeGerente {
             });
         }
         let alterados = if partes.is_empty() {
-            crate::conversa::resumo_para_rpc(&ctx.caminho, conv_id)
-                .map(|(_, ev)| arquivos_alterados(&ev, &raiz, 20))
+            crate::conversa::com_eventos_se_viva(&ctx.caminho, conv_id, |_, ev| arquivos_alterados(ev, &raiz, 20))
+                .or_else(|| {
+                    crate::conversa::resumo_para_rpc(&ctx.caminho, conv_id)
+                        .ok()
+                        .map(|(_, ev)| arquivos_alterados(&ev, &raiz, 20))
+                })
                 .unwrap_or_default()
         } else {
             Vec::new()
@@ -3115,9 +3265,12 @@ impl RedeGerente {
             }
         }
         let diff = if incluir_diff {
-            crate::conversa::resumo_para_rpc(&ctx.caminho, conv_id)
-                .ok()
-                .and_then(|(_, ev)| diff_do_arquivo(&ev, &rel, &raiz))
+            crate::conversa::com_eventos_se_viva(&ctx.caminho, conv_id, |_, ev| diff_do_arquivo(ev, &rel, &raiz))
+                .unwrap_or_else(|| {
+                    crate::conversa::resumo_para_rpc(&ctx.caminho, conv_id)
+                        .ok()
+                        .and_then(|(_, ev)| diff_do_arquivo(&ev, &rel, &raiz))
+                })
         } else {
             None
         };
@@ -3192,13 +3345,23 @@ impl RedeGerente {
         let ctx = self.ctx_companion(par_pub, workspace_id)?;
         let conn = Self::abrir_banco_leitura(&ctx)?;
         let (conv_id, _) = Self::conversa_sob_mandato(&conn, &ctx, conversa_uuid)?;
-        drop(conn);
-        let (_, eventos) = crate::conversa::resumo_para_rpc(&ctx.caminho, conv_id).map_err(erro_interno)?;
         let limite = limite
             .unwrap_or(LIMITE_VISIVEIS_HISTORICO_PADRAO)
             .clamp(1, LIMITE_VISIVEIS_HISTORICO_MAX) as usize;
         let (eventos, tem_mais, primeiro_seq) =
-            fatiar_pagina_companion(&eventos, antes_de, limite, MAX_BYTES_PAGINA_COMPANION);
+            match crate::conversa::com_eventos_se_viva(&ctx.caminho, conv_id, |_, evs| {
+                fatiar_pagina_companion(evs, antes_de, limite, MAX_BYTES_PAGINA_COMPANION)
+            }) {
+                Some(pagina) => pagina,
+                None => fatiar_pagina_companion_sqlite(
+                    &conn,
+                    conv_id,
+                    antes_de,
+                    limite,
+                    MAX_BYTES_PAGINA_COMPANION,
+                )
+                .map_err(erro_interno)?,
+            };
         Ok(MensagemRpc::ConversaHistoricoResp {
             request_uuid: request_uuid.to_string(),
             ok: true,
@@ -3698,10 +3861,18 @@ impl RedeGerente {
                 if c.pendencias == 0 && !viva {
                     continue;
                 }
-                let Ok((_, eventos)) = crate::conversa::resumo_para_rpc(&ctx.caminho, c.id) else {
-                    continue;
+                let pends = match crate::conversa::com_eventos_se_viva(&ctx.caminho, c.id, |_, eventos| {
+                    pendencias_de_conversa(eventos, true, &c.uuid)
+                }) {
+                    Some(p) => p,
+                    None => {
+                        let Ok((_, eventos)) = crate::conversa::resumo_para_rpc(&ctx.caminho, c.id) else {
+                            continue;
+                        };
+                        pendencias_de_conversa(&eventos, viva, &c.uuid)
+                    }
                 };
-                for (tipo, idx, titulo, payload) in pendencias_de_conversa(&eventos, viva, &c.uuid) {
+                for (tipo, idx, titulo, payload) in pends {
                     let eid = evento_id_pendencia(tipo, &bid, &c.uuid, idx);
                     vigentes.insert(eid.clone());
                     self.companion.publicar_sinal_com_contexto(
@@ -4762,5 +4933,70 @@ mod testes {
         );
         assert_eq!(pag.iter().map(|c| c.conversa_uuid.as_str()).collect::<Vec<_>>(), ["b", "c"]);
         assert_eq!(prox, Some(2));
+    }
+
+    #[test]
+    fn fatiar_pagina_companion_sqlite_tem_paridade_com_slice_e_preserva_pergunta_antiga() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::migrar(&conn).unwrap();
+        let cid = crate::conversa::banco::criar(&conn, None, "claude", None, "Comp", &json!({})).unwrap();
+
+        let mut eventos = Vec::new();
+        // seq 0: pergunta aberta antiga
+        eventos.push(json!({ "tipo": "pergunta", "spec": { "pergunta": "Qual?" }, "resposta": null, "hora": "h" }));
+        for i in 1..=35 {
+            if i % 3 == 0 {
+                // bastidor (pensamento) não conta como visível
+                eventos.push(json!({ "tipo": "pensamento", "texto": format!("p-{i}"), "hora": "h" }));
+            } else {
+                eventos.push(json!({ "tipo": "texto", "texto": format!("m-{i}"), "hora": "h" }));
+            }
+        }
+        for (seq, ev) in eventos.iter().enumerate() {
+            crate::conversa::banco::gravar_evento(&conn, cid, seq, ev).unwrap();
+        }
+
+        // Foto inicial (antes_de = None): inclui a pergunta aberta antiga no topo + últimas 10 visíveis
+        let esperado_0 = fatiar_pagina_companion(&eventos, None, 10, MAX_BYTES_PAGINA_COMPANION);
+        let obtido_0 = fatiar_pagina_companion_sqlite(&conn, cid, None, 10, MAX_BYTES_PAGINA_COMPANION).unwrap();
+        assert_eq!(obtido_0, esperado_0);
+        assert_eq!(obtido_0.0[0]["seq"], 0);
+        assert!(obtido_0.1, "deve haver mais eventos anteriores");
+
+        // Página anterior (antes_de = primeiro_seq): não repete pergunta antiga fora do cursor
+        let cursor = obtido_0.2;
+        let esperado_1 = fatiar_pagina_companion(&eventos, cursor, 10, MAX_BYTES_PAGINA_COMPANION);
+        let obtido_1 = fatiar_pagina_companion_sqlite(&conn, cid, cursor, 10, MAX_BYTES_PAGINA_COMPANION).unwrap();
+        assert_eq!(obtido_1, esperado_1);
+
+        // Última página até o começo
+        let esperado_2 = fatiar_pagina_companion(&eventos, obtido_1.2, 50, MAX_BYTES_PAGINA_COMPANION);
+        let obtido_2 = fatiar_pagina_companion_sqlite(&conn, cid, obtido_1.2, 50, MAX_BYTES_PAGINA_COMPANION).unwrap();
+        assert_eq!(obtido_2, esperado_2);
+        assert!(!obtido_2.1, "chegou ao início");
+    }
+
+    #[test]
+    fn enxugar_foto_para_companion_preserva_seq_absoluto_de_foto_desktop_paginada() {
+        let mut foto = json!({
+            "op": "tudo",
+            "conversa": { "id": 1, "agente": "claude" },
+            "primeiro_seq": 500,
+            "tem_mais": true,
+            "total_eventos": 503,
+            "eventos": [
+                { "tipo": "usuario", "texto": "oi" },
+                { "tipo": "texto", "texto": "olá" },
+                { "tipo": "texto", "texto": "fim" },
+            ],
+        });
+        enxugar_foto_para_companion(&mut foto);
+        let evs = foto["eventos"].as_array().unwrap();
+        assert_eq!(evs.len(), 3);
+        assert_eq!(evs[0]["seq"], 500);
+        assert_eq!(evs[1]["seq"], 501);
+        assert_eq!(evs[2]["seq"], 502);
+        assert_eq!(foto["primeiro_seq"], 500);
+        assert_eq!(foto["tem_mais"], true);
     }
 }

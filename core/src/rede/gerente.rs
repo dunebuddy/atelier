@@ -94,10 +94,10 @@ use super::tela_captura::FabricaBackendTela;
 use super::tela_seguranca::{ConfigTelaRemota, EstadoConfigTela, PeerTela, TemposTela};
 use super::tela_servidor::{AmbienteHospedeiroTela, IdentidadeHospedeiro, RespostaAbrirTela, ServidorTela};
 use super::sync_p1::{
-    aplicar_lote_remoto_com_supressao, caminho_relativo_no_workspace, contar_conflitos_texto_workspace,
-    contar_pendencias_workspace, ler_estado_watermark, ler_lote_para_peer, ler_ultimo_seq_recebido,
-    max_seq_para_peer, registrar_ack_enviado, semear_sync_ops_iniciais,
-    verificar_e_atualizar_encarnacao_peer,
+    ResultadoAplicacaoLote, aplicar_lote_remoto_com_supressao, caminho_relativo_no_workspace,
+    contar_conflitos_texto_workspace, contar_pendencias_workspace, ler_estado_watermark,
+    ler_lote_para_peer, ler_ultimo_seq_recebido, max_seq_para_peer, registrar_ack_enviado,
+    semear_sync_ops_iniciais, verificar_e_atualizar_encarnacao_peer,
 };
 use super::watcher::{
     WorkspaceVigiada, ControleWatcher, DEBOUNCE_WATCHER_PADRAO, MapaSupressaoEco, WatcherWorkspaces,
@@ -868,6 +868,59 @@ pub(super) struct CacheSegurancaCarga {
     pub(super) suspensos: HashSet<[u8; 32]>,
     pub(super) workspaces_autorizados: HashMap<[u8; 32], HashSet<String>>,
     pub(super) versoes_workspace: HashMap<String, u32>,
+}
+
+/// Limite de entradas nos mapas de throttle de eventos WS para evitar crescimento ilimitado.
+const TETO_MAPA_WS_PROGRESSO: usize = 256;
+const TETO_MAPA_WS_MUDOU_CARGA: usize = 128;
+const TTL_MAPA_WS_THROTTLE: Duration = Duration::from_secs(60);
+
+/// Insere `chave` em um mapa de throttle removendo entradas expiradas (e a mais antiga se ainda
+/// estiver no teto) para manter uso de memória limitado.
+fn inserir_throttle_com_teto<K: Eq + std::hash::Hash + Clone>(
+    mapa: &mut HashMap<K, Instant>,
+    chave: K,
+    agora: Instant,
+    teto: usize,
+    ttl: Duration,
+) {
+    if !mapa.contains_key(&chave) && mapa.len() >= teto {
+        mapa.retain(|_, t| agora.saturating_duration_since(*t) < ttl);
+        while mapa.len() >= teto {
+            let Some(mais_antiga) = mapa
+                .iter()
+                .min_by_key(|(_, t)| *t)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            mapa.remove(&mais_antiga);
+        }
+    }
+    mapa.insert(chave, agora);
+}
+
+/// Decide se um lote P1 remoto deve disparar `{"acao": "mudou"}` na UI.
+/// Lotes exclusivamente de conversa/tarefa não alteram `dominio_versao` nem geram conflito de
+/// domínio/arquivo, evitando recargas desnecessárias da tela durante sync de chat.
+fn deve_emitir_mudou_lote_p1(
+    versao_dominio_antes: i64,
+    versao_dominio_depois: i64,
+    res: &ResultadoAplicacaoLote,
+) -> bool {
+    if res.aplicadas == 0 && res.conflitos_salvos == 0 {
+        return false;
+    }
+    let dominio_mudou = versao_dominio_antes == 0
+        || versao_dominio_depois == 0
+        || versao_dominio_depois != versao_dominio_antes;
+    let conflito_ou_arquivo = res.conflitos_salvos > 0
+        || res.arquivos_conflito_salvos > 0
+        || res.acoes_disco_aplicadas > 0
+        || !res.backups_conflito_salvos.is_empty()
+        || !res.arquivos_remotos_novos.is_empty()
+        || !res.arquivos_removidos.is_empty();
+    dominio_mudou || conflito_ou_arquivo
 }
 
 /// Gerenciador principal da Rede Pessoal do Atelier.
@@ -12232,6 +12285,7 @@ impl RedeGerente {
             .map_err(|e| ErroRede::Io(e.to_string()))?;
         let conn = crate::db::abrir_conexao_sync(&workspace::banco_da(&caminho), &dev)?;
 
+        let versao_dominio_antes = crate::db::dominio_versao(&conn);
         let res = aplicar_lote_remoto_com_supressao(
             &conn,
             Some(Path::new(&caminho)),
@@ -12245,6 +12299,7 @@ impl RedeGerente {
             agora_ms() as i64,
             Some(self.supressao_eco.as_ref()),
         )?;
+        let versao_dominio_depois = crate::db::dominio_versao(&conn);
 
         // Pós-aplicação P1 de `sync_arquivos`: contabiliza conflitos de arquivo, prepara
         // staging FORA de `fila_carga.lock()` (M5) e só segura o lock para operações rápidas em RAM.
@@ -12315,7 +12370,9 @@ impl RedeGerente {
 
         // Emite `mudou` e `conflito_salvo` imediatamente após o commit e ANTES de avançar
         // `fronteira_p1`, eliminando qualquer janela entre o dado gravado no SQLite e o broadcast.
-        if res.aplicadas > 0 || res.conflitos_salvos > 0 {
+        // Lotes exclusivamente de conversa/tarefa não alteram `dominio_versao` nem geram conflito
+        // de domínio/arquivo, evitando recargas desnecessárias da UI durante sync de chat.
+        if deve_emitir_mudou_lote_p1(versao_dominio_antes, versao_dominio_depois, &res) {
             self.emitir_tela(json!({
                 "acao": "mudou",
                 "bancada": chave_da_tela(&caminho),
@@ -13292,14 +13349,21 @@ impl RedeGerente {
 
                 match prep {
                     Ok(Ok((caminho, conv_id, mut geracao_atual, papel_assinante))) => {
-                        match crate::conversa::assinar_conversa_remota(&caminho, conv_id) {
-                            Ok((guard_remoto, mut rx_ev, mut foto_inicial, geracao_inicial)) => {
-                                // Companion: foto enxuta (última página leve) + deltas compactos; as páginas
-                                // anteriores vêm sob demanda por `conversa_historico_req`. `Par` não muda nada.
-                                let para_companion = papel_assinante == PapelDispositivo::Companion;
-                                if para_companion {
-                                    companion_rpc::enxugar_foto_para_companion(&mut foto_inicial);
-                                }
+                        // Companion: foto enxuta (última página leve, fatiada direto sem clonar o histórico)
+                        // + deltas compactos; as páginas anteriores vêm sob demanda por `conversa_historico_req`.
+                        // `Par` não muda nada.
+                        let para_companion = papel_assinante == PapelDispositivo::Companion;
+                        let assinatura = if para_companion {
+                            crate::conversa::assinar_conversa_remota_com(
+                                &caminho,
+                                conv_id,
+                                |foto, eventos| companion_rpc::preencher_foto_para_companion(foto, eventos, 0, false),
+                            )
+                        } else {
+                            crate::conversa::assinar_conversa_remota(&caminho, conv_id)
+                        };
+                        match assinatura {
+                            Ok((guard_remoto, mut rx_ev, foto_inicial, geracao_inicial)) => {
                                 geracao_atual = geracao_inicial.max(geracao_atual);
                                 let sub_id = self.prox_sub_id.fetch_add(1, Ordering::Relaxed);
                                 let tx_stream = tx_out.clone();
@@ -16533,7 +16597,13 @@ impl RedeGerente {
                     false
                 }
                 _ => {
-                    mapa.insert(chave, agora);
+                    inserir_throttle_com_teto(
+                        &mut mapa,
+                        chave,
+                        agora,
+                        TETO_MAPA_WS_PROGRESSO,
+                        TTL_MAPA_WS_THROTTLE,
+                    );
                     true
                 }
             }
@@ -17005,7 +17075,13 @@ impl RedeGerente {
                             false
                         }
                         _ => {
-                            mapa.insert(item.workspace_id.clone(), agora);
+                            inserir_throttle_com_teto(
+                                &mut mapa,
+                                item.workspace_id.clone(),
+                                agora,
+                                TETO_MAPA_WS_MUDOU_CARGA,
+                                TTL_MAPA_WS_THROTTLE,
+                            );
                             true
                         }
                     }
@@ -22205,6 +22281,83 @@ mod testes {
             let e = resolver_workspaces_autorizados(&pedidas(&[item]), &cands).unwrap_err();
             assert!(e.to_string().contains("não está compartilhada"), "{item}: {e}");
         }
+    }
+
+    #[test]
+    fn filtro_mudou_p1_ignora_lote_so_de_conversa_e_emite_para_dominio_e_conflitos() {
+        let base = ResultadoAplicacaoLote {
+            ate_seq: 1,
+            seqs_aplicados: vec![1],
+            ultimo_hlc: "h1".into(),
+            aplicadas: 3,
+            enfileiradas_inbox: 0,
+            conflitos_salvos: 0,
+            inbox_pendentes: 0,
+            conversa_ids_afetados: vec![42],
+            arquivos_remotos_novos: vec![],
+            arquivos_removidos: vec![],
+            arquivos_conflito_salvos: 0,
+            acoes_disco_aplicadas: 0,
+            backups_conflito_salvos: vec![],
+        };
+        // Lote apenas de conversa: dominio_versao não mudou, zero conflito e zero arquivo -> não emite "mudou"
+        assert!(!deve_emitir_mudou_lote_p1(10, 10, &base));
+
+        // Lote vazio: nunca emite
+        let vazio = ResultadoAplicacaoLote { aplicadas: 0, ..base.clone() };
+        assert!(!deve_emitir_mudou_lote_p1(10, 11, &vazio));
+
+        // Domínio mudou (itens/notas/tipos/etc.) -> emite
+        assert!(deve_emitir_mudou_lote_p1(10, 11, &base));
+
+        // Versão 0 (indisponível) -> conservador, emite
+        assert!(deve_emitir_mudou_lote_p1(0, 0, &base));
+
+        // Conflito salvo -> emite mesmo se versão igual
+        let com_conflito = ResultadoAplicacaoLote { conflitos_salvos: 1, ..base.clone() };
+        assert!(deve_emitir_mudou_lote_p1(10, 10, &com_conflito));
+
+        // Mudança de arquivo (novo/removido/conflito) -> emite
+        let com_arquivo = ResultadoAplicacaoLote {
+            arquivos_remotos_novos: vec!["u1".into()],
+            ..base.clone()
+        };
+        assert!(deve_emitir_mudou_lote_p1(10, 10, &com_arquivo));
+        let com_remocao = ResultadoAplicacaoLote {
+            arquivos_removidos: vec!["u2".into()],
+            ..base.clone()
+        };
+        assert!(deve_emitir_mudou_lote_p1(10, 10, &com_remocao));
+
+        // Rename/move/dedup de arquivo em disco sem fila P2 ainda emite "mudou"
+        let com_acao_disco = ResultadoAplicacaoLote {
+            acoes_disco_aplicadas: 1,
+            ..base
+        };
+        assert!(deve_emitir_mudou_lote_p1(10, 10, &com_acao_disco));
+    }
+
+    #[test]
+    fn inserir_throttle_com_teto_limpa_expirados_e_respeita_limite() {
+        let mut mapa: HashMap<u32, Instant> = HashMap::new();
+        let agora = Instant::now();
+        let antigo = agora.checked_sub(Duration::from_secs(120)).unwrap_or(agora);
+        // Insere entradas expiradas até atingir o teto
+        for k in 0..4 {
+            mapa.insert(k, antigo);
+        }
+        inserir_throttle_com_teto(&mut mapa, 100, agora, 4, Duration::from_secs(60));
+        // Todas as 4 expiradas foram limpas, sobrando apenas a nova
+        assert_eq!(mapa.len(), 1);
+        assert!(mapa.contains_key(&100));
+
+        // Enche com entradas recentes até além do teto: nunca passa de `teto`
+        for k in 101..110 {
+            inserir_throttle_com_teto(&mut mapa, k, agora, 4, Duration::from_secs(60));
+            assert!(mapa.len() <= 4);
+        }
+        assert_eq!(mapa.len(), 4);
+        assert!(mapa.contains_key(&109));
     }
 
     #[test]

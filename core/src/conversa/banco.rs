@@ -1067,6 +1067,143 @@ fn esta_referenciado(marcador: &str, referencias: &[String]) -> bool {
     })
 }
 
+/// Página de eventos retornada por [`eventos_janela`].
+#[derive(Clone, Debug)]
+pub struct PaginaEventos {
+    /// Eventos em ordem crescente de `seq`.
+    pub eventos: Vec<Value>,
+    /// `seq` absoluto do primeiro evento em `eventos` (`0` quando vazio).
+    pub primeiro_seq: i64,
+    /// `true` quando há eventos mais antigos (`seq < primeiro_seq`) no SQLite.
+    pub tem_mais: bool,
+    /// Total de eventos gravados para a conversa no SQLite.
+    pub total: i64,
+}
+
+/// Conta quantos eventos existem no SQLite para a conversa `id` (sem carregar payloads).
+pub fn contar_eventos(conn: &Connection, id: i64) -> Res<i64> {
+    conn.query_row("SELECT COUNT(*) FROM conversa_eventos WHERE conversa_id = ?1", [id], |r| r.get(0))
+        .map_err(Erro::from)
+}
+
+/// Lê um único evento da conversa pelo seu `seq` absoluto (sem carregar os demais eventos).
+pub fn ler_evento(conn: &Connection, id: i64, seq: i64) -> Res<Option<Value>> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT dados FROM conversa_eventos WHERE conversa_id = ?1 AND seq = ?2",
+            params![id, seq],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(raw.and_then(|s| serde_json::from_str(&s).ok()))
+}
+
+/// Lê uma página decrescente de `(seq, Value)` a partir de `antes_de` (exclusivo; `None` = fim da conversa),
+/// respeitando `limite` e `max_bytes` (garantindo ao menos 1 evento quando houver) e devolve em ordem crescente
+/// de `seq`, junto com `(tem_mais, total)`.
+pub fn eventos_janela_com_seq(
+    conn: &Connection,
+    id: i64,
+    antes_de: Option<i64>,
+    limite: usize,
+    max_bytes: usize,
+) -> Res<(Vec<(i64, Value)>, bool, i64)> {
+    let total = contar_eventos(conn, id)?;
+    if total == 0 {
+        return Ok((Vec::new(), false, 0));
+    }
+    let lim = limite.max(1);
+    let busca_lim = (lim + 1) as i64;
+    let mut itens: Vec<(i64, Value)> = Vec::with_capacity(lim.min(256));
+    let mut bytes = 0usize;
+    let mut sobrou = false;
+
+    let mut consumir = |mut rows: rusqlite::Rows<'_>| -> rusqlite::Result<()> {
+        while let Some(r) = rows.next()? {
+            let seq: i64 = r.get(0)?;
+            let dados: String = r.get(1)?;
+            if itens.len() >= lim {
+                sobrou = true;
+                break;
+            }
+            let tam = dados.len();
+            if !itens.is_empty() && max_bytes > 0 && bytes + tam > max_bytes {
+                sobrou = true;
+                break;
+            }
+            if let Ok(v) = serde_json::from_str::<Value>(&dados) {
+                bytes += tam;
+                itens.push((seq, v));
+            }
+        }
+        Ok(())
+    };
+
+    match antes_de {
+        Some(cursor) => {
+            if cursor <= 0 {
+                return Ok((Vec::new(), false, total));
+            }
+            let mut st = conn.prepare(
+                "SELECT seq, dados FROM conversa_eventos \
+                 WHERE conversa_id = ?1 AND seq < ?2 \
+                 ORDER BY seq DESC LIMIT ?3",
+            )?;
+            let rows = st.query(params![id, cursor, busca_lim])?;
+            consumir(rows)?;
+        }
+        None => {
+            let mut st = conn.prepare(
+                "SELECT seq, dados FROM conversa_eventos \
+                 WHERE conversa_id = ?1 \
+                 ORDER BY seq DESC LIMIT ?2",
+            )?;
+            let rows = st.query(params![id, busca_lim])?;
+            consumir(rows)?;
+        }
+    }
+
+    itens.reverse();
+    Ok((itens, sobrou, total))
+}
+
+/// Consulta paginada de eventos da conversa por `seq` (sem carregar a conversa inteira).
+/// Retorna eventos em ordem crescente de `seq`, respeitando `limite` e `max_bytes` (garantindo ao menos 1 evento se houver).
+pub fn eventos_janela(
+    conn: &Connection,
+    id: i64,
+    antes_de: Option<i64>,
+    limite: usize,
+    max_bytes: usize,
+) -> Res<PaginaEventos> {
+    let (itens, tem_mais, total) = eventos_janela_com_seq(conn, id, antes_de, limite, max_bytes)?;
+    let primeiro_seq = itens.first().map(|(s, _)| *s).unwrap_or(0);
+    let eventos = itens.into_iter().map(|(_, v)| v).collect();
+    Ok(PaginaEventos { eventos, primeiro_seq, tem_mais, total })
+}
+
+/// Perguntas ainda abertas com `seq < antes_de`, em ordem crescente de `seq` (usado na foto inicial paginada
+/// do Companion fora de `VIVAS` sem carregar o histórico inteiro).
+pub fn perguntas_abertas_antes_de(conn: &Connection, id: i64, antes_de: i64) -> Res<Vec<(i64, Value)>> {
+    if antes_de <= 0 {
+        return Ok(Vec::new());
+    }
+    let mut st = conn.prepare(
+        "SELECT seq, dados FROM conversa_eventos \
+         WHERE conversa_id = ?1 AND seq < ?2 AND tipo = 'pergunta' \
+           AND json_extract(dados, '$.resposta') IS NULL \
+           AND json_extract(dados, '$.dispensada') IS NOT 1 \
+           AND json_extract(dados, '$.ignorada') IS NOT 1 \
+         ORDER BY seq ASC",
+    )?;
+    let v = st
+        .query_map(params![id, antes_de], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+        .filter_map(|x| x.ok())
+        .filter_map(|(seq, s)| serde_json::from_str(&s).ok().map(|v| (seq, v)))
+        .collect();
+    Ok(v)
+}
+
 pub fn eventos(conn: &Connection, id: i64) -> Res<Vec<Value>> {
     let mut st = conn.prepare("SELECT dados FROM conversa_eventos WHERE conversa_id = ? ORDER BY seq")?;
     let v = st
@@ -1645,5 +1782,70 @@ mod testes_sync {
         assert_eq!(l_ext.estado["cwd_origem"], json!("/opt/externo/repo"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn contar_ler_e_paginar_eventos_janela_por_seq_e_bytes() {
+        let c = banco_mem();
+        let cid = criar(&c, None, "claude", None, "Paginada", &json!({})).unwrap();
+
+        // Conversa vazia
+        assert_eq!(contar_eventos(&c, cid).unwrap(), 0);
+        assert_eq!(ler_evento(&c, cid, 0).unwrap(), None);
+        let vazia = eventos_janela(&c, cid, None, 10, 100_000).unwrap();
+        assert!(vazia.eventos.is_empty());
+        assert_eq!(vazia.primeiro_seq, 0);
+        assert!(!vazia.tem_mais);
+        assert_eq!(vazia.total, 0);
+
+        // Grava 10 eventos (seq 0..9)
+        for i in 0..10 {
+            gravar_evento(
+                &c,
+                cid,
+                i,
+                &json!({ "tipo": "texto", "texto": format!("msg-{i}"), "hora": "h" }),
+            )
+            .unwrap();
+        }
+        assert_eq!(contar_eventos(&c, cid).unwrap(), 10);
+        assert_eq!(ler_evento(&c, cid, 4).unwrap().unwrap()["texto"], json!("msg-4"));
+        assert_eq!(ler_evento(&c, cid, 99).unwrap(), None);
+
+        // 1ª página: últimos 4 (seq 6, 7, 8, 9)
+        let p1 = eventos_janela(&c, cid, None, 4, 1_000_000).unwrap();
+        assert_eq!(p1.total, 10);
+        assert_eq!(p1.primeiro_seq, 6);
+        assert!(p1.tem_mais);
+        let t1: Vec<&str> = p1.eventos.iter().map(|e| e["texto"].as_str().unwrap()).collect();
+        assert_eq!(t1, vec!["msg-6", "msg-7", "msg-8", "msg-9"]);
+
+        // 2ª página: antes_de = 6, limite 4 (seq 2, 3, 4, 5)
+        let p2 = eventos_janela(&c, cid, Some(p1.primeiro_seq), 4, 1_000_000).unwrap();
+        assert_eq!(p2.primeiro_seq, 2);
+        assert!(p2.tem_mais);
+        let t2: Vec<&str> = p2.eventos.iter().map(|e| e["texto"].as_str().unwrap()).collect();
+        assert_eq!(t2, vec!["msg-2", "msg-3", "msg-4", "msg-5"]);
+
+        // 3ª página: antes_de = 2, limite 4 (seq 0, 1) -> fim
+        let p3 = eventos_janela(&c, cid, Some(p2.primeiro_seq), 4, 1_000_000).unwrap();
+        assert_eq!(p3.primeiro_seq, 0);
+        assert!(!p3.tem_mais);
+        let t3: Vec<&str> = p3.eventos.iter().map(|e| e["texto"].as_str().unwrap()).collect();
+        assert_eq!(t3, vec!["msg-0", "msg-1"]);
+
+        // Corte por max_bytes garantindo ao menos 1 evento mesmo se ele exceder max_bytes
+        gravar_evento(
+            &c,
+            cid,
+            10,
+            &json!({ "tipo": "texto", "texto": "x".repeat(500), "hora": "h" }),
+        )
+        .unwrap();
+        let p_bytes = eventos_janela(&c, cid, None, 10, 100).unwrap();
+        assert_eq!(p_bytes.eventos.len(), 1);
+        assert_eq!(p_bytes.primeiro_seq, 10);
+        assert!(p_bytes.tem_mais);
+        assert_eq!(p_bytes.total, 11);
     }
 }

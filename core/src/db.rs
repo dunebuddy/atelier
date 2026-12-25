@@ -2771,6 +2771,8 @@ pub struct Filtro {
     pub sql: Option<String>,
     /// só os favoritos (a estrela)
     pub favoritos: bool,
+    /// quais propriedades de fórmula calcular (`None` = todas; `Some(vec![])` = nenhuma; `Some(ids)` = só essas)
+    pub formulas: Option<Vec<i64>>,
 }
 
 /// Onde está o "concluído" de cada tipo: as opções de histórico de cada propriedade de status (a do tipo, se ele
@@ -3180,7 +3182,7 @@ pub fn listar_itens(conn: &Connection, f: &Filtro) -> Res<Vec<Item>> {
             }
         }
     }
-    crate::formulas::calcular(conn, &mut itens)?;
+    crate::formulas::calcular_selecionadas(conn, &mut itens, f.formulas.as_deref())?;
     Ok(itens)
 }
 
@@ -3233,6 +3235,7 @@ fn clone_filtro(f: &Filtro) -> Filtro {
         concluidos: f.concluidos.clone(),
         sql: f.sql.clone(),
         favoritos: f.favoritos,
+        formulas: f.formulas.clone(),
     }
 }
 

@@ -6,9 +6,11 @@ import App from "./App";
 import { JanelaSolta, ROTA_SOLTA } from "./components/JanelaSolta";
 import { ouvirErrosSoltos, Quebrou } from "./components/Quebrou";
 import { MenuDeContexto } from "./menuContexto";
+import { iniciarObservadorLongTasks } from "./telemetria";
 import "./styles.css";
 
 ouvirErrosSoltos();
+iniciarObservadorLongTasks();
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>
     <Quebrou onde="app" global>

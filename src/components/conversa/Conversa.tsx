@@ -25,7 +25,7 @@ import { Formulario, Pergunta, PerguntaRecolhida } from "./Formulario";
 import { Copiar } from "./componentes/Copiar";
 import { WORKSPACE_DA_JANELA } from "../../janela";
 import { useVisivel, VisivelContext } from "../../visivel";
-import type { EstadoAtividade } from "./cacheConversa";
+import { lerEstadoHibernado, salvarEstadoHibernado, type EstadoAtividade } from "./cacheConversa";
 import { cronometro } from "../../telemetria";
 import { Lateral, useGuardada, type SecaoLateral } from "./Lateral";
 import { conversaVista, notificar } from "../../notificacoes";
@@ -38,7 +38,19 @@ import { ehTextoGrande, extensaoDoTexto, formatarLinhas, formatarTamanho, TAMANH
 import { useSoltarArquivos } from "../../soltar";
 import { bate, combinacao } from "../../atalhos";
 import { AGENTES, IDS, nomeDo, Pontinhos, Selo, Trabalhando, type AgenteId } from "./agentes";
-import { calcularDiffCompleto, consolidarEdicoes, type DiffConsolidado } from "./diff";
+import { calcularDiffCompleto, consolidarEdicoes, contarLinhasDiff, type DiffConsolidado } from "./diff";
+import {
+  aplicarPaginaAnterior,
+  calcularRecorteJanela,
+  expandirAposPrepend,
+  expandirJanela,
+  expandirParaIncluirSeq,
+  janelaInicial,
+  localParaSeq,
+  seqParaLocal,
+  totalOcultosComServidor,
+  type EstadoJanelaEventos,
+} from "./janelaEventos";
 import { Stat, VistaDiff } from "./VistaDiff";
 import { hora, nomeDoDia } from "./hora";
 import { abrirChamada, IdDaConversa } from "./daConversa";
@@ -390,12 +402,103 @@ function eventoCritico(ev: Ev | undefined): boolean {
   }
 }
 
+interface DeltaVivo {
+  texto: string;
+  fim?: string;
+}
+
+/**
+ * Canal reativo leve para chunks `op: "anexa"` em eventos de texto/pensamento já existentes.
+ * Evita clonar o array `eventos` e re-executar todos os `useMemo` O(N) da conversa a cada delta de streaming;
+ * ao final do turno (ou ao chegar um evento estrutural novo), o texto acumulado é consolidado no array `eventos`.
+ */
+class StreamTextoStore {
+  private mapa = new Map<number, DeltaVivo>();
+  private ouvintes = new Map<number, Set<() => void>>();
+  private aoCrescer = new Set<() => void>();
+
+  obter(i: number): DeltaVivo | undefined {
+    return this.mapa.get(i);
+  }
+
+  tem(): boolean {
+    return this.mapa.size > 0;
+  }
+
+  anexar(i: number, trecho: string, fim?: string) {
+    const ant = this.mapa.get(i);
+    this.mapa.set(i, {
+      texto: (ant?.texto ?? "") + trecho,
+      fim: fim ?? ant?.fim,
+    });
+    this.ouvintes.get(i)?.forEach((f) => f());
+    this.aoCrescer.forEach((f) => f());
+  }
+
+  consumirTodos(): Map<number, DeltaVivo> {
+    if (this.mapa.size === 0) return new Map();
+    const copia = this.mapa;
+    this.mapa = new Map();
+    for (const i of copia.keys()) this.ouvintes.get(i)?.forEach((f) => f());
+    return copia;
+  }
+
+  limpar() {
+    if (this.mapa.size === 0) return;
+    const ids = [...this.mapa.keys()];
+    this.mapa.clear();
+    for (const i of ids) this.ouvintes.get(i)?.forEach((f) => f());
+  }
+
+  assinar(i: number, cb: () => void): () => void {
+    let s = this.ouvintes.get(i);
+    if (!s) {
+      s = new Set();
+      this.ouvintes.set(i, s);
+    }
+    s.add(cb);
+    return () => {
+      s!.delete(cb);
+      if (s!.size === 0) this.ouvintes.delete(i);
+    };
+  }
+
+  assinarCrescimento(cb: () => void): () => void {
+    this.aoCrescer.add(cb);
+    return () => {
+      this.aoCrescer.delete(cb);
+    };
+  }
+}
+
+const StreamTextoContext = createContext<StreamTextoStore | null>(null);
+
+function useDeltaTexto(i: number): DeltaVivo | undefined {
+  const stream = useContext(StreamTextoContext);
+  const [, setTick] = useState(0);
+  useEffect(() => (stream ? stream.assinar(i, () => setTick((n) => n + 1)) : undefined), [stream, i]);
+  return stream?.obter(i);
+}
+
 function useConversa(id: number, visivel: boolean) {
   const [meta, setMeta] = useState<Meta | null>(null);
   const metaRef = useRef<Meta | null>(null);
   metaRef.current = meta;
   const turnoRemotoConfirmadoRef = useRef(0);
   const [eventos, setEventos] = useState<Ev[]>([]);
+  const eventosAtualRef = useRef<Ev[]>([]);
+  eventosAtualRef.current = eventos;
+  const [baseSeq, setBaseSeq] = useState(0);
+  const baseSeqRef = useRef(0);
+  baseSeqRef.current = baseSeq;
+  const [temMaisServidor, setTemMaisServidor] = useState(false);
+  const temMaisServidorRef = useRef(false);
+  temMaisServidorRef.current = temMaisServidor;
+  const [totalEventosServidor, setTotalEventosServidor] = useState(0);
+  const [carregandoAnteriores, setCarregandoAnteriores] = useState(false);
+  const carregandoAnterioresRef = useRef(false);
+  const geracaoFotoRef = useRef(0);
+  const streamStore = useMemo(() => new StreamTextoStore(), [id]);
   const [conectado, setConectado] = useState(false);
   const [apagada, setApagada] = useState(false);
   const ws = useRef<WebSocket | null>(null);
@@ -405,6 +508,7 @@ function useConversa(id: number, visivel: boolean) {
   aVista.current = visivel;
 
   // O último ev substitui o valor e os deltas anteriores. Os trechos seguintes se juntam no flush.
+  // Chave do mapa e do `streamStore` é SEMPRE o `seq` absoluto no servidor (invariante imune a prepend).
   const pendentesRef = useRef(new Map<number, { ev?: Ev; trechos: string[]; fim?: string }>());
   const timerFlushRef = useRef<number | null>(null);
   const rafFlushRef = useRef<number | null>(null);
@@ -421,27 +525,66 @@ function useConversa(id: number, visivel: boolean) {
     }
   }, []);
 
-  const flushEventos = useCallback(() => {
+  const flushEventos = useCallback((forcarConsolidar = false) => {
     cancelarFlush();
     const lote = pendentesRef.current;
-    if (lote.size === 0) return;
+    if (lote.size === 0 && (!forcarConsolidar || !streamStore.tem())) return;
     pendentesRef.current = new Map();
     ultimoFlushRef.current = performance.now();
-    setEventos((l) => {
-      const n = l.slice();
-      const chaves = [...lote.keys()].sort((a, b) => a - b);
-      for (const idx of chaves) {
-        if (idx < 0 || idx > n.length) continue;
-        const { ev, trechos, fim } = lote.get(idx)!;
-        const base = ev ?? n[idx];
-        if (!base) continue;
-        n[idx] = trechos.length
-          ? { ...base, texto: (base.texto ?? "") + trechos.join(""), fim: fim ?? base.fim }
-          : base;
+
+    // Caminho rápido: lote contém apenas deltas de texto (`op: "anexa"`) em eventos existentes de texto/pensamento.
+    // Atualiza apenas o componente assinante via `streamStore` (indexado por `seq` absoluto), sem recriar `eventos`.
+    if (!forcarConsolidar && lote.size > 0) {
+      const atual = eventosAtualRef.current;
+      const baseAtual = baseSeqRef.current;
+      let somenteAnexaTexto = true;
+      for (const [seq, item] of lote) {
+        if (item.ev !== undefined) {
+          somenteAnexaTexto = false;
+          break;
+        }
+        const existente = atual[seqParaLocal(seq, baseAtual)];
+        if (!existente || (existente.tipo !== "texto" && existente.tipo !== "pensamento")) {
+          somenteAnexaTexto = false;
+          break;
+        }
       }
-      return n;
-    });
-  }, [cancelarFlush]);
+      if (somenteAnexaTexto) {
+        for (const [seq, item] of lote) {
+          if (item.trechos.length > 0 || item.fim !== undefined) {
+            streamStore.anexar(seq, item.trechos.join(""), item.fim);
+          }
+        }
+        return;
+      }
+    }
+
+    const vivos = streamStore.consumirTodos();
+    const baseAtual = baseSeqRef.current;
+    const n = eventosAtualRef.current.slice();
+    for (const [seq, delta] of vivos) {
+      const idx = seqParaLocal(seq, baseAtual);
+      if (idx < 0 || idx >= n.length) continue;
+      if (lote.get(seq)?.ev) continue;
+      const base = n[idx];
+      if (!base) continue;
+      n[idx] = { ...base, texto: (base.texto ?? "") + delta.texto, fim: delta.fim ?? base.fim };
+    }
+    const chaves = [...lote.keys()].sort((a, b) => a - b);
+    for (const seq of chaves) {
+      const idx = seqParaLocal(seq, baseAtual);
+      if (idx < 0 || idx > n.length) continue;
+      const { ev, trechos, fim } = lote.get(seq)!;
+      const base = ev ?? n[idx];
+      if (!base) continue;
+      n[idx] = trechos.length
+        ? { ...base, texto: (base.texto ?? "") + trechos.join(""), fim: fim ?? base.fim }
+        : base;
+    }
+    eventosAtualRef.current = n;
+    eventosLenRef.current = n.length;
+    setEventos(n);
+  }, [cancelarFlush, streamStore]);
 
   const agendarFlush = useCallback(() => {
     if (timerFlushRef.current != null || rafFlushRef.current != null) return;
@@ -491,36 +634,62 @@ function useConversa(id: number, visivel: boolean) {
       s.onmessage = (m) => {
         const d = JSON.parse(m.data);
         switch (d.op) {
-          case "tudo":
+          case "tudo": {
             cancelarFlush();
             pendentesRef.current.clear();
+            streamStore.limpar();
             ultimoFlushRef.current = performance.now();
-            eventosLenRef.current = Array.isArray(d.eventos) ? d.eventos.length : 0;
-            setEventos(d.eventos);
+            geracaoFotoRef.current += 1;
+            const lista = Array.isArray(d.eventos) ? (d.eventos as Ev[]) : [];
+            const novoBase = typeof d.primeiro_seq === "number" && d.primeiro_seq >= 0 ? Math.trunc(d.primeiro_seq) : 0;
+            const mais = Boolean(d.tem_mais) && novoBase > 0;
+            const totalSrv = typeof d.total_eventos === "number" && d.total_eventos >= lista.length
+              ? Math.trunc(d.total_eventos)
+              : novoBase + lista.length;
+            baseSeqRef.current = novoBase;
+            temMaisServidorRef.current = mais;
+            eventosLenRef.current = lista.length;
+            eventosAtualRef.current = lista;
+            setBaseSeq(novoBase);
+            setTemMaisServidor(mais);
+            setTotalEventosServidor(totalSrv);
+            setEventos(lista);
             setMeta(d);
-            medir(`eventos=${d.eventos.length}`);
+            medir(`eventos=${lista.length}`);
             break;
-          case "ev":
-            if (typeof d.i !== "number" || d.i < 0 || d.i > eventosLenRef.current) {
+          }
+          case "ev": {
+            const fimAtual = baseSeqRef.current + eventosLenRef.current;
+            if (typeof d.i !== "number" || d.i < 0 || d.i > fimAtual) {
               cancelarFlush();
               pendentesRef.current.clear();
+              streamStore.limpar();
               s.close();
               break;
             }
-            if (d.i === eventosLenRef.current) eventosLenRef.current = d.i + 1;
+            // Evento anterior à janela carregada do servidor: ainda será lido atualizado quando a página vier
+            if (d.i < baseSeqRef.current) break;
+            if (d.i === fimAtual) {
+              eventosLenRef.current += 1;
+              setTotalEventosServidor((t) => Math.max(t, fimAtual + 1));
+            }
             pendentesRef.current.set(d.i, { ev: d.ev, trechos: [] });
-            if (eventoCritico(d.ev)) flushEventos();
+            if (eventoCritico(d.ev)) flushEventos(true);
             else agendarFlush();
             break;
+          }
           case "anexa": {
             // Texto e pensamento têm tipos distintos, mas ambos guardam o conteúdo em texto.
-            // índice fora do intervalo: o trecho não tem onde entrar; fecha como o `ev` e reconecta com foto limpa
-            if (!Number.isInteger(d.i) || d.i < 0 || d.i >= eventosLenRef.current) {
+            const fimAtual = baseSeqRef.current + eventosLenRef.current;
+            // índice fora do intervalo superior: o trecho não tem onde entrar; fecha como o `ev` e reconecta com foto limpa
+            if (!Number.isInteger(d.i) || d.i < 0 || d.i >= fimAtual) {
               cancelarFlush();
               pendentesRef.current.clear();
+              streamStore.limpar();
               s.close();
               break;
             }
+            if (d.i < baseSeqRef.current) break;
             if (d.campo !== "texto" || typeof d.trecho !== "string") break;
             const anterior = pendentesRef.current.get(d.i) ?? { trechos: [] };
             anterior.trechos.push(d.trecho);
@@ -530,34 +699,36 @@ function useConversa(id: number, visivel: boolean) {
             break;
           }
           case "meta":
-            if (!d.trabalhando && pendentesRef.current.size > 0) flushEventos();
+            if (!d.trabalhando && (pendentesRef.current.size > 0 || streamStore.tem())) flushEventos(true);
             setMeta(d);
             break;
           case "equipe":
             setMeta((m) => (m ? { ...m, equipe: d.equipe } : m));
             break;
           case "pendencias":
-            if (pendentesRef.current.size > 0) flushEventos();
+            if (pendentesRef.current.size > 0 || streamStore.tem()) flushEventos(true);
             setMeta((m) => (m ? { ...m, pendencias: d.pendencias } : m));
             break;
           case "erro":
-            flushEventos();
+            flushEventos(true);
             break;
           case "atrasou":
             cancelarFlush();
             pendentesRef.current.clear();
+            streamStore.limpar();
             s.close();
             break;
           case "apagada":
             cancelarFlush();
             pendentesRef.current.clear();
+            streamStore.limpar();
             setApagada(true);
             vivo = false;
             s.close();
             break;
         }
         if (d.op === "fim" || d.op === "editar_da_fila") {
-          flushEventos();
+          flushEventos(true);
           ouvintes.current.forEach((f) => f(d));
         }
       };
@@ -574,9 +745,10 @@ function useConversa(id: number, visivel: boolean) {
       clearTimeout(timer);
       cancelarFlush();
       pendentesRef.current.clear();
+      streamStore.limpar();
       ws.current?.close();
     };
-  }, [id, cancelarFlush, flushEventos, agendarFlush]);
+  }, [id, cancelarFlush, flushEventos, agendarFlush, streamStore]);
   const recarregarWs = useCallback(() => {
     if (ws.current && ws.current.readyState === WebSocket.OPEN) {
       ws.current.close();
@@ -619,29 +791,51 @@ function useConversa(id: number, visivel: boolean) {
         if (Array.isArray(d.eventos)) {
           cancelarFlush();
           pendentesRef.current.clear();
-          eventosLenRef.current = d.eventos.length;
-          setEventos(d.eventos as Ev[]);
+          streamStore.limpar();
+          geracaoFotoRef.current += 1;
+          const lista = d.eventos as Ev[];
+          const novoBase = typeof d.primeiro_seq === "number" && d.primeiro_seq >= 0 ? Math.trunc(d.primeiro_seq) : 0;
+          const mais = Boolean(d.tem_mais) && novoBase > 0;
+          const totalSrv = typeof d.total_eventos === "number" && d.total_eventos >= lista.length
+            ? Math.trunc(d.total_eventos)
+            : novoBase + lista.length;
+          baseSeqRef.current = novoBase;
+          temMaisServidorRef.current = mais;
+          eventosLenRef.current = lista.length;
+          eventosAtualRef.current = lista;
+          setBaseSeq(novoBase);
+          setTemMaisServidor(mais);
+          setTotalEventosServidor(totalSrv);
+          setEventos(lista);
         }
         setMeta(mesclarMeta);
         break;
       }
       case "ev": {
         const ev = d.ev as (Ev & { seq?: number }) | undefined;
-        const idx = typeof d.i === "number" ? d.i : typeof ev?.seq === "number" ? ev.seq : -1;
+        const seq = typeof d.i === "number" ? d.i : typeof ev?.seq === "number" ? ev.seq : -1;
         if (ev) {
           turnoRemotoConfirmadoRef.current += 1;
+          const fimAtual = baseSeqRef.current + eventosLenRef.current;
           // M7: nunca indexa além do tamanho atual (evita buracos `undefined`); recarrega o quadro!
-          if (idx < 0 || idx > eventosLenRef.current) {
+          if (seq < 0 || seq > fimAtual) {
             aoPrecisarRecarregar?.();
             break;
           }
-          setEventos((l) => {
-            if (idx < 0 || idx > l.length) return l;
-            const n = l.slice();
-            n[idx] = ev;
-            eventosLenRef.current = n.length;
-            return n;
-          });
+          if (seq < baseSeqRef.current) break;
+          const idx = seqParaLocal(seq, baseSeqRef.current);
+          const n = eventosAtualRef.current.slice();
+          if (idx < 0 || idx > n.length) {
+            aoPrecisarRecarregar?.();
+            break;
+          }
+          n[idx] = ev;
+          eventosAtualRef.current = n;
+          eventosLenRef.current = n.length;
+          if (seq === fimAtual) {
+            setTotalEventosServidor((t) => Math.max(t, fimAtual + 1));
+          }
+          setEventos(n);
         }
         break;
       }
@@ -721,7 +915,92 @@ function useConversa(id: number, visivel: boolean) {
       });
     };
   }, [id]);
-  return { meta, eventos, conectado, apagada, mandar, recarregarWs, aplicarStreamingRemoto, marcarTrabalhandoRemotoOtimista, ouvintes: ouvintes.current };
+  const carregarPaginaAnterior = useCallback(async (limite = 100): Promise<{ adicionados: number; baseSeq: number; temMais: boolean }> => {
+    if (carregandoAnterioresRef.current || !temMaisServidorRef.current || baseSeqRef.current <= 0) {
+      return { adicionados: 0, baseSeq: baseSeqRef.current, temMais: temMaisServidorRef.current };
+    }
+    carregandoAnterioresRef.current = true;
+    setCarregandoAnteriores(true);
+    const geracaoInicio = geracaoFotoRef.current;
+    const cursor = baseSeqRef.current;
+    try {
+      const pag = await api.eventosAnterioresConversa(id, cursor, limite);
+      if (geracaoFotoRef.current !== geracaoInicio) {
+        return { adicionados: 0, baseSeq: baseSeqRef.current, temMais: temMaisServidorRef.current };
+      }
+      // Drena pendentes e streamStore antes do prepend para não sobrescrever eventos recentes nem regredir `eventosLenRef`
+      flushEventos(true);
+      const aplicado = aplicarPaginaAnterior(
+        eventosAtualRef.current,
+        baseSeqRef.current,
+        {
+          eventos: pag.eventos as unknown as Ev[],
+          primeiro_seq: pag.primeiro_seq,
+          tem_mais: pag.tem_mais,
+        },
+      );
+      baseSeqRef.current = aplicado.baseSeq;
+      temMaisServidorRef.current = aplicado.temMaisServidor;
+      eventosAtualRef.current = aplicado.eventos;
+      eventosLenRef.current = aplicado.eventos.length;
+      setBaseSeq(aplicado.baseSeq);
+      setTemMaisServidor(aplicado.temMaisServidor);
+      if (typeof pag.total === "number" && pag.total >= aplicado.eventos.length) {
+        setTotalEventosServidor(pag.total);
+      }
+      if (aplicado.adicionados > 0) {
+        setEventos(aplicado.eventos);
+      }
+      return {
+        adicionados: aplicado.adicionados,
+        baseSeq: aplicado.baseSeq,
+        temMais: aplicado.temMaisServidor,
+      };
+    } catch (e) {
+      falhou(e);
+      return { adicionados: 0, baseSeq: baseSeqRef.current, temMais: temMaisServidorRef.current };
+    } finally {
+      carregandoAnterioresRef.current = false;
+      setCarregandoAnteriores(false);
+    }
+  }, [id, flushEventos]);
+
+  const carregarAteSeq = useCallback(async (seqAlvo: number): Promise<boolean> => {
+    const MAX_PAGINAS = 50;
+    for (let tentativa = 0; tentativa < MAX_PAGINAS; tentativa++) {
+      if (seqAlvo >= baseSeqRef.current) {
+        return seqAlvo < baseSeqRef.current + eventosAtualRef.current.length;
+      }
+      if (!temMaisServidorRef.current || baseSeqRef.current <= 0) return false;
+      const baseAntes = baseSeqRef.current;
+      const res = await carregarPaginaAnterior(100);
+      if (res.adicionados <= 0 || res.baseSeq >= baseAntes) {
+        return seqAlvo >= baseSeqRef.current && seqAlvo < baseSeqRef.current + eventosAtualRef.current.length;
+      }
+    }
+    return seqAlvo >= baseSeqRef.current && seqAlvo < baseSeqRef.current + eventosAtualRef.current.length;
+  }, [carregarPaginaAnterior]);
+
+  return {
+    meta,
+    eventos,
+    baseSeq,
+    baseSeqRef,
+    temMaisServidor,
+    temMaisServidorRef,
+    totalEventosServidor,
+    carregandoAnteriores,
+    carregarPaginaAnterior,
+    carregarAteSeq,
+    streamStore,
+    conectado,
+    apagada,
+    mandar,
+    recarregarWs,
+    aplicarStreamingRemoto,
+    marcarTrabalhandoRemotoOtimista,
+    ouvintes: ouvintes.current,
+  };
 }
 
 // ---------- peças ----------
@@ -1041,7 +1320,7 @@ interface MetaImagem { caminho: string; evento?: number; autor?: string; hora?: 
 /** Todas as imagens da conversa, na ordem (o visualizador passa por elas com ← →). */
 const ImagensDaConversa = createContext<MetaImagem[]>([]);
 
-function imagensDe(eventos: Ev[]): MetaImagem[] {
+function imagensDe(eventos: Ev[], baseSeq = 0): MetaImagem[] {
   const vistas = new Set<string>();
   const l: MetaImagem[] = [];
   const por = (caminho: string, evento: number, autor?: string, hora?: string) => {
@@ -1050,8 +1329,9 @@ function imagensDe(eventos: Ev[]): MetaImagem[] {
     l.push({ caminho, evento, autor, hora });
   };
   eventos.forEach((e, i) => {
-    if (e?.tipo === "imagem" && e.caminho) por(e.caminho, i, e.agente, e.hora);
-    for (const c of e?.imagens ?? []) por(c, i, e.agente, e.hora);
+    const seq = localParaSeq(i, baseSeq);
+    if (e?.tipo === "imagem" && e.caminho) por(e.caminho, seq, e.agente, e.hora);
+    for (const c of e?.imagens ?? []) por(c, seq, e.agente, e.hora);
   });
   return l;
 }
@@ -1315,11 +1595,28 @@ const ItemFerramenta = memo(function ItemFerramenta({ e, i, cwd }: { e: Ev; i: n
     const t = setTimeout(() => setDestacado(false), 1600);
     return () => clearTimeout(t);
   }, [pedido, i]);
-  const diffs = useMemo(() => (aberto || e.diffs?.length ? (e.diffs ?? []).map((d) => ({ caminho: d.caminho, antes: d.antes, depois: d.depois, calc: calcularDiffCompleto(d.antes, d.depois) })) : []), [aberto, e.diffs]);
-  const total = diffs.reduce((n, d) => ({ mais: n.mais + d.calc.mais, menos: n.menos + d.calc.menos }), { mais: 0, menos: 0 });
+  const listaDiffs = e.diffs ?? [];
+  // Recolhido: calcula só `+N −M` com algoritmo leve O(min(n,m)), sem montar linhas nem intra-linha.
+  // Aberto: calcula o diff completo sob demanda e repassa o resultado pronto para `VistaDiff` (sem duplicar).
+  const total = useMemo(() => {
+    let mais = 0;
+    let menos = 0;
+    for (const d of listaDiffs) {
+      const c = contarLinhasDiff(d.antes, d.depois);
+      mais += c.mais;
+      menos += c.menos;
+    }
+    return { mais, menos };
+  }, [listaDiffs]);
+  const diffsAbertos = useMemo(
+    () => (aberto && listaDiffs.length > 0
+      ? listaDiffs.map((d) => ({ caminho: d.caminho, antes: d.antes, depois: d.depois, calc: calcularDiffCompleto(d.antes, d.depois) }))
+      : null),
+    [aberto, listaDiffs],
+  );
   const estado = e.status === "failed" ? "erro" : e.status === "completed" ? "ok" : "rodando";
   const Icone = iconeDa(e);
-  const temCorpo = !!(diffs.length || e.saida || e.entrada);
+  const temCorpo = !!(listaDiffs.length || e.saida || e.entrada);
   const titulo = tituloCurto(e.titulo || e.nome || "ferramenta", cwd);
   const conversa = useContext(IdDaConversa);
   const trecho = (campo: "entrada" | "saida") => e[campo] && (
@@ -1337,17 +1634,17 @@ const ItemFerramenta = memo(function ItemFerramenta({ e, i, cwd }: { e: Ev; i: n
       <button className="cv-ferr-linha" onClick={() => temCorpo && setAberto(!aberto)} title={titulo}>
         <span className="cv-ferr-icone">{estado === "rodando" ? <Pontinhos /> : <Icone size={13} />}</span>
         <span className="cv-ferr-titulo">{titulo}</span>
-        {diffs.length > 0 && (e.desfeitos?.length && e.desfeitos.length >= diffs.length ? <span className="cv-tag-desfeito">desfeito</span> : <Stat {...total} />)}
+        {listaDiffs.length > 0 && (e.desfeitos?.length && e.desfeitos.length >= listaDiffs.length ? <span className="cv-tag-desfeito">desfeito</span> : <Stat {...total} />)}
         {temCorpo && (aberto ? <ChevronDown size={13} /> : <ChevronRight size={13} />)}
       </button>
-      {aberto && diffs.map((d) => (
+      {aberto && diffsAbertos && diffsAbertos.map((d) => (
         <div key={d.caminho} className={e.desfeitos?.includes(d.caminho) ? "cv-desfeito" : ""}>
-          {(diffs.length > 1 || e.desfeitos?.includes(d.caminho)) && <div className="cv-diff-arq">{tituloCurto(d.caminho, cwd)}{e.desfeitos?.includes(d.caminho) && <span className="cv-tag-desfeito">desfeito</span>}</div>}
-          <VistaDiff antes={d.antes} depois={d.depois} caminho={d.caminho} compacto />
+          {(diffsAbertos.length > 1 || e.desfeitos?.includes(d.caminho)) && <div className="cv-diff-arq">{tituloCurto(d.caminho, cwd)}{e.desfeitos?.includes(d.caminho) && <span className="cv-tag-desfeito">desfeito</span>}</div>}
+          <VistaDiff antes={d.antes} depois={d.depois} caminho={d.caminho} diffCalculado={d.calc} compacto />
         </div>
       ))}
-      {aberto && !diffs.length && trecho("entrada")}
-      {aberto && !diffs.length && trecho("saida")}
+      {aberto && !listaDiffs.length && trecho("entrada")}
+      {aberto && !listaDiffs.length && trecho("saida")}
     </div>
   );
 });
@@ -1455,10 +1752,10 @@ async function desfazerDepois(eventos: Ev[], desde: number): Promise<boolean | n
   return confirmar(`Depois deste ponto o agente mudou arquivos:\n\n${lista}\n\nDesfazer essas mudanças também? (Desfazer apaga as mudanças; Deixar mantém os arquivos como estão)`, { confirmar: "Desfazer", cancelar: "Deixar", perigo: true });
 }
 
-/** A conversa volta ao evento `i` (o que veio depois sai). */
-async function voltarAte(mandar: (d: Record<string, unknown>) => void, eventos: Ev[], i: number) {
+/** A conversa volta ao evento `i` (`seq` absoluto no servidor; o que veio depois sai). */
+async function voltarAte(mandar: (d: Record<string, unknown>) => void, eventos: Ev[], i: number, baseSeq = 0) {
   if (!(await confirmar("Voltar a conversa até aqui?\n\nO que veio depois sai da conversa, e a próxima mensagem segue deste ponto.", { confirmar: "Voltar", perigo: true }))) return;
-  const desfazer = await desfazerDepois(eventos, i + 1);
+  const desfazer = await desfazerDepois(eventos, Math.max(0, seqParaLocal(i + 1, baseSeq)));
   mandar({ op: "voltar", evento: i, desfazer: !!desfazer });
 }
 
@@ -1565,13 +1862,16 @@ const Subagente = memo(function Subagente({ e, i, filhos, cwd }: { e: Ev; i: num
   );
 }, (prev, next) => prev.e === next.e && prev.i === next.i && prev.cwd === next.cwd && listaItensIgual(prev.filhos, next.filhos));
 
-function Pensamento({ e }: { e: Ev }) {
+function Pensamento({ e, i }: { e: Ev; i: number }) {
   const [aberto, setAberto] = useState(false);
-  const seg = e.hora && e.fim ? Math.max(1, Math.round((new Date(e.fim).getTime() - new Date(e.hora).getTime()) / 1000)) : null;
+  const delta = useDeltaTexto(i);
+  const fim = delta?.fim ?? e.fim;
+  const texto = delta ? (e.texto ?? "") + delta.texto : (e.texto ?? "");
+  const seg = e.hora && fim ? Math.max(1, Math.round((new Date(fim).getTime() - new Date(e.hora).getTime()) / 1000)) : null;
   return (
     <div className="cv-pensamento">
       <button onClick={() => setAberto(!aberto)}><Brain size={13} /> {seg ? `Pensou por ${seg} s` : "Pensou"} {aberto ? <ChevronDown size={12} /> : <ChevronRight size={12} />}</button>
-      {aberto && <p>{e.texto}</p>}
+      {aberto && <p>{texto}</p>}
     </div>
   );
 }
@@ -1650,10 +1950,11 @@ type Grupo = { t: "solto"; e: Ev; i: number } | { t: "bloco"; agente: string; ho
 /** Tudo o que um agente faz entre duas mensagens do Paulo (ou uma troca) vira um bloco só. Também abre bloco novo:
  * a resposta a uma pergunta ou formulário (vai ao agente sem balão: o cartão já mostra) e o agente falando fora de
  * um turno (`novo_bloco`: um subagente em segundo plano que acabou), mesmo que o agente seja o mesmo. */
-function agrupar(eventos: Ev[], inicial: string, pais: Set<string>): Grupo[] {
+function agrupar(eventos: Ev[], inicial: string, pais: Set<string>, baseSeq = 0): Grupo[] {
   const grupos: Grupo[] = [];
   let atual = inicial;
-  eventos.forEach((e, i) => {
+  eventos.forEach((e, idx) => {
+    const i = localParaSeq(idx, baseSeq);
     if (!e || e.oculta) return;
     if (e.pai && pais.has(e.pai)) return;
     // o turno foi interrompido: quem diz é a última linha do bloco dele (se ele chegou a falar)
@@ -1732,7 +2033,7 @@ function ReferenciasNoBalao({ lista }: { lista: Referencia[] }) {
   );
 }
 
-function MsgUsuario({ e, i, reusar, mandar, eventosRef }: { e: Ev; i: number; reusar: (t: string) => void; mandar: (d: Record<string, unknown>) => void; eventosRef: React.RefObject<Ev[]> }) {
+function MsgUsuario({ e, i, reusar, mandar, eventosRef, baseSeqRef }: { e: Ev; i: number; reusar: (t: string) => void; mandar: (d: Record<string, unknown>) => void; eventosRef: React.RefObject<Ev[]>; baseSeqRef: React.RefObject<number> }) {
   const refAcoes = useContext(ReferenciaContext);
   const raiz = useRef<HTMLDivElement>(null);
   const [editando, setEditando] = useState<string | null>(null);
@@ -1746,9 +2047,10 @@ function MsgUsuario({ e, i, reusar, mandar, eventosRef }: { e: Ev; i: number; re
     const t = editando?.trim();
     if (!t) return;
     const eventos = eventosRef.current;
-    const depois = eventos.length > i + 1;
+    const localIdx = seqParaLocal(i, baseSeqRef.current);
+    const depois = localIdx >= 0 && eventos.length > localIdx + 1;
     if (depois && !(await confirmar("Reenviar a mensagem editada?\n\nO que veio depois dela sai da conversa, e o agente responde à versão nova.", { confirmar: "Reenviar", perigo: true }))) return;
-    const desfazer = depois ? await desfazerDepois(eventos, i + 1) : false;
+    const desfazer = depois ? await desfazerDepois(eventos, localIdx + 1) : false;
     mandar({ op: "editar", evento: i, texto: t, desfazer: !!desfazer });
     setEditando(null);
   };
@@ -1878,13 +2180,14 @@ interface BlocoAgenteProps {
   trab: React.ReactNode;
   mandar: (d: Record<string, unknown>) => void;
   eventosRef: React.RefObject<Ev[]>;
+  baseSeqRef: React.RefObject<number>;
   ehRemota: boolean;
 }
 
 const BlocoAgente = memo(function BlocoAgente({
   agente, horaInicio, parado: foiParado, paradoPorEmpurrada, itens, filhosSub, cwd, yolo, conversaId,
   ultimoBloco, ocupadoNoBloco, fimDoTurno, mostrarHora, ehUltimoNoFio, turnoInicio, ate, mudados, voltam,
-  doChat, chamadoResposta, chamadoCanal, trab, mandar, eventosRef, ehRemota,
+  doChat, chamadoResposta, chamadoCanal, trab, mandar, eventosRef, baseSeqRef, ehRemota,
 }: BlocoAgenteProps) {
   const refAcoes = useContext(ReferenciaContext);
   // ferramentas seguidas: 3 ou mais viram "N passos"
@@ -1923,7 +2226,8 @@ const BlocoAgente = memo(function BlocoAgente({
       k++;
       continue;
     }
-    partes.push(<EventoDoBloco key={i} e={e} i={i} mandar={mandar} yolo={yolo} doChat={doChat} conversa={conversaId} ehRemota={ehRemota} />);
+    const emStreaming = ultimoBloco && ocupadoNoBloco && k === itens.length - 1;
+    partes.push(<EventoDoBloco key={i} e={e} i={i} mandar={mandar} yolo={yolo} doChat={doChat} conversa={conversaId} ehRemota={ehRemota} emStreaming={emStreaming} />);
     k++;
   }
 
@@ -1934,22 +2238,28 @@ const BlocoAgente = memo(function BlocoAgente({
   const parado = foiParado && (
     <span className="cv-parado"><Square size={9} fill="currentColor" /> {paradoPorEmpurrada ? "Parado por outra mensagem" : "Parado"}</span>
   );
+  const stream = useContext(StreamTextoContext);
   const textosBloco = itens.filter(({ e }, idx) =>
     e.tipo === "texto"
-    && e.texto?.trim()
+    && (e.texto?.trim() || (ultimoBloco && ocupadoNoBloco))
     && !(doChat && calado(e.texto))
     && !(tevePerguntaAntes(itens, idx) && tampaoAposPergunta(e.texto)),
   );
-  const dito = textosBloco.map(({ e }) => e.texto!.trim()).join("\n\n");
+  const lerDito = () => textosBloco
+    .map(({ e, i }) => ((e.texto ?? "") + (stream?.obter(i)?.texto ?? "")).trim())
+    .filter(Boolean)
+    .join("\n\n");
+  const dito = lerDito();
   const primeiroTexto = textosBloco[0];
   const responderBloco = (blocoEl?: Element | null) => {
-    if (!refAcoes || !dito) return;
+    const atualDito = lerDito();
+    if (!refAcoes || !atualDito) return;
     const sel = blocoEl ? selecaoDentroDe(blocoEl) : "";
     if (sel) {
       refAcoes.adicionar({ tipo: "trecho", evento: primeiroTexto?.i ?? itens[0].i, autor: agente, hora: primeiroTexto?.e.hora ?? horaInicio, texto: sel });
       window.getSelection()?.removeAllRanges();
     } else {
-      refAcoes.adicionar({ tipo: "mensagem", evento: primeiroTexto?.i ?? itens[0].i, autor: agente, hora: primeiroTexto?.e.hora ?? horaInicio, texto: dito });
+      refAcoes.adicionar({ tipo: "mensagem", evento: primeiroTexto?.i ?? itens[0].i, autor: agente, hora: primeiroTexto?.e.hora ?? horaInicio, texto: atualDito });
     }
   };
   const botaoResponder = dito && refAcoes && (
@@ -1980,7 +2290,7 @@ const BlocoAgente = memo(function BlocoAgente({
         <span className="cv-turno-acoes">
           {botaoResponder}
           {!ehUltimoNoFio && (
-            <button onClick={() => voltarAte(mandar, eventosRef.current, ate - 1)} title="A conversa volta a este ponto: o que veio depois sai, e a próxima mensagem segue daqui">
+            <button onClick={() => voltarAte(mandar, eventosRef.current, ate - 1, baseSeqRef.current)} title="A conversa volta a este ponto: o que veio depois sai, e a próxima mensagem segue daqui">
               <History size={12} /> Voltar até aqui
             </button>
           )}
@@ -1996,12 +2306,13 @@ const BlocoAgente = memo(function BlocoAgente({
   const acoesDoBloco = () => {
     const blocoEl = document.querySelector(`[data-ref-bloco="${itens[0].i}"]`);
     const sel = selecaoDentroDe(blocoEl);
+    const atualDito = lerDito();
     return [
       refAcoes && !!sel && { rotulo: "Responder ao trecho selecionado", icone: <Reply size={14} />, ao: () => { refAcoes.adicionar({ tipo: "trecho", evento: primeiroTexto?.i ?? itens[0].i, autor: agente, hora: primeiroTexto?.e.hora ?? horaInicio, texto: sel }); window.getSelection()?.removeAllRanges(); } },
-      refAcoes && !!dito && { rotulo: sel ? "Responder à resposta inteira" : "Responder a isto", icone: <Reply size={14} />, ao: () => refAcoes.adicionar({ tipo: "mensagem", evento: primeiroTexto?.i ?? itens[0].i, autor: agente, hora: primeiroTexto?.e.hora ?? horaInicio, texto: dito }) },
-      !!dito && { rotulo: "Copiar a resposta inteira", icone: <Copy size={14} />, ao: () => navigator.clipboard.writeText(dito).then(() => avisar("Copiado.")) },
+      refAcoes && !!atualDito && { rotulo: sel ? "Responder à resposta inteira" : "Responder a isto", icone: <Reply size={14} />, ao: () => refAcoes.adicionar({ tipo: "mensagem", evento: primeiroTexto?.i ?? itens[0].i, autor: agente, hora: primeiroTexto?.e.hora ?? horaInicio, texto: atualDito }) },
+      !!atualDito && { rotulo: "Copiar a resposta inteira", icone: <Copy size={14} />, ao: () => navigator.clipboard.writeText(atualDito).then(() => avisar("Copiado.")) },
       fimDoTurno && voltam.length > 0 && { rotulo: "Desfazer o que mudou nos arquivos", icone: <Undo2 size={14} />, ao: () => pedirDesfazer(mandar, voltam, turnoInicio >= 0 ? { evento: turnoInicio } : {}) },
-      fimDoTurno && !ehUltimoNoFio && { rotulo: "Voltar até aqui", icone: <History size={14} />, ao: () => voltarAte(mandar, eventosRef.current, ate - 1) },
+      fimDoTurno && !ehUltimoNoFio && { rotulo: "Voltar até aqui", icone: <History size={14} />, ao: () => voltarAte(mandar, eventosRef.current, ate - 1, baseSeqRef.current) },
       fimDoTurno && { rotulo: "Nova conversa daqui", icone: <GitBranch size={14} />, ao: () => ramoAte(conversaId, ate - 1) },
     ];
   };
@@ -2010,7 +2321,7 @@ const BlocoAgente = memo(function BlocoAgente({
       <div className="cv-autor"><Selo agente={agente} /> <b>{nomeDo(agente)}</b>
         {dito && (
           <div className="cv-autor-acoes">
-            <Copiar className="cv-copiar-tudo" titulo="Copiar a resposta inteira" texto={() => dito} />
+            <Copiar className="cv-copiar-tudo" titulo="Copiar a resposta inteira" texto={lerDito} />
           </div>
         )}
       </div>
@@ -2041,6 +2352,7 @@ const BlocoAgente = memo(function BlocoAgente({
   && prev.trab === next.trab
   && prev.mandar === next.mandar
   && prev.eventosRef === next.eventosRef
+  && prev.baseSeqRef === next.baseSeqRef
   && prev.ehRemota === next.ehRemota
   && listaItensIgual(prev.itens, next.itens)
   && stringsIguais(prev.mudados, next.mudados)
@@ -2050,28 +2362,68 @@ const BlocoAgente = memo(function BlocoAgente({
 
 /** As mensagens. `memo`: trocar de aba ou escrever na caixa não redesenha a conversa inteira, só o que chega nela. */
 const Fio = memo(FioSolto);
-function FioSolto({ eventos, meta, mandar, reusar, ehRemota }: { eventos: Ev[]; meta: Meta; mandar: (d: Record<string, unknown>) => void; reusar: (t: string) => void; ehRemota: boolean }) {
+function FioSolto({
+  eventos,
+  baseSeq = 0,
+  temMaisServidor = false,
+  carregandoAnteriores = false,
+  meta,
+  mandar,
+  reusar,
+  ehRemota,
+  janelaVisiveis,
+  carregarAnteriores,
+}: {
+  eventos: Ev[];
+  baseSeq?: number;
+  temMaisServidor?: boolean;
+  carregandoAnteriores?: boolean;
+  meta: Meta;
+  mandar: (d: Record<string, unknown>) => void;
+  reusar: (t: string) => void;
+  ehRemota: boolean;
+  janelaVisiveis: number;
+  carregarAnteriores: () => void;
+}) {
   const eventosRef = useRef(eventos);
   eventosRef.current = eventos;
+  const baseSeqRef = useRef(baseSeq);
+  baseSeqRef.current = baseSeq;
   const cwd = meta.conversa.cwd;
   const inicial = useMemo(() => eventos.find((e) => e?.agente)?.agente ?? meta.conversa.agente, [eventos, meta.conversa.agente]);
-  // subagentes: os passos de dentro saem do fio e vão para o cartão do subagente que os lançou
+  // subagentes: os passos de dentro saem do fio e vão para o cartão do subagente que os lançou (sempre indexado por `seq` absoluto)
   const filhos = useMemo(() => {
     const m = new Map<string, { e: Ev; i: number }[]>();
-    eventos.forEach((e, i) => {
+    eventos.forEach((e, idx) => {
       if (!e?.pai || e.oculta) return;
       let l = m.get(e.pai);
       if (!l) { l = []; m.set(e.pai, l); }
-      l.push({ e, i });
+      l.push({ e, i: localParaSeq(idx, baseSeq) });
     });
     return m;
-  }, [eventos]);
+  }, [eventos, baseSeq]);
   const pais = useMemo(() => {
     const s = new Set<string>();
     for (const e of eventos) if (e?.sub && e.id) s.add(e.id);
     return s;
   }, [eventos]);
-  const grupos = useMemo(() => agrupar(eventos, inicial, pais), [eventos, inicial, pais]);
+  const grupos = useMemo(() => agrupar(eventos, inicial, pais, baseSeq), [eventos, inicial, pais, baseSeq]);
+  // Janela inicial no DOM: recorta nos limites de grupo para nunca dividir um bloco do agente ao meio
+  const recorte = calcularRecorteJanela(eventos.length, janelaVisiveis);
+  const inicioSeq = localParaSeq(recorte.inicio, baseSeq);
+  const primeiroGrupoIdx = useMemo(() => {
+    if (recorte.inicio <= 0 || grupos.length === 0) return 0;
+    const idx = grupos.findIndex((g) => (g.t === "solto" ? g.i : g.itens[g.itens.length - 1].i) >= inicioSeq);
+    return idx < 0 ? grupos.length : idx;
+  }, [grupos, recorte.inicio, inicioSeq]);
+  const gruposVisiveis = useMemo(
+    () => (primeiroGrupoIdx === 0 ? grupos : grupos.slice(primeiroGrupoIdx)),
+    [grupos, primeiroGrupoIdx],
+  );
+  const ocultosLocais = primeiroGrupoIdx === 0 || gruposVisiveis.length === 0
+    ? 0
+    : Math.max(0, seqParaLocal(gruposVisiveis[0].t === "solto" ? gruposVisiveis[0].i : gruposVisiveis[0].itens[0].i, baseSeq));
+  const totalOcultos = totalOcultosComServidor(ocultosLocais, baseSeq, temMaisServidor);
   const fim = grupos[grupos.length - 1];
   const ocupado = meta.trabalhando || meta.iniciando;
   const naEquipe = meta.equipe?.filter(ativa).length ?? 0;
@@ -2084,11 +2436,30 @@ function FioSolto({ eventos, meta, mandar, reusar, ehRemota }: { eventos: Ev[]; 
     </div>
   );
   let dia = "";
-  /** o chamado do chat que o turno atende */
+  /** o chamado do chat que o turno atende (recuperado dos grupos anteriores se a janela começou no meio do turno) */
   let chamado: Chamado | null = null;
+  for (let p = primeiroGrupoIdx - 1; p >= 0; p--) {
+    const gPrev = grupos[p];
+    if (gPrev.t === "solto" && abreTurno(gPrev.e)) {
+      chamado = chamadoDe(gPrev.e);
+      break;
+    }
+  }
   return (
     <>
-      {grupos.map((g, k) => {
+      {totalOcultos > 0 && (
+        <div className="cv-anteriores">
+          <button type="button" className="cv-anteriores-btn" disabled={carregandoAnteriores} onClick={carregarAnteriores}>
+            {carregandoAnteriores ? <Loader2 size={13} className="cv-gira" /> : <History size={13} />}
+            {" "}
+            {carregandoAnteriores
+              ? "Carregando anteriores…"
+              : `Carregar anteriores (${totalOcultos} ${totalOcultos === 1 ? "oculto" : "ocultos"})`}
+          </button>
+        </div>
+      )}
+      {gruposVisiveis.map((g, offset) => {
+        const k = primeiroGrupoIdx + offset;
         if (g.t === "solto" && abreTurno(g.e)) chamado = chamadoDe(g.e);
         // mudou o dia: uma linha com a data antes do que vem
         const inicio = new Date((g.t === "solto" ? g.e.hora : g.hora) ?? "");
@@ -2099,7 +2470,7 @@ function FioSolto({ eventos, meta, mandar, reusar, ehRemota }: { eventos: Ev[]; 
           return (
             <Fragment key={g.i}>
               {separador}
-              <EventoSolto e={g.e} i={g.i} reusar={reusar} mandar={mandar} eventosRef={eventosRef} ocupado={g.e.tipo === "aviso" ? meta.trabalhando : false} />
+              <EventoSolto e={g.e} i={g.i} reusar={reusar} mandar={mandar} eventosRef={eventosRef} baseSeqRef={baseSeqRef} ocupado={g.e.tipo === "aviso" ? meta.trabalhando : false} />
             </Fragment>
           );
         }
@@ -2107,15 +2478,20 @@ function FioSolto({ eventos, meta, mandar, reusar, ehRemota }: { eventos: Ev[]; 
         // fim do turno (o próximo é uma mensagem sua, ou é o último e o agente parou): o que ele mudou, e desfazer
         const prox = grupos[k + 1];
         const fimDoTurno = prox ? prox.t === "solto" && abreTurno(prox.e) : !ocupado;
-        const ate = prox && prox.t === "solto" ? prox.i : eventos.length;
-        const ehUltimoNoFio = ate >= eventos.length;
+        const fimAbsoluto = localParaSeq(eventos.length, baseSeq);
+        const ate = prox && prox.t === "solto" ? prox.i : fimAbsoluto;
+        const ehUltimoNoFio = ate >= fimAbsoluto;
         let turnoInicio = -1;
         let mudados = SEM_STRINGS;
         let voltam = SEM_STRINGS;
         if (fimDoTurno) {
-          for (let x = g.itens[0].i; x >= 0; x--) if (abreTurno(eventos[x])) { turnoInicio = x; break; }
-          mudados = arquivosDoTurno(eventos, turnoInicio + 1, ate);
-          voltam = arquivosDoTurno(eventos, turnoInicio + 1, ate, true);
+          const inicioLocalBloco = Math.max(0, seqParaLocal(g.itens[0].i, baseSeq));
+          let turnoInicioLocal = -1;
+          for (let x = inicioLocalBloco; x >= 0; x--) if (abreTurno(eventos[x])) { turnoInicioLocal = x; break; }
+          turnoInicio = turnoInicioLocal >= 0 ? localParaSeq(turnoInicioLocal, baseSeq) : -1;
+          const ateLocal = Math.max(0, Math.min(eventos.length, seqParaLocal(ate, baseSeq)));
+          mudados = arquivosDoTurno(eventos, turnoInicioLocal + 1, ateLocal);
+          voltam = arquivosDoTurno(eventos, turnoInicioLocal + 1, ateLocal, true);
         }
         let filhosSub: Map<string, { e: Ev; i: number }[]> | null = null;
         for (const item of g.itens) {
@@ -2155,6 +2531,7 @@ function FioSolto({ eventos, meta, mandar, reusar, ehRemota }: { eventos: Ev[]; 
               trab={ultimoBloco && continua ? trab : null}
               mandar={mandar}
               eventosRef={eventosRef}
+              baseSeqRef={baseSeqRef}
               ehRemota={ehRemota}
             />
           </Fragment>
@@ -2173,8 +2550,8 @@ function FioSolto({ eventos, meta, mandar, reusar, ehRemota }: { eventos: Ev[]; 
   );
 }
 
-const EventoSolto = memo(function EventoSolto({ e, i, reusar, mandar, eventosRef, ocupado }: { e: Ev; i: number; reusar: (t: string) => void; mandar: (d: Record<string, unknown>) => void; eventosRef: React.RefObject<Ev[]>; ocupado: boolean }) {
-  if (e.tipo === "usuario") return <MsgUsuario e={e} i={i} reusar={reusar} mandar={mandar} eventosRef={eventosRef} />;
+const EventoSolto = memo(function EventoSolto({ e, i, reusar, mandar, eventosRef, baseSeqRef, ocupado }: { e: Ev; i: number; reusar: (t: string) => void; mandar: (d: Record<string, unknown>) => void; eventosRef: React.RefObject<Ev[]>; baseSeqRef: React.RefObject<number>; ocupado: boolean }) {
+  if (e.tipo === "usuario") return <MsgUsuario e={e} i={i} reusar={reusar} mandar={mandar} eventosRef={eventosRef} baseSeqRef={baseSeqRef} />;
   if (e.tipo === "retorno") return <VerArquivo.Consumer>{(ver) => <Retorno verArquivo={ver} tarefas={e.tarefas ?? []} texto={(t) => <Markdown texto={t} />} hora={<time className="cv-hora" dateTime={e.hora}>{hora(e.hora)}</time>} />}</VerArquivo.Consumer>;
   if (e.tipo === "chamado") return <CartaoChamado c={chamadoDe(e)!} />;
   if (e.tipo === "troca") {
@@ -2211,12 +2588,15 @@ function TextoDoChamado({ texto }: { texto: string }) {
   </>;
 }
 
-function TextoAgente({ e, i, doChat }: { e: Ev; i: number; doChat: boolean }) {
+function TextoAgente({ e, i, doChat, emStreaming }: { e: Ev; i: number; doChat: boolean; emStreaming: boolean }) {
   const refAcoes = useContext(ReferenciaContext);
   const caixa = useRef<HTMLDivElement>(null);
-  const texto = e.texto ?? "";
+  const delta = useDeltaTexto(i);
+  const texto = delta ? (e.texto ?? "") + delta.texto : (e.texto ?? "");
+  const emAndamento = Boolean(emStreaming || delta);
   const autor = e.agente ?? "";
   const origem = useMemo(() => ({ evento: i, autor, hora: e.hora }), [i, autor, e.hora]);
+  if (doChat && calado(texto)) return <SemMensagem />;
   const responderTrecho = (trecho: string) => {
     refAcoes?.adicionar({ tipo: "trecho", evento: i, autor, hora: e.hora, texto: trecho });
     window.getSelection()?.removeAllRanges();
@@ -2242,22 +2622,22 @@ function TextoAgente({ e, i, doChat }: { e: Ev; i: number; doChat: boolean }) {
           ];
         })}
       >
-        {doChat ? <TextoDoChamado texto={texto} /> : <Markdown texto={texto} />}
+        {doChat ? <TextoDoChamado texto={texto} /> : <Markdown texto={texto} emAndamento={emAndamento} />}
       </div>
     </OrigemMensagemContext.Provider>
   );
 }
 
-const EventoDoBloco = memo(function EventoDoBloco({ e, i, mandar, yolo, doChat, conversa, ehRemota }: { e: Ev; i: number; mandar: (d: Record<string, unknown>) => void; yolo: boolean; doChat: boolean; conversa: number; ehRemota: boolean }) {
+const EventoDoBloco = memo(function EventoDoBloco({ e, i, mandar, yolo, doChat, conversa, ehRemota, emStreaming = false }: { e: Ev; i: number; mandar: (d: Record<string, unknown>) => void; yolo: boolean; doChat: boolean; conversa: number; ehRemota: boolean; emStreaming?: boolean }) {
   switch (e.tipo) {
     case "texto":
       // um chamado encerrado com `[nada a dizer]`: nada foi para o canal, e o texto cru não é uma resposta
       if (doChat && calado(e.texto)) return <SemMensagem />;
-      return <TextoAgente e={e} i={i} doChat={doChat} />;
+      return <TextoAgente e={e} i={i} doChat={doChat} emStreaming={emStreaming} />;
     case "imagem": return e.caminho ? <div data-ref-evento={i} data-ref-autor={e.agente ?? ""} data-ref-hora={e.hora ?? ""}><Miniaturas lista={[e.caminho]} evento={i} autor={e.agente} hora={e.hora} /></div> : null;
     case "formulario": return <Pendente evento={i} ignorada={!!e.ignorada && e.resposta == null}><Formulario e={e} i={i} mandar={mandar} /></Pendente>;
     case "mcp_login": return <Pendente evento={i} ignorada={!!e.ignorada}><McpLogin e={e as EvMcpLogin} i={i} mandar={mandar} reiniciar={() => reiniciarSessao(mandar, false)} /></Pendente>;
-    case "pensamento": return <Pensamento e={e} />;
+    case "pensamento": return <Pensamento e={e} i={i} />;
     case "componente": return <Componente e={e} i={i} mandar={mandar} />;
     case "pergunta": if (e.dispensada && e.resposta == null) return <PerguntaRecolhida e={e} />; return <Pendente evento={i} ignorada={!!e.ignorada && e.resposta == null}>{e.canal != null ? <AjudaNoCanal e={e} conversa={conversa} /> : <Pergunta e={e} i={i} mandar={mandar} />}</Pendente>;
     case "permissao": return <Pendente evento={i} ignorada={!!e.ignorada && e.resposta == null}><Permissao e={e} i={i} mandar={mandar} yolo={yolo} ehRemota={ehRemota} /></Pendente>;
@@ -3541,9 +3921,36 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
   const estaVisivel = useVisivel() && visivel;
   const estaVisivelRef = useRef(estaVisivel);
   estaVisivelRef.current = estaVisivel;
-  const { meta, eventos, conectado, apagada, mandar: mandarWs, recarregarWs, aplicarStreamingRemoto, marcarTrabalhandoRemotoOtimista, ouvintes } = useConversa(id, estaVisivel);
+  const {
+    meta,
+    eventos,
+    baseSeq,
+    baseSeqRef,
+    temMaisServidor,
+    temMaisServidorRef,
+    carregandoAnteriores,
+    carregarPaginaAnterior,
+    carregarAteSeq,
+    streamStore,
+    conectado,
+    apagada,
+    mandar: mandarWs,
+    recarregarWs,
+    aplicarStreamingRemoto,
+    marcarTrabalhandoRemotoOtimista,
+    ouvintes,
+  } = useConversa(id, estaVisivel);
   const eventosRef = useRef(eventos);
   eventosRef.current = eventos;
+  // Janela inicial de eventos no DOM conectada à paginação real do servidor (`baseSeq` + `GET /api/conversas/{id}/eventos`)
+  const [janelaEv, setJanelaEv] = useState<EstadoJanelaEventos>(() => janelaInicial());
+  const janelaEvRef = useRef(janelaEv);
+  janelaEvRef.current = janelaEv;
+  const ancoraExpansaoRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
+  useEffect(() => {
+    setJanelaEv(janelaInicial());
+    ancoraExpansaoRef.current = null;
+  }, [id]);
 
   // Warp: Bastão remoto, pré-checagem, streaming efêmero e Handoff
   const [redeEstado, setRedeEstado] = useState<EstadoRedeUi | null>(() => obterSnapshotEstadoRede().estado);
@@ -3734,7 +4141,7 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
       if (op === "permissao") {
         const evIdx = Number(d.evento);
         const opcaoId = String(d.opcao ?? "");
-        const evAlvo = eventosRef.current[evIdx];
+        const evAlvo = eventosRef.current[seqParaLocal(evIdx, baseSeqRef.current)];
         const opObj = evAlvo?.opcoes?.find((o) => o.id === opcaoId);
         if (opObj && ehOpcaoAllowAlways(opObj)) {
           avisar(MOTIVO_ALLOW_ALWAYS_REMOTO);
@@ -3868,8 +4275,18 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
   const mostrarLista = (v: boolean) => { if (listaCabe) setLista(v); else setListaPorCima(v); };
   const largo = (modo === "expandido" || (modo === "auto" && ampla)) && larg - (listaCabe && lista ? lEsq : 0) - lDir >= CHAT_MINIMO;
   const [pedido, setPedido] = useState<{ evento: number; vez: number } | null>(null);
-  const [rascunho, setRascunhoEstado] = useState(() => localStorage.getItem(`atelier.conversa.rascunho.${id}`) ?? "");
-  const setRascunho = (t: string) => { setRascunhoEstado(t); guardarRascunho(id, t); };
+  const estadoHibernadoInicial = useRef(lerEstadoHibernado(id));
+  const [rascunho, setRascunhoEstado] = useState(
+    () => estadoHibernadoInicial.current?.rascunho ?? localStorage.getItem(`atelier.conversa.rascunho.${id}`) ?? "",
+  );
+  const rascunhoRef = useRef(rascunho);
+  rascunhoRef.current = rascunho;
+  const setRascunho = (t: string) => {
+    rascunhoRef.current = t;
+    setRascunhoEstado(t);
+    guardarRascunho(id, t);
+    salvarEstadoHibernado(id, { scrollTop: ultimoTopo.current, colado: coladoRef.current, rascunho: t });
+  };
   const [referencias, setReferenciasEstado] = useState<Referencia[]>(() => lerReferenciasGuardadas(id));
   const setReferencias = useCallback((f: Referencia[] | ((l: Referencia[]) => Referencia[])) => {
     setReferenciasEstado((antes) => {
@@ -3883,11 +4300,16 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
     setReferencias((antes) => juntarReferencia(antes, ref).lista);
     requestAnimationFrame(() => caixa.current?.focus({ preventScroll: true }));
   }, [setReferencias]);
-  const reusar = useCallback((t: string) => { setRascunhoEstado(t); guardarRascunho(id, t); caixa.current?.focus(); }, [id]);
+  const reusar = useCallback((t: string) => {
+    rascunhoRef.current = t;
+    setRascunhoEstado(t);
+    guardarRascunho(id, t);
+    caixa.current?.focus();
+  }, [id]);
   const rolagem = useRef<HTMLDivElement>(null);
   // no fim da conversa: ela segue o que chega. O ref vale na hora, entre um desenho e outro
-  const [colado, setColadoEstado] = useState(true);
-  const coladoRef = useRef(true);
+  const [colado, setColadoEstado] = useState(() => estadoHibernadoInicial.current?.colado ?? true);
+  const coladoRef = useRef(estadoHibernadoInicial.current?.colado ?? true);
   const setColado = useCallback((v: boolean) => { coladoRef.current = v; setColadoEstado(v); }, []);
   // chegou algo enquanto você lia lá em cima
   const [novidade, setNovidade] = useState(false);
@@ -3931,8 +4353,30 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
 
   // se você estava no fim, continua no fim, seja qual for o motivo de a altura mudar: mensagem nova, imagem ou gráfico
   // que carrega depois, janela redimensionada, aba que volta a aparecer (escondida, ela mede zero e nada rola)
-  const ultimoTopo = useRef(0);
+  const ultimoTopo = useRef(estadoHibernadoInicial.current?.scrollTop ?? 0);
+  const restaurarScrollPendenteRef = useRef<number | null>(
+    estadoHibernadoInicial.current && !estadoHibernadoInicial.current.colado
+      ? estadoHibernadoInicial.current.scrollTop
+      : null,
+  );
   const mexeuEm = useRef(0);
+  // preserva scrollTop + colado + rascunho em memória leve ao ocultar (`display: none`) ou hibernar (desmontar)
+  useEffect(() => {
+    if (!estaVisivel) {
+      salvarEstadoHibernado(id, {
+        scrollTop: ultimoTopo.current,
+        colado: coladoRef.current,
+        rascunho: rascunhoRef.current,
+      });
+    }
+  }, [id, estaVisivel]);
+  useEffect(() => () => {
+    salvarEstadoHibernado(id, {
+      scrollTop: ultimoTopo.current,
+      colado: coladoRef.current,
+      rascunho: rascunhoRef.current,
+    });
+  }, [id]);
   // lendo lá em cima: o trecho que está no alto da tela (o elemento e a altura dele, de 0 a 1, que encosta no alto; ou,
   // se ele começa logo abaixo, a distância em px). Com
   // outra largura o texto quebra em outros lugares e a mesma rolagem em px cai noutro ponto: volta-se ao trecho
@@ -3989,16 +4433,40 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
     if (r.firstElementChild) ro.observe(r.firstElementChild);
     return () => ro.disconnect();
   }, [meta == null, setColado]);
-  // ao voltar a ficar visível com a rolagem fora do fundo, ajusta caso a largura tenha mudado enquanto estava oculta
+  // ao voltar a ficar visível (depois de `display: none` ou de remontar após hibernação), restaura a rolagem
   useLayoutEffect(() => {
     if (!estaVisivel) return;
     const r = rolagem.current;
     if (!r || !r.clientHeight) return;
-    if (!coladoRef.current && r.clientWidth !== largura.current) {
+    if (restaurarScrollPendenteRef.current != null && eventos.length > 0) {
+      r.scrollTop = restaurarScrollPendenteRef.current;
+      ultimoTopo.current = r.scrollTop;
+      restaurarScrollPendenteRef.current = null;
+      return;
+    }
+    if (coladoRef.current) {
+      r.scrollTop = r.scrollHeight;
+      ultimoTopo.current = r.scrollTop;
+      return;
+    }
+    if (r.clientWidth !== largura.current) {
       largura.current = r.clientWidth;
       voltarAoTrecho(r);
+    } else if (Math.abs(r.scrollTop - ultimoTopo.current) > 1) {
+      // `display: none` pode zerar scrollTop no WebKitGTK: restaura a posição salva antes do paint
+      r.scrollTop = ultimoTopo.current;
     }
-  }, [estaVisivel]);
+  }, [estaVisivel, meta != null, eventos.length]);
+  // preserva a posição visual quando "Carregar anteriores" expande a janela local ou faz prepend do servidor
+  useLayoutEffect(() => {
+    const ancora = ancoraExpansaoRef.current;
+    const r = rolagem.current;
+    if (!ancora || !r) return;
+    const delta = r.scrollHeight - ancora.scrollHeight;
+    r.scrollTop = Math.max(0, ancora.scrollTop + delta);
+    ultimoTopo.current = r.scrollTop;
+    ancoraExpansaoRef.current = null;
+  }, [janelaEv.visiveis, baseSeq]);
   // o que cresce por causa de uma mensagem não conta como um detalhe que você abriu
   useLayoutEffect(() => { mexeuEm.current = 0; }, [eventos]);
   const rafScrollRef = useRef<number | null>(null);
@@ -4022,6 +4490,12 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
   }, [eventos, meta?.trabalhando, colado, estaVisivel]);
   useEffect(() => { if (colado) setNovidade(false); }, [colado]);
   useEffect(() => { if (!coladoRef.current) setNovidade(true); }, [eventos]);
+  useEffect(
+    () => streamStore.assinarCrescimento(() => {
+      if (!coladoRef.current) setNovidade(true);
+    }),
+    [streamStore],
+  );
   const descer = useCallback(() => {
     rolagem.current?.scrollTo({ top: rolagem.current.scrollHeight });
     setColado(true);
@@ -4064,6 +4538,7 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
       else { r.scrollTop = r.scrollHeight; ultimoTopo.current = r.scrollTop; }
     }
     if (!coladoRef.current) marcarTrecho(r);
+    salvarEstadoHibernado(id, { scrollTop: ultimoTopo.current, colado: coladoRef.current, rascunho: rascunhoRef.current });
   };
 
   // avisos: terminou ou espera você (com a conversa fora de vista)
@@ -4108,56 +4583,169 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
     if (visivel) setTimeout(() => { if (caixa.current?.closest(".janela.ativa")) caixa.current.focus({ preventScroll: true }); }, 50);
   }, [visivel, id]);
 
-  const todosSubs = useMemo(() => eventos.map((e, i) => ({ e, i })).filter(({ e }) => e?.sub && !e.oculta), [eventos]);
+  const todosSubs = useMemo(
+    () => eventos.map((e, idx) => ({ e, i: localParaSeq(idx, baseSeq) })).filter(({ e }) => e?.sub && !e.oculta),
+    [eventos, baseSeq],
+  );
   // os subagentes da última mensagem para cá (e os que ainda rodam de antes)
   const subs = useMemo(() => {
-    let desde = 0;
-    eventos.forEach((e, i) => { if (abreTurno(e)) desde = i; });
+    let desde = baseSeq;
+    eventos.forEach((e, idx) => { if (abreTurno(e)) desde = localParaSeq(idx, baseSeq); });
     return todosSubs.filter(({ e, i }) => i >= desde || e.sub!.estado === "rodando");
-  }, [eventos, todosSubs]);
+  }, [eventos, baseSeq, todosSubs]);
   // o que o painel ao lado mostra em cima e o que vai para "Do ciclo anterior"
-  const ciclo = useMemo(() => cicloDe(meta?.estado.plano, eventos, meta?.fila ?? []), [meta?.estado.plano, meta?.fila, eventos]);
+  const ciclo = useMemo(() => cicloDe(meta?.estado.plano, eventos, meta?.fila ?? [], baseSeq), [meta?.estado.plano, meta?.fila, eventos, baseSeq]);
   const subsRodando = subs.filter(({ e }) => e.sub!.estado === "rodando").length;
-  const irAo = (i: number) => { gesticulou(); mexeuEm.current = performance.now(); setPedido((p) => ({ evento: i, vez: (p?.vez ?? 0) + 1 })); };
-  const irParaReferencia = useCallback((r: Referencia): boolean => {
-    const raiz = rolagem.current;
-    if (!raiz) return false;
-    let alvo: HTMLElement | null = null;
-    if (r.tipo === "imagem" && r.caminho) {
-      const esc = CSS.escape(r.caminho);
-      if (r.evento != null) {
-        alvo = raiz.querySelector<HTMLElement>(`[data-ref-evento="${r.evento}"] [data-ref-imagem="${esc}"]`);
-      }
-      if (!alvo) {
-        alvo = raiz.querySelector<HTMLElement>(`[data-ref-imagem="${esc}"]`);
-      }
+  const garantirEventoVisivel = useCallback((seqAlvo: number) => {
+    setJanelaEv((j) => expandirParaIncluirSeq(j, eventosRef.current.length, baseSeqRef.current, seqAlvo));
+  }, [baseSeqRef]);
+  const carregarAnteriores = useCallback(() => {
+    const r = rolagem.current;
+    if (r) {
+      ancoraExpansaoRef.current = { scrollHeight: r.scrollHeight, scrollTop: r.scrollTop };
     }
-    if (!alvo && r.evento != null) {
-      alvo = raiz.querySelector<HTMLElement>(`[data-ref-evento="${r.evento}"]`);
-    }
-    if (!alvo) return false;
     gesticulou();
     mexeuEm.current = performance.now();
     setColado(false);
-    alvo.scrollIntoView({ behavior: "smooth", block: "center" });
-    alvo.classList.remove("cv-ref-destaque");
-    void alvo.offsetWidth;
-    alvo.classList.add("cv-ref-destaque");
-    window.setTimeout(() => alvo?.classList.remove("cv-ref-destaque"), 1800);
-    return true;
-  }, [setColado]);
+    const recorteAtual = calcularRecorteJanela(eventosRef.current.length, janelaEvRef.current.visiveis);
+    if (recorteAtual.inicio > 0) {
+      setJanelaEv((j) => expandirJanela(j));
+      return;
+    }
+    if (!temMaisServidorRef.current || baseSeqRef.current <= 0) {
+      ancoraExpansaoRef.current = null;
+      return;
+    }
+    void carregarPaginaAnterior(100).then((res) => {
+      if (res.adicionados > 0) {
+        setJanelaEv((j) => expandirAposPrepend(j, res.adicionados));
+      } else {
+        ancoraExpansaoRef.current = null;
+      }
+    });
+  }, [baseSeqRef, carregarPaginaAnterior, setColado, temMaisServidorRef]);
+  const irAo = (i: number) => {
+    const focarEvento = (seqAlvo: number) => {
+      garantirEventoVisivel(seqAlvo);
+      gesticulou();
+      mexeuEm.current = performance.now();
+      setColado(false);
+      setPedido((p) => ({ evento: seqAlvo, vez: (p?.vez ?? 0) + 1 }));
+      // para eventos soltos (ex.: mensagem do usuário vinda de `TarefasAntes` ou `Enviados`) que não consomem `Pedido`
+      window.setTimeout(() => {
+        const el = rolagem.current?.querySelector<HTMLElement>(`[data-ref-evento="${seqAlvo}"]`);
+        if (!el) return;
+        el.scrollIntoView({ behavior: "smooth", block: "center" });
+        el.classList.remove("cv-ref-destaque");
+        void el.offsetWidth;
+        el.classList.add("cv-ref-destaque");
+        window.setTimeout(() => el.classList.remove("cv-ref-destaque"), 1800);
+      }, 40);
+    };
+    if (i < baseSeqRef.current && temMaisServidorRef.current) {
+      void carregarAteSeq(i).then((achou) => {
+        if (achou) focarEvento(i);
+      });
+      return;
+    }
+    focarEvento(i);
+  };
+  const irParaReferencia = useCallback((r: Referencia): boolean => {
+    const raiz = rolagem.current;
+    if (!raiz) return false;
+    const acharAlvo = (container: HTMLElement): HTMLElement | null => {
+      let alvo: HTMLElement | null = null;
+      if (r.tipo === "imagem" && r.caminho) {
+        const esc = CSS.escape(r.caminho);
+        if (r.evento != null) {
+          alvo = container.querySelector<HTMLElement>(`[data-ref-evento="${r.evento}"] [data-ref-imagem="${esc}"]`);
+        }
+        if (!alvo) {
+          alvo = container.querySelector<HTMLElement>(`[data-ref-imagem="${esc}"]`);
+        }
+      }
+      if (!alvo && r.evento != null) {
+        alvo = container.querySelector<HTMLElement>(`[data-ref-evento="${r.evento}"]`);
+      }
+      return alvo;
+    };
+    const destacarAlvo = (alvo: HTMLElement) => {
+      gesticulou();
+      mexeuEm.current = performance.now();
+      setColado(false);
+      alvo.scrollIntoView({ behavior: "smooth", block: "center" });
+      alvo.classList.remove("cv-ref-destaque");
+      void alvo.offsetWidth;
+      alvo.classList.add("cv-ref-destaque");
+      window.setTimeout(() => alvo.classList.remove("cv-ref-destaque"), 1800);
+    };
+    const alvoAtual = acharAlvo(raiz);
+    if (alvoAtual) {
+      destacarAlvo(alvoAtual);
+      return true;
+    }
+    const montarEDestacar = (seqAlvo: number) => {
+      garantirEventoVisivel(seqAlvo);
+      gesticulou();
+      mexeuEm.current = performance.now();
+      setColado(false);
+      window.setTimeout(() => {
+        const container = rolagem.current;
+        if (!container) return;
+        const montado = acharAlvo(container);
+        if (montado) destacarAlvo(montado);
+      }, 40);
+    };
+    // Se o evento alvo ainda está no servidor (antes de `baseSeq`), busca páginas anteriores até cobri-lo
+    if (r.evento != null && r.evento >= 0 && r.evento < baseSeqRef.current && temMaisServidorRef.current) {
+      const seqAlvo = r.evento;
+      void carregarAteSeq(seqAlvo).then((achou) => {
+        if (achou) montarEDestacar(seqAlvo);
+      });
+      return true;
+    }
+    // Se o evento alvo já está em memória mas fora da janela atual do Fio, expande a janela antes de rolar
+    let seqAlvo = r.evento != null ? r.evento : -1;
+    if (seqAlvo < 0 && r.tipo === "imagem" && r.caminho) {
+      const localIdx = eventosRef.current.findIndex(
+        (ev) => ev?.caminho === r.caminho
+          || Boolean(ev?.imagens?.includes(r.caminho!))
+          || Boolean(ev?.anexos?.some((a) => a.caminho === r.caminho)),
+      );
+      if (localIdx >= 0) seqAlvo = localParaSeq(localIdx, baseSeqRef.current);
+    }
+    const localAlvo = seqParaLocal(seqAlvo, baseSeqRef.current);
+    if (seqAlvo >= 0 && localAlvo >= 0 && localAlvo < eventosRef.current.length) {
+      montarEDestacar(seqAlvo);
+      return true;
+    }
+    return false;
+  }, [baseSeqRef, carregarAteSeq, garantirEventoVisivel, setColado, temMaisServidorRef]);
   const acoesReferencia = useMemo(() => ({ adicionar: adicionarReferencia, irPara: irParaReferencia }), [adicionarReferencia, irParaReferencia]);
-  const imagens = useMemo(() => imagensDe(eventos), [eventos]);
+  const imagens = useMemo(() => imagensDe(eventos, baseSeq), [eventos, baseSeq]);
   // o que espera por você: o indicador do cabeçalho leva de uma a outra
   const [fechadas, setFechadas] = useGuardada("lateral.fechadas");
   const nav = usePendencias(meta?.pendencias ?? SEM_PENDENCIAS, janela, (p) => {
     if (p.tarefa != null) { if (fechadas.includes("orquestracao")) setFechadas(fechadas.filter((x) => x !== "orquestracao")); return; }
+    if (p.evento < baseSeqRef.current && temMaisServidorRef.current) {
+      void carregarAteSeq(p.evento).then((achou) => {
+        if (!achou) return;
+        garantirEventoVisivel(p.evento);
+        window.setTimeout(() => {
+          const el = janela.current?.querySelector<HTMLElement>(`[data-pend="${p.evento}"]`);
+          if (!el) return;
+          el.scrollIntoView({ behavior: "instant", block: "center" });
+        }, 40);
+      });
+    } else {
+      garantirEventoVisivel(p.evento);
+    }
     // solta do fim, senão a conversa que cresce puxaria a tela de volta
     gesticulou(); mexeuEm.current = performance.now(); setColado(false);
   });
   const ignorar = useCallback((p: Pendencia) => mandar({ op: "ignorar", evento: p.evento, tarefa: p.tarefa ?? null }), [mandar]);
   const ignorarTodas = useCallback(() => mandar({ op: "ignorar_todas" }), [mandar]);
-  const resumir = (p: Pendencia) => resumoDe(p, eventos[p.evento], meta?.equipe?.find((t) => t.id === p.tarefa));
+  const resumir = (p: Pendencia) => resumoDe(p, eventos[seqParaLocal(p.evento, baseSeq)], meta?.equipe?.find((t) => t.id === p.tarefa));
   const pendencias = useMemo(() => ({ lista: meta?.pendencias ?? SEM_PENDENCIAS, ignorar }), [meta?.pendencias, ignorar]);
   // o sinal da aba e a proteção no cache LRU da aba
   useEffect(() => { if (meta) marcarPendencias(-id, nav.ativas.length); }, [id, meta != null, nav.ativas.length]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -4173,21 +4761,25 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
       pendencias: pendenciasAtivas,
     });
   }, [aoMudarAtividade, id, trabalhandoAgora, iniciandoAgora, equipeAtivaAgora, pendenciasAtivas]);
-  const enviados = useMemo(() => eventos.flatMap((e, i) => (e?.tipo === "usuario" ? e.anexos ?? [] : []).filter((a) => a.caminho).map((a) => ({ ...a, i, hora: e.hora }))).reverse(), [eventos]);
+  const enviados = useMemo(
+    () => eventos.flatMap((e, idx) => (e?.tipo === "usuario" ? e.anexos ?? [] : []).filter((a) => a.caminho).map((a) => ({ ...a, i: localParaSeq(idx, baseSeq), hora: e.hora }))).reverse(),
+    [eventos, baseSeq],
+  );
   const cacheArquivosRef = useRef<Map<string, { edicoes: Mudanca[]; consolidado: DiffConsolidado }>>(new Map());
   const arquivos = useMemo(() => {
     const m = new Map<string, { evento: number; edicoes: Mudanca[]; volta: boolean }>();
-    eventos.forEach((e, i) => {
+    eventos.forEach((e, idx) => {
       if (e?.tipo !== "ferramenta") return;
+      const seq = localParaSeq(idx, baseSeq);
       for (const d of e.diffs ?? []) {
         if (e.desfeitos?.includes(d.caminho)) continue;
         const antes = m.get(d.caminho);
         if (antes) {
-          antes.evento = i;
+          antes.evento = seq;
           antes.edicoes.push(d);
           antes.volta = antes.volta && !d.incerto;
         } else {
-          m.set(d.caminho, { evento: i, edicoes: [d], volta: !d.incerto });
+          m.set(d.caminho, { evento: seq, edicoes: [d], volta: !d.incerto });
         }
       }
     });
@@ -4202,7 +4794,7 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
     });
     cacheArquivosRef.current = prox;
     return res;
-  }, [eventos]);
+  }, [eventos, baseSeq]);
   const daEquipe = useArquivosDaEquipe(id, meta?.equipe);
   const [vendo, setVendo] = useState<{ tarefa: number; arquivo: string; consolidado?: DiffConsolidado } | null>(null);
   const verArquivo = useCallback((tarefa: number, arquivo: string) => setVendo({ tarefa, arquivo }), []);
@@ -4333,7 +4925,7 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
     </>,
   });
   // a imagem que voltou a aparecer no ciclo atual é dele
-  const caminhosAgora = new Set((ciclo.temLista ? imagensDe(eventos.slice(ciclo.inicio)) : imagens).map((m) => m.caminho));
+  const caminhosAgora = new Set((ciclo.temLista ? imagens.filter((m) => (m.evento ?? 0) >= ciclo.inicio) : imagens).map((m) => m.caminho));
   const imagensAgora = ciclo.temLista ? imagens.filter((m) => caminhosAgora.has(m.caminho)) : imagens;
   const imagensAntes = imagens.filter((m) => !caminhosAgora.has(m.caminho));
   if (imagens.length) secoes.push({
@@ -4537,13 +5129,26 @@ export function ConversaJanela({ id, visivel, irPara, abrirEmNovaAba, abrirAoLad
                   <span className="cv-fraco">na pasta {c.cwd ?? "do workspace"}. Pode falar (ou ditar).</span>
                 </div>
               )}
+              <StreamTextoContext.Provider value={streamStore}>
               <Pedido.Provider value={pedido}>
                 <ImagensDaConversa.Provider value={imagens}>
                   <VerArquivo.Provider value={verArquivo}>
-                    <Fio eventos={eventos} meta={meta} mandar={mandar} reusar={reusar} ehRemota={ehRemota} />
+                    <Fio
+                      eventos={eventos}
+                      baseSeq={baseSeq}
+                      temMaisServidor={temMaisServidor}
+                      carregandoAnteriores={carregandoAnteriores}
+                      meta={meta}
+                      mandar={mandar}
+                      reusar={reusar}
+                      ehRemota={ehRemota}
+                      janelaVisiveis={janelaEv.visiveis}
+                      carregarAnteriores={carregarAnteriores}
+                    />
                   </VerArquivo.Provider>
                 </ImagensDaConversa.Provider>
               </Pedido.Provider>
+              </StreamTextoContext.Provider>
             </div>
           </div>
           <div className="cv-base">

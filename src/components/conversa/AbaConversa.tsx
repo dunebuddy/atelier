@@ -1,11 +1,19 @@
-// Camada da aba de conversa: mantém um cache LRU das últimas 6 conversas recentes (mais qualquer conversa ativa
-// trabalhando/iniciando/com equipe ativa/com pendência), ocultando as inativas sem desmontar (issue #128).
+// Camada da aba de conversa: mantém um cache LRU das últimas 2 conversas recentes (mais qualquer conversa ativa
+// trabalhando/iniciando/com equipe ativa/com pendência) enquanto visível, e hiberna conversas paradas após 2 min
+// inativas ou imediatamente quando o app vai para a bandeja (issues #98 e #128).
 import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { assinarBandeja, estaNaBandeja } from "../../bandeja";
 import { VisivelContext } from "../../visivel";
 import {
   acessarConversa,
   cacheInicial,
+  conversaProtegida,
+  DORMIR_CONVERSA_MS,
+  hibernarCache,
+  limparEstadoHibernado,
+  limparProtecaoAbaConversa,
   podarCache,
+  registrarProtecaoAbaConversa,
   removerDoCache,
   type EstadoAtividade,
   type EstadoCacheConversas,
@@ -35,6 +43,13 @@ function atividadeIgual(a: EstadoAtividade | undefined, b: EstadoAtividade): boo
   );
 }
 
+function algumaProtegida(mapa: ReadonlyMap<number, EstadoAtividade>): boolean {
+  for (const a of mapa.values()) {
+    if (conversaProtegida(a)) return true;
+  }
+  return false;
+}
+
 export function AbaConversa({
   abaId,
   id,
@@ -46,6 +61,10 @@ export function AbaConversa({
   fechar,
 }: AbaConversaProps) {
   const paiVisivel = useContext(VisivelContext);
+  const [emBandeja, setEmBandeja] = useState(estaNaBandeja);
+  useEffect(() => assinarBandeja(setEmBandeja), []);
+
+  const efetivamenteVisivel = visivel && paiVisivel && !emBandeja;
   const caixa = useRef<HTMLDivElement>(null);
   const idRef = useRef(id);
   idRef.current = id;
@@ -53,16 +72,39 @@ export function AbaConversa({
   rotularRef.current = rotular;
   const fecharRef = useRef(fechar);
   fecharRef.current = fechar;
+  const hibernandoRef = useRef(false);
 
   const [cache, setCache] = useState<EstadoCacheConversas>(() => cacheInicial(id));
   const atividadesRef = useRef(new Map<number, EstadoAtividade>());
   const [atividades, setAtividades] = useState<ReadonlyMap<number, EstadoAtividade>>(() => new Map());
   const titulosRef = useRef(new Map<number, string>());
 
-  // atualiza LRU antes do paint ao trocar para outra conversa na mesma aba
+  useEffect(() => () => limparProtecaoAbaConversa(abaId), [abaId]);
+
+  // atualiza LRU antes do paint ao trocar para outra conversa na mesma aba (ou acordar ao voltar a ficar visível)
   useLayoutEffect(() => {
+    if (!efetivamenteVisivel) return;
+    hibernandoRef.current = false;
     setCache((c) => acessarConversa(c, id, atividadesRef.current));
-  }, [id]);
+  }, [id, efetivamenteVisivel]);
+
+  // hibernação real: na bandeja hiberna imediatamente; oculta/inativa hiberna após 2 minutos
+  useEffect(() => {
+    if (efetivamenteVisivel) {
+      hibernandoRef.current = false;
+      return;
+    }
+    const hibernarAgora = () => {
+      hibernandoRef.current = true;
+      setCache((c) => hibernarCache(c, atividadesRef.current));
+    };
+    if (emBandeja) {
+      hibernarAgora();
+      return;
+    }
+    const t = window.setTimeout(hibernarAgora, DORMIR_CONVERSA_MS);
+    return () => window.clearTimeout(t);
+  }, [efetivamenteVisivel, emBandeja]);
 
   // mantém o título da aba sempre sincronizado com a conversa ativa atual
   useEffect(() => {
@@ -80,6 +122,7 @@ export function AbaConversa({
       const d = (e as CustomEvent<{ id: number; abaId: string }>).detail;
       if (!d || d.abaId === abaId || d.id === idRef.current) return;
       atividadesRef.current.delete(d.id);
+      registrarProtecaoAbaConversa(abaId, algumaProtegida(atividadesRef.current));
       setCache((c) => removerDoCache(c, d.id));
     };
     window.addEventListener(EVENTO_ASSUMIDA, aoAssumir);
@@ -98,10 +141,12 @@ export function AbaConversa({
     return () => window.removeEventListener("keydown", aoTab, true);
   }, []);
 
-  const montadas = useMemo(
-    () => (cache.montadas.includes(id) ? cache.montadas : [...cache.montadas, id]),
-    [cache.montadas, id],
-  );
+  const montadas = useMemo(() => {
+    if (efetivamenteVisivel) {
+      return cache.montadas.includes(id) ? cache.montadas : [...cache.montadas, id];
+    }
+    return cache.montadas;
+  }, [cache.montadas, id, efetivamenteVisivel]);
 
   useEffect(() => {
     registrarConversasDaAba(abaId, montadas);
@@ -115,17 +160,24 @@ export function AbaConversa({
   const removerOculta = useCallback((cid: number) => {
     if (cid === idRef.current) return;
     atividadesRef.current.delete(cid);
+    limparEstadoHibernado(cid);
+    registrarProtecaoAbaConversa(abaId, algumaProtegida(atividadesRef.current));
     setAtividades(new Map(atividadesRef.current));
     setCache((c) => removerDoCache(c, cid));
-  }, []);
+  }, [abaId]);
 
   const aoMudarAtividade = useCallback((cid: number, a: EstadoAtividade) => {
     const anterior = atividadesRef.current.get(cid);
     if (atividadeIgual(anterior, a)) return;
     atividadesRef.current.set(cid, a);
+    registrarProtecaoAbaConversa(abaId, algumaProtegida(atividadesRef.current));
     setAtividades(new Map(atividadesRef.current));
-    setCache((c) => podarCache(c, idRef.current, atividadesRef.current));
-  }, []);
+    if (hibernandoRef.current) {
+      setCache((c) => hibernarCache(c, atividadesRef.current));
+    } else {
+      setCache((c) => podarCache(c, idRef.current, atividadesRef.current));
+    }
+  }, [abaId]);
 
   const conversasEmCache = useMemo(() => new Set(montadas), [montadas]);
 
@@ -133,7 +185,7 @@ export function AbaConversa({
     <div className="cv-aba" ref={caixa}>
       {montadas.map((cid) => {
         const estaAtiva = cid === id;
-        const camadaVisivel = visivel && estaAtiva;
+        const camadaVisivel = efetivamenteVisivel && estaAtiva;
         return (
           <div
             key={cid}
@@ -141,7 +193,7 @@ export function AbaConversa({
             aria-hidden={!estaAtiva || undefined}
             className={`cv-aba-camada${estaAtiva ? " ativa" : " guardada"}`}
           >
-            <VisivelContext.Provider value={paiVisivel && estaAtiva}>
+            <VisivelContext.Provider value={paiVisivel && estaAtiva && !emBandeja}>
               <ConversaJanela
                 id={cid}
                 visivel={camadaVisivel}

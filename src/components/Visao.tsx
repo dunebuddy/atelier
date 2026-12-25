@@ -99,6 +99,42 @@ export function visivelNaVisao(e: Esquema, f: FiltroVisao, it: Item) {
     && valores.includes(String(it.props[pid] ?? "")));
 }
 
+/** IDs das propriedades de fórmula realmente necessárias nesta visão (visíveis, filtradas, ordenadas ou agrupadas). */
+export function formulasDaVisao(
+  esquema: Esquema,
+  v: Visao,
+  colunas: Propriedade[],
+  agruparPor: Propriedade | undefined,
+): number[] {
+  const idsFormula = new Set(
+    esquema.propriedades.filter((p) => p.especie === "formula").map((p) => p.id),
+  );
+  if (idsFormula.size === 0) return [];
+  const usadas = new Set<number>();
+  const marcar = (id: unknown) => {
+    const n = typeof id === "number" ? id : Number(id);
+    if (Number.isInteger(n) && idsFormula.has(n)) usadas.add(n);
+  };
+  if (v.layout === "tabela" || v.layout === "lista") {
+    for (const c of colunas) marcar(c.id);
+  }
+  const f = v.filtro ?? {};
+  for (const [pid, vals] of Object.entries(f.props ?? {})) {
+    if (vals.length > 0) marcar(pid);
+  }
+  for (const pid of Object.keys(f.datas ?? {})) marcar(pid);
+  for (const s of v.config?.secoes ?? []) {
+    for (const [pid, vals] of Object.entries(s.filtro?.props ?? {})) {
+      if (vals.length > 0) marcar(pid);
+    }
+    for (const pid of Object.keys(s.filtro?.datas ?? {})) marcar(pid);
+  }
+  if (typeof v.config?.ordenar?.prop === "number") marcar(v.config.ordenar.prop);
+  if (agruparPor) marcar(agruparPor.id);
+  if (v.config?.agrupar_por != null) marcar(v.config.agrupar_por);
+  return [...usadas].sort((a, b) => a - b);
+}
+
 export function VisaoTela({
   esquema, visao, salvar, ir, aoMudarEsquema, aoApagar, aoSalvarComo,
 }: {
@@ -142,6 +178,15 @@ export function VisaoTela({
   const datas = periodo ? datasDo(periodo, desloca) : null;
   useEffect(() => setDesloca(0), [visao.id, periodo]);
 
+  const props = propsDaVisao(esquema, f);
+  const colunas: Propriedade[] = v.config?.colunas
+    ? v.config.colunas.map((id) => esquema.propriedades.find((p) => p.id === id)).filter((p): p is Propriedade => !!p)
+    : f.tipos?.length === 1 ? props : props.filter((p) => NA_VISAO_GERAL.has(p.especie));
+  const agrupaveis = props.filter((p) => AGRUPAVEL.has(p.especie));
+  const agruparPor = esquema.propriedades.find((p) => p.id === v.config?.agrupar_por) ?? agrupaveis.find((p) => p.especie === "status") ?? agrupaveis[0];
+  const formulasNecessarias = formulasDaVisao(esquema, v, colunas, agruparPor);
+  const formulasChave = formulasNecessarias.join(",");
+
   const carregar = useCallback(() => setRecarga((n) => n + 1), []);
   // a releitura de 15 s quase sempre traz o mesmo: só troca a lista (e redesenha) se algo mudou. Compara com a lista
   // da tela (não com a última lida), porque o quadro e a tabela também mexem nela por conta própria.
@@ -152,16 +197,16 @@ export function VisaoTela({
   useEffect(() => {
     if (v.layout === "linha") return;
     const t = window.setTimeout(() => {
-      api.itensDaVisao(f, datas, busca)
+      api.itensDaVisao(f, datas, busca, formulasNecessarias)
         .then((novo) => {
-          setItens((atual) => (atual && JSON.stringify(atual) === JSON.stringify(novo) ? atual : novo));
+          setItens((atual) => (atual && (atual === novo || JSON.stringify(atual) === JSON.stringify(novo)) ? atual : novo));
           medindo.current?.(`layout=${v.layout} itens=${novo.length}`);
           medindo.current = null;
         })
         .catch(falhou);
     }, busca ? 200 : 0);
     return () => window.clearTimeout(t);
-  }, [JSON.stringify(f), datas?.de, datas?.ate, busca, v.layout, recarga]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [JSON.stringify(f), datas?.de, datas?.ate, busca, v.layout, formulasChave, recarga]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // o agente pode pedir para filtrar a visão aberta (MCP: tela filtrar): só a que está à vista
   useEffect(() => {
@@ -189,13 +234,6 @@ export function VisaoTela({
   }, [itens, f.esconder_historico, f.favoritos, f.recentes_dias, f.abertos, JSON.stringify(f.props), esquema, ordenar?.prop, ordenar?.asc]); // eslint-disable-line react-hooks/exhaustive-deps
   const secoes = (v.layout === "tabela" || v.layout === "lista") ? v.config?.secoes ?? [] : [];
   const escondidos = (itens?.length ?? 0) - visiveis.length;
-
-  const props = propsDaVisao(esquema, f);
-  const colunas: Propriedade[] = v.config?.colunas
-    ? v.config.colunas.map((id) => esquema.propriedades.find((p) => p.id === id)).filter((p): p is Propriedade => !!p)
-    : f.tipos?.length === 1 ? props : props.filter((p) => NA_VISAO_GERAL.has(p.especie));
-  const agrupaveis = props.filter((p) => AGRUPAVEL.has(p.especie));
-  const agruparPor = esquema.propriedades.find((p) => p.id === v.config?.agrupar_por) ?? agrupaveis.find((p) => p.especie === "status") ?? agrupaveis[0];
 
   const unicoTipo = f.tipos?.length === 1 ? f.tipos[0] : null;
 

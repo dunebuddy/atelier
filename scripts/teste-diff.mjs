@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import {
   calcularDiffCompleto,
   consolidarEdicoes,
+  contarLinhasDiff,
   parearLadoALado,
   realceIntraLinha,
   segmentarLinhas,
@@ -157,6 +158,32 @@ caso("pareamento lado a lado alinha blocos desbalanceados e combina sintaxe + in
   assert.equal(combinados.map((x) => x.texto).join(""), linhaAssinatura.texto);
   assert.ok(combinados.some((x) => x.mudou && x.texto.includes("c")));
   assert.ok(combinados.some((x) => x.classe && x.classe.includes("hljs-")));
+});
+
+caso("contarLinhasDiff coincide exatamente com calcularDiffCompleto sem alocar linhas nem intra-linha", () => {
+  const pares = [
+    [null, ""],
+    ["", ""],
+    [null, "linha 1\nlinha 2\nlinha 3\n"],
+    ["linha 1\nlinha 2\n", ""],
+    ["igual\nigual\n", "igual\nigual\n"],
+    ["a\nb\nc\nd\n", "a\nx\nc\ny\nz\n"],
+    ["a\r\nb\r\nc\r\n", "a\nb2\nc\n"],
+    [
+      Array.from({ length: 120 }, (_, i) => `l${i}`).join("\n"),
+      Array.from({ length: 130 }, (_, i) => (i % 17 === 0 ? `mod-${i}` : `l${i}`)).join("\n"),
+    ],
+    // caso em que `antes` é maior que `depois` (testa swap da dimensão menor no DP)
+    [
+      Array.from({ length: 80 }, (_, i) => `linha-${i}`).join("\n"),
+      Array.from({ length: 25 }, (_, i) => (i % 5 === 0 ? `alt-${i}` : `linha-${i * 3}`)).join("\n"),
+    ],
+  ];
+  for (const [antes, depois] of pares) {
+    const leve = contarLinhasDiff(antes, depois);
+    const completo = calcularDiffCompleto(antes, depois);
+    assert.deepEqual(leve, { mais: completo.mais, menos: completo.menos });
+  }
 });
 
 console.log(`\n${feitos} casos passaram.`);

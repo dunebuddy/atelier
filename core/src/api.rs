@@ -72,6 +72,20 @@ pub struct Estado {
     /// Rede Pessoal P2P (v0.5.0): nasce desligada, zero socket até ativação explícita
     #[cfg(feature = "rede")]
     pub rede: Arc<crate::rede::gerente::RedeGerente>,
+    /// Caminho do `config.toml` quando `rede` está desabilitado (em testes, aponta para `tempdir`).
+    #[cfg(not(feature = "rede"))]
+    caminho_config: std::path::PathBuf,
+}
+
+fn salvar_config(b: &Banco, cfg: &Config) -> db::Res<()> {
+    #[cfg(feature = "rede")]
+    {
+        workspace::salvar_em(&b.rede.caminho_config(), cfg)
+    }
+    #[cfg(not(feature = "rede"))]
+    {
+        workspace::salvar_em(&b.caminho_config, cfg)
+    }
 }
 
 /// Pedidos do agente ao cofre: cada um espera a pessoa responder na tela ("Permitir por 5 min", "Só desta vez",
@@ -127,6 +141,8 @@ impl Estado {
             cofre: Cofre::default(),
             #[cfg(feature = "rede")]
             rede,
+            #[cfg(not(feature = "rede"))]
+            caminho_config: workspace::arquivo_config(),
         }))
     }
 
@@ -167,14 +183,19 @@ impl Estado {
         }
     }
 
-    /// O workspace deste pedido: o da janela (ou do agente) que pediu. Sem ele, vale o ativo.
-    pub fn workspace_ativo(&self) -> Option<Workspace> {
+    /// O workspace correspondente ao seletor `pedida` (None: o ativo).
+    pub fn workspace_para_pedida(&self, pedida: Option<&str>) -> Option<Workspace> {
         let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
-        let pedida = WORKSPACE_DO_PEDIDO.try_with(|b| b.clone()).ok().flatten();
         match pedida {
-            Some(c) => cfg.workspaces.iter().find(|b| workspace::mesmo_caminho(&b.caminho, &c)).cloned(),
+            Some(c) => cfg.workspaces.iter().find(|b| workspace::mesmo_caminho(&b.caminho, c)).cloned(),
             None => cfg.ativa().cloned(),
         }
+    }
+
+    /// O workspace deste pedido: o da janela (ou do agente) que pediu. Sem ele, vale o ativo.
+    pub fn workspace_ativo(&self) -> Option<Workspace> {
+        let pedida = WORKSPACE_DO_PEDIDO.try_with(|b| b.clone()).ok().flatten();
+        self.workspace_para_pedida(pedida.as_deref())
     }
 
     /// Preferência `orquestrador.guarda_comandos()` em memória (ultraleve, sem I/O).
@@ -351,13 +372,18 @@ async fn dispensar_sugestao(
 }
 
 
-/// Roda `f` na conexão da bancada deste pedido (a ativa, ou a da janela/agente que pediu).
-fn com<T>(b: &Banco, f: impl FnOnce(&Connection) -> db::Res<T>) -> db::Res<T> {
-    let pedida = WORKSPACE_DO_PEDIDO.try_with(|x| x.clone()).ok().flatten();
+/// Roda `f` na conexão do workspace pedido (`None` = ativo), sem depender de `WORKSPACE_DO_PEDIDO`.
+fn com_no_workspace<T>(
+    b: &Banco,
+    pedida: Option<String>,
+    f: impl FnOnce(&Connection) -> db::Res<T>,
+) -> db::Res<T> {
     let ativa = b.cfg.read().unwrap_or_else(|e| e.into_inner()).ativa().map(|x| x.caminho.clone());
     match pedida {
         Some(c) if !ativa.as_deref().is_some_and(|a| workspace::mesmo_caminho(a, &c)) => {
-            let alvo = b.workspace_ativo().ok_or_else(|| Erro::NaoEncontrado(format!("workspace {c}")))?;
+            let alvo = b
+                .workspace_para_pedida(Some(&c))
+                .ok_or_else(|| Erro::NaoEncontrado(format!("workspace {c}")))?;
             let chave = alvo.caminho.to_lowercase();
             let conn = {
                 let mut outras = b.outras.lock().unwrap_or_else(|e| e.into_inner());
@@ -378,6 +404,18 @@ fn com<T>(b: &Banco, f: impl FnOnce(&Connection) -> db::Res<T>) -> db::Res<T> {
             f(&conn)
         }
     }
+}
+
+/// Roda `f` no pool `spawn_blocking`, capturando `WORKSPACE_DO_PEDIDO` na task async antes de trocar de thread.
+async fn com_async<T: Send + 'static>(
+    b: &Banco,
+    f: impl FnOnce(&Connection) -> db::Res<T> + Send + 'static,
+) -> db::Res<T> {
+    let pedida = WORKSPACE_DO_PEDIDO.try_with(|x| x.clone()).ok().flatten();
+    let b = b.clone();
+    tokio::task::spawn_blocking(move || com_no_workspace(&b, pedida, f))
+        .await
+        .map_err(|e| Erro::Invalido(format!("falha ao acessar o banco: {e}")))?
 }
 
 /// Seleciona o workspace antes de despachar o pedido HTTP ou o upgrade WebSocket.
@@ -477,6 +515,7 @@ pub fn rotas(banco: Banco) -> Router {
         .merge(rotas_medicao(crate::conversa::medicao::caminho()))
         .route("/api/conversas/{id}/tarefas/{tarefa}", get(crate::conversa::orquestra::mudancas).post(crate::conversa::orquestra::mexer))
         .route("/api/conversas/{id}/tarefas/{tarefa}/ferramentas", get(crate::conversa::orquestra::ferramentas))
+        .route("/api/conversas/{id}/eventos", get(crate::conversa::eventos_paginados))
         .route("/api/conversas/{id}/texto", get(crate::conversa::texto))
         .route(
             "/api/conversas/{id}/anexo",
@@ -507,6 +546,7 @@ pub fn rotas(banco: Banco) -> Router {
         .route("/api/ditado/nativo/placas", get(crate::ditado::api_placas))
         .route("/api/ditado/nativo/baixar", post(crate::ditado::api_baixar))
         .route("/api/ditado/nativo/inicio", post(crate::ditado::api_inicio))
+        .route("/api/ditado/nativo/prazo", post(crate::ditado::api_prazo))
         .route("/api/ditado/nativo/audio", post(crate::ditado::api_audio))
         .route("/api/ditado/nativo/fim", post(crate::ditado::api_fim))
         .route("/api/ditado/nativo/descarregar", post(crate::ditado::api_descarregar))
@@ -648,12 +688,14 @@ mod testes_guarda {
     }
 }
 
-/// A cada 10 minutos: backup e limpeza da lixeira, se ligados nas preferências.
+/// A cada 10 minutos: backup, limpeza da lixeira (se ligados) e poda de miniaturas ociosas.
 async fn manutencao(b: Banco) {
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        let _ = tokio::task::spawn_blocking(crate::miniatura::limpar_ociosas).await;
         if let Some(banc) = b.workspace_ativo() {
-            let r = com(&b, |c| crate::manutencao::rodada(c, std::path::Path::new(&banc.caminho)));
+            let caminho = banc.caminho;
+            let r = com_async(&b, move |c| crate::manutencao::rodada(c, std::path::Path::new(&caminho))).await;
             match r {
                 Ok(feito) if !feito.is_empty() => eprintln!("atelier: {}", feito.join(" · ")),
                 Err(e) => eprintln!("atelier: manutenção falhou: {e}"),
@@ -674,21 +716,21 @@ async fn vigiar_banco(b: Banco) {
         for cam in caminhos {
             WORKSPACE_DO_PEDIDO.scope(cam, async {
                 let chave = b.chave_da_tela();
-                let _ = com(&b, |c| {
+                let anterior = ultimos.get(&chave).copied();
+                let res = com_async(&b, move |c| {
                     let dados = c.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0))?;
-                    let anterior = ultimos.get(&chave);
-                    if anterior.is_some_and(|&(d, _)| d == dados) {
-                        return Ok(());
+                    if anterior.is_some_and(|(d, _)| d == dados) {
+                        return Ok(None);
                     }
                     let dominio = db::dominio_versao(c);
-                    if dominio != 0 {
-                        if anterior.is_some_and(|&(_, v)| v != dominio) {
-                            let _ = b.tela.send(json!({ "acao": "mudou", "bancada": chave }).to_string());
-                        }
-                        ultimos.insert(chave, (dados, dominio));
+                    Ok((dominio != 0).then_some((dados, dominio)))
+                }).await;
+                if let Ok(Some((dados, dominio))) = res {
+                    if anterior.is_some_and(|(_, v)| v != dominio) {
+                        let _ = b.tela.send(json!({ "acao": "mudou", "bancada": chave }).to_string());
                     }
-                    Ok(())
-                });
+                    ultimos.insert(chave, (dados, dominio));
+                }
             }).await;
         }
     }
@@ -717,7 +759,7 @@ pub async fn servir(banco: Banco) {
 
 /// Quanto o workspace do item ocupa no disco: só a pasta dele e com a dos descendentes (Pai → Filhos).
 async fn tamanho_item(State(b): State<Banco>, Path(id): Path<i64>) -> R {
-    let (pasta, filhos, n) = com(&b, |c| db::pastas_da_arvore(c, id))?;
+    let (pasta, filhos, n) = com_async(&b, move |c| db::pastas_da_arvore(c, id)).await?;
     let r = tokio::task::spawn_blocking(move || {
         let proprio = pasta.as_ref().map(|p| crate::disco::somar_pastas([std::path::PathBuf::from(p)])).unwrap_or(0);
         let todos = crate::disco::somar_pastas(pasta.into_iter().chain(filhos).map(std::path::PathBuf::from));
@@ -967,7 +1009,7 @@ async fn sync_hidratar(State(b): State<Banco>, Json(d): Json<Value>) -> Response
 /// historico?, apagar? }`.
 async fn mudar_opcao(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<Value>) -> R {
     let opcao = d.get("opcao").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    com(&b, |c| db::mudar_opcao(c, d.get("tipo_id").and_then(|v| v.as_i64()), id, &opcao, &d))?;
+    com_async(&b, move |c| db::mudar_opcao(c, d.get("tipo_id").and_then(|v| v.as_i64()), id, &opcao, &d)).await?;
     notificar_sync_workspace(&b);
     Ok(Json(json!({ "ok": true })))
 }
@@ -977,17 +1019,24 @@ fn etag_do_dominio(versao: i64, sufixo: &str) -> Option<String> {
     (versao != 0).then(|| format!(r#""d{versao}{sufixo}""#))
 }
 
+fn if_none_match_coincide(headers: &HeaderMap, etag: Option<&str>) -> bool {
+    let Some(etag) = etag else { return false };
+    headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|h| h.to_str().ok())
+        .flat_map(|h| h.split(','))
+        .map(str::trim)
+        .any(|h| h == "*" || etag == h.strip_prefix("W/").unwrap_or(h))
+}
+
 fn resposta_com_etag(
     conn: &Connection,
     headers: &HeaderMap,
     etag: Option<String>,
     carregar: impl FnOnce() -> db::Res<Value>,
 ) -> db::Res<Response> {
-    let coincide = etag.is_some() && headers.get_all(header::IF_NONE_MATCH).iter()
-        .filter_map(|h| h.to_str().ok())
-        .flat_map(|h| h.split(','))
-        .map(str::trim)
-        .any(|h| h == "*" || etag.as_deref() == Some(h.strip_prefix("W/").unwrap_or(h)));
+    let coincide = if_none_match_coincide(headers, etag.as_deref());
     let mut resposta = if coincide {
         StatusCode::NOT_MODIFIED.into_response()
     } else {
@@ -1008,82 +1057,82 @@ fn resposta_com_etag(
 }
 
 async fn esquema(State(b): State<Banco>, headers: HeaderMap) -> Result<Response, Erro> {
-    com(&b, |c| {
+    com_async(&b, move |c| {
         let tx = c.unchecked_transaction()?;
         let versao = db::dominio_versao(&tx);
         resposta_com_etag(&tx, &headers, etag_do_dominio(versao, ""), || db::esquema(&tx))
-    })
+    }).await
 }
 
 async fn criar_tipo(State(b): State<Banco>, Json(d): Json<Value>) -> R {
-    let id = com(&b, |c| db::criar_tipo(c, &d))?;
+    let id = com_async(&b, move |c| db::criar_tipo(c, &d)).await?;
     notificar_sync_workspace(&b);
     Ok(Json(json!({ "id": id })))
 }
 
 async fn atualizar_tipo(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<Value>) -> R {
-    com(&b, |c| db::atualizar_tipo(c, id, &d))?;
+    com_async(&b, move |c| db::atualizar_tipo(c, id, &d)).await?;
     notificar_sync_workspace(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
 async fn apagar_tipo(State(b): State<Banco>, Path(id): Path<i64>) -> R {
-    com(&b, |c| db::apagar_tipo(c, id))?;
+    com_async(&b, move |c| db::apagar_tipo(c, id)).await?;
     notificar_sync_workspace(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
 async fn tipo_poe_prop(State(b): State<Banco>, Path((id, pid)): Path<(i64, i64)>, Json(d): Json<Value>) -> R {
-    com(&b, |c| db::tipo_por_propriedade(c, id, pid, &d))?;
+    com_async(&b, move |c| db::tipo_por_propriedade(c, id, pid, &d)).await?;
     notificar_sync_workspace(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
 async fn tipo_tira_prop(State(b): State<Banco>, Path((id, pid)): Path<(i64, i64)>) -> R {
-    com(&b, |c| db::tipo_tira_propriedade(c, id, pid))?;
+    com_async(&b, move |c| db::tipo_tira_propriedade(c, id, pid)).await?;
     notificar_sync_workspace(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
 async fn criar_prop(State(b): State<Banco>, Json(d): Json<Value>) -> R {
-    let id = com(&b, |c| db::criar_propriedade(c, &d))?;
+    let id = com_async(&b, move |c| db::criar_propriedade(c, &d)).await?;
     notificar_sync_workspace(&b);
     Ok(Json(json!({ "id": id })))
 }
 
 async fn atualizar_prop(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<Value>) -> R {
-    com(&b, |c| db::atualizar_propriedade(c, id, &d))?;
+    com_async(&b, move |c| db::atualizar_propriedade(c, id, &d)).await?;
     notificar_sync_workspace(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
 async fn apagar_prop(State(b): State<Banco>, Path(id): Path<i64>) -> R {
-    com(&b, |c| db::apagar_propriedade(c, id))?;
+    com_async(&b, move |c| db::apagar_propriedade(c, id)).await?;
     notificar_sync_workspace(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
 async fn criar_modelo(State(b): State<Banco>, Json(d): Json<Value>) -> R {
-    let id = com(&b, |c| db::criar_modelo(c, &d))?;
+    let id = com_async(&b, move |c| db::criar_modelo(c, &d)).await?;
     notificar_sync_workspace(&b);
     Ok(Json(json!({ "id": id })))
 }
 
 async fn atualizar_modelo(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<Value>) -> R {
-    com(&b, |c| db::atualizar_modelo(c, id, &d))?;
+    com_async(&b, move |c| db::atualizar_modelo(c, id, &d)).await?;
     notificar_sync_workspace(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
 async fn apagar_modelo(State(b): State<Banco>, Path(id): Path<i64>) -> R {
-    com(&b, |c| db::apagar_modelo(c, id))?;
+    com_async(&b, move |c| db::apagar_modelo(c, id)).await?;
     notificar_sync_workspace(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
 /// Filtro pela query string, o mesmo para itens e linha do tempo:
 /// `tipo=1` · `tipos=1,2` · `sem_tipo=1` · `q=texto` · `p.6=F2&p.6=F3` (valores da mesma propriedade = OU)
-/// · `de=AAAA-MM-DD&ate=AAAA-MM-DD` (período de atividade)
+/// · `de=AAAA-MM-DD&ate=AAAA-MM-DD` (período de atividade) · `formulas=todas|nenhuma|12,15`
 fn filtro_de(q: &[(String, String)]) -> Filtro {
     let um = |k: &str| q.iter().find(|(x, _)| x == k).map(|(_, v)| v.clone());
     let mut props: Vec<(i64, Vec<String>)> = vec![];
@@ -1095,6 +1144,15 @@ fn filtro_de(q: &[(String, String)]) -> Filtro {
             }
         }
     }
+    let formulas = match um("formulas").as_deref().map(str::trim) {
+        None | Some("") | Some("todas") => None,
+        Some("nenhuma") => Some(vec![]),
+        Some(csv) => Some(
+            csv.split(',')
+                .filter_map(|x| x.trim().parse::<i64>().ok())
+                .collect(),
+        ),
+    };
     Filtro {
         tipo_id: um("tipo").and_then(|s| s.parse().ok()),
         tipos: um("tipos").map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect()).unwrap_or_default(),
@@ -1119,14 +1177,72 @@ fn filtro_de(q: &[(String, String)]) -> Filtro {
         // livre=<id>,<id>: relações em que tudo o que está ligado já foi concluído (ou não há nada)
         livres: um("livre").map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect()).unwrap_or_default(),
         sql: um("sql"),
+        formulas,
         ..Default::default()
     }
 }
 
-async fn listar(State(b): State<Banco>, Query(q): Query<Vec<(String, String)>>) -> R {
+/// Hash determinístico dos parâmetros normalizados de `GET /api/itens` + data local (`hoje`).
+fn hash_filtro_itens(f: &Filtro, hoje: chrono::NaiveDate) -> String {
+    let mut tipos = f.tipos.clone();
+    tipos.sort_unstable();
+    tipos.dedup();
+    let mut props: Vec<(i64, Vec<String>)> = f
+        .props
+        .iter()
+        .map(|(pid, vs)| {
+            let mut v = vs.clone();
+            v.sort();
+            v.dedup();
+            (*pid, v)
+        })
+        .collect();
+    props.sort_by_key(|(pid, _)| *pid);
+    let mut datas = f.datas.clone();
+    datas.sort_by_key(|(pid, _)| *pid);
+    let mut livres = f.livres.clone();
+    livres.sort_unstable();
+    livres.dedup();
+    let formulas = f.formulas.as_ref().map(|ids| {
+        let mut v = ids.clone();
+        v.sort_unstable();
+        v.dedup();
+        v
+    });
+    let canonico = json!({
+        "hoje": hoje.format("%Y-%m-%d").to_string(),
+        "tipo_id": f.tipo_id,
+        "tipos": tipos,
+        "sem_tipo": f.sem_tipo,
+        "favoritos": f.favoritos,
+        "texto": f.texto,
+        "props": props,
+        "periodo": f.periodo,
+        "datas": datas,
+        "livres": livres,
+        "formulas": formulas,
+    });
+    blake3::hash(canonico.to_string().as_bytes()).to_hex()[..16].to_string()
+}
+
+async fn listar(
+    State(b): State<Banco>,
+    headers: HeaderMap,
+    Query(q): Query<Vec<(String, String)>>,
+) -> Result<Response, Erro> {
     let filtro = filtro_de(&q);
-    let itens = com(&b, |c| db::listar_itens(c, &filtro))?;
-    Ok(Json(json!(itens)))
+    let hoje = chrono::Local::now().date_naive();
+    let sufixo = if filtro.sql.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+        None
+    } else {
+        Some(format!("-i-{}", hash_filtro_itens(&filtro, hoje)))
+    };
+    com_async(&b, move |c| {
+        let tx = c.unchecked_transaction()?;
+        let versao = db::dominio_versao(&tx);
+        let etag = sufixo.as_deref().and_then(|s| etag_do_dominio(versao, s));
+        resposta_com_etag(&tx, &headers, etag, || Ok(json!(db::listar_itens(&tx, &filtro)?)))
+    }).await
 }
 
 /// Linha do tempo: `de` e `ate` (AAAA-MM-DD; padrão = hoje) + o mesmo filtro dos itens.
@@ -1136,16 +1252,16 @@ async fn linha(State(b): State<Banco>, Query(q): Query<Vec<(String, String)>>) -
     let de = um("de").unwrap_or(hoje.clone());
     let ate = um("ate").unwrap_or(de.clone());
     let filtro = Filtro { periodo: None, ..filtro_de(&q) };
-    let ev = com(&b, |c| db::linha_do_tempo(c, &de, &ate, &filtro))?;
+    let ev = com_async(&b, move |c| db::linha_do_tempo(c, &de, &ate, &filtro)).await?;
     Ok(Json(json!(ev)))
 }
 
 async fn visoes(State(b): State<Banco>, headers: HeaderMap) -> Result<Response, Erro> {
-    com(&b, |c| {
+    com_async(&b, move |c| {
         let tx = c.unchecked_transaction()?;
         let versao = db::dominio_versao(&tx);
         resposta_com_etag(&tx, &headers, etag_do_dominio(versao, ""), || Ok(json!(db::listar_visoes(&tx)?)))
-    })
+    }).await
 }
 
 async fn contagens_das_visoes(
@@ -1157,7 +1273,7 @@ async fn contagens_das_visoes(
         .and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok()
             .filter(|data| data.format("%Y-%m-%d").to_string() == *d && d.len() == 10))
         .unwrap_or_else(|| chrono::Local::now().date_naive());
-    com(&b, |c| {
+    com_async(&b, move |c| {
         let tx = c.unchecked_transaction()?;
         let versao = db::dominio_versao(&tx);
         let filtros = db::filtros_das_contagens(&tx)?;
@@ -1167,33 +1283,37 @@ async fn contagens_das_visoes(
             etag_do_dominio(versao, &format!("-{hoje}"))
         };
         resposta_com_etag(&tx, &headers, etag, || Ok(json!(db::contar_visoes(&tx, &filtros, hoje)?)))
-    })
+    }).await
 }
 
 async fn criar_visao(State(b): State<Banco>, Json(d): Json<Value>) -> R {
-    let id = com(&b, |c| db::criar_visao(c, &d))?;
+    let id = com_async(&b, move |c| db::criar_visao(c, &d)).await?;
     notificar_sync_workspace(&b);
     Ok(Json(json!({ "id": id })))
 }
 
 async fn atualizar_visao(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<Value>) -> R {
-    com(&b, |c| db::atualizar_visao(c, id, &d))?;
+    com_async(&b, move |c| db::atualizar_visao(c, id, &d)).await?;
     notificar_sync_workspace(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
 async fn apagar_visao(State(b): State<Banco>, Path(id): Path<i64>) -> R {
-    com(&b, |c| db::apagar_visao(c, id))?;
+    com_async(&b, move |c| db::apagar_visao(c, id)).await?;
     notificar_sync_workspace(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
-async fn listar_bancadas(State(b): State<Banco>) -> R {
-    Ok(Json(json!(com(&b, db::listar_bancadas)?)))
+async fn listar_bancadas(State(b): State<Banco>, headers: HeaderMap) -> Result<Response, Erro> {
+    com_async(&b, move |c| {
+        let tx = c.unchecked_transaction()?;
+        let versao = db::dominio_versao(&tx);
+        resposta_com_etag(&tx, &headers, etag_do_dominio(versao, "-b"), || Ok(json!(db::listar_bancadas(&tx)?)))
+    }).await
 }
 
 async fn salvar_bancada(State(b): State<Banco>, Json(entrada): Json<db::EntradaBancadaLocal>) -> R {
-    let mudou = com(&b, |c| db::upsert_bancada(c, &entrada))?;
+    let mudou = com_async(&b, move |c| db::upsert_bancada(c, &entrada)).await?;
     if mudou {
         notificar_sync_workspace(&b);
     }
@@ -1210,7 +1330,7 @@ async fn sincronizar_bancadas(State(b): State<Banco>, Json(d): Json<Value>) -> R
     };
     let entradas: Vec<db::EntradaBancadaLocal> = serde_json::from_value(lista_val)
         .map_err(|e| Erro::Invalido(format!("bancadas inválidas: {e}")))?;
-    let (lista, ops_emitidas) = com(&b, |c| db::sincronizar_bancadas_lote(c, &entradas))?;
+    let (lista, ops_emitidas) = com_async(&b, move |c| db::sincronizar_bancadas_lote(c, &entradas)).await?;
     if ops_emitidas > 0 {
         notificar_sync_workspace(&b);
     }
@@ -1218,7 +1338,7 @@ async fn sincronizar_bancadas(State(b): State<Banco>, Json(d): Json<Value>) -> R
 }
 
 async fn esquecer_bancada(State(b): State<Banco>, Path(chave): Path<String>) -> R {
-    let removeu = com(&b, |c| db::esquecer_bancada(c, &chave))?;
+    let removeu = com_async(&b, move |c| db::esquecer_bancada(c, &chave)).await?;
     if removeu {
         notificar_sync_workspace(&b);
     }
@@ -1226,16 +1346,16 @@ async fn esquecer_bancada(State(b): State<Banco>, Path(chave): Path<String>) -> 
 }
 
 async fn criar_item(State(b): State<Banco>, Json(d): Json<Value>) -> R {
-    let item = com(&b, |c| {
+    let item = com_async(&b, move |c| {
         let id = db::criar_item(c, &d)?;
         db::ler_item(c, id)
-    })?;
+    }).await?;
     notificar_sync_workspace(&b);
     Ok(Json(json!(item)))
 }
 
 async fn ler_item(State(b): State<Banco>, Path(id): Path<i64>) -> R {
-    let item = com(&b, |c| db::ler_item(c, id))?;
+    let item = com_async(&b, move |c| db::ler_item(c, id)).await?;
     if let Some(pasta) = item.pasta.as_deref().filter(|p| !p.trim().is_empty())
         && let Some(banc) = b.workspace_ativo()
         && let Some(pref) = prefixo_relativo_no_workspace(
@@ -1250,16 +1370,16 @@ async fn ler_item(State(b): State<Banco>, Path(id): Path<i64>) -> R {
 }
 
 async fn atualizar_item(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<Value>) -> R {
-    let item = com(&b, |c| {
+    let item = com_async(&b, move |c| {
         db::atualizar_item(c, id, &d)?;
         db::ler_item(c, id)
-    })?;
+    }).await?;
     notificar_sync_workspace(&b);
     Ok(Json(json!(item)))
 }
 
 async fn apagar_item(State(b): State<Banco>, Path(id): Path<i64>) -> R {
-    com(&b, |c| db::apagar_item(c, id, "Paulo"))?;
+    com_async(&b, move |c| db::apagar_item(c, id, "Paulo")).await?;
     notificar_sync_workspace(&b);
     Ok(Json(json!({ "ok": true })))
 }
@@ -1270,14 +1390,14 @@ async fn anotar(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<Value
         return Err(Erro::Invalido("nota vazia".into()));
     }
     let autor = d.get("autor").and_then(|v| v.as_str()).unwrap_or("Paulo").to_string();
-    let nid = com(&b, |c| db::anotar(c, id, &texto, &autor))?;
+    let nid = com_async(&b, move |c| db::anotar(c, id, &texto, &autor)).await?;
     notificar_sync_workspace(&b);
     Ok(Json(json!({ "id": nid })))
 }
 
 async fn editar_nota(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<Value>) -> R {
     let texto = d.get("texto").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    com(&b, |c| db::editar_nota(c, id, &texto, "Paulo"))?;
+    com_async(&b, move |c| db::editar_nota(c, id, &texto, "Paulo")).await?;
     notificar_sync_workspace(&b);
     Ok(Json(json!({ "ok": true })))
 }
@@ -1285,7 +1405,7 @@ async fn editar_nota(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<
 /// Liga (ou desliga, com `"desligar": true`) um item numa propriedade de relação:
 /// `{ "prop": <id> ou "Bloqueado por", "para": <id> ou "a3f9c21" }`
 async fn ligar(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<Value>) -> R {
-    com(&b, |c| {
+    com_async(&b, move |c| {
         let prop = db::prop_por_nome_ou_id(c, d.get("prop").unwrap_or(&Value::Null))?;
         let para = match d.get("para") {
             Some(Value::Number(n)) => db::id_por_numero(c, n.as_i64().ok_or(Erro::Invalido("para inválido".into()))?)?,
@@ -1294,7 +1414,7 @@ async fn ligar(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<Value>
         };
         let autor = d.get("autor").and_then(|v| v.as_str()).unwrap_or("Paulo");
         db::ligar(c, id, prop, para, d.get("desligar").and_then(|v| v.as_bool()).unwrap_or(false), autor)
-    })?;
+    }).await?;
     notificar_sync_workspace(&b);
     Ok(Json(json!({ "ok": true })))
 }
@@ -1304,7 +1424,7 @@ async fn ramo(State(b): State<Banco>, Path(id): Path<i64>, Query(q): Query<Vec<(
     let um = |k: &str| q.iter().find(|(x, _)| x == k).map(|(_, v)| v.clone());
     let prop: i64 = um("prop").and_then(|s| s.parse().ok()).ok_or(Erro::Invalido("informe prop".into()))?;
     let sentido = um("sentido").unwrap_or("aponta".into());
-    Ok(Json(json!(com(&b, |c| db::ramo(c, id, prop, &sentido))?)))
+    Ok(Json(json!(com_async(&b, move |c| db::ramo(c, id, prop, &sentido)).await?)))
 }
 
 /// Resumo (título, tipo, se está na lixeira) dos itens: `?codigos=a3f9c21,b0c1d2e`.
@@ -1314,29 +1434,29 @@ async fn resumos(State(b): State<Banco>, Query(q): Query<Vec<(String, String)>>)
         .filter(|(k, _)| k == "codigos")
         .flat_map(|(_, v)| v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
         .collect();
-    Ok(Json(json!(com(&b, |c| db::resumos(c, &cods))?)))
+    Ok(Json(json!(com_async(&b, move |c| db::resumos(c, &cods)).await?)))
 }
 
 async fn restaurar_nota(State(b): State<Banco>, Path(id): Path<i64>) -> R {
-    com(&b, |c| db::restaurar_nota(c, id))?;
+    com_async(&b, move |c| db::restaurar_nota(c, id)).await?;
     notificar_sync_workspace(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
 async fn versoes_nota(State(b): State<Banco>, Path(id): Path<i64>) -> R {
-    Ok(Json(json!(com(&b, |c| db::versoes(c, "nota", id))?)))
+    Ok(Json(json!(com_async(&b, move |c| db::versoes(c, "nota", id)).await?)))
 }
 
 async fn versoes_item(State(b): State<Banco>, Path(id): Path<i64>) -> R {
-    Ok(Json(json!(com(&b, |c| db::versoes(c, "item", id))?)))
+    Ok(Json(json!(com_async(&b, move |c| db::versoes(c, "item", id)).await?)))
 }
 
 async fn listar_conflitos(State(b): State<Banco>) -> R {
-    Ok(Json(json!(com(&b, db::listar_conflitos_texto)?)))
+    Ok(Json(json!(com_async(&b, db::listar_conflitos_texto).await?)))
 }
 
 async fn dispensar_conflito(State(b): State<Banco>, Path(id): Path<i64>) -> R {
-    com(&b, |c| db::dispensar_conflito_versao(c, id))?;
+    com_async(&b, move |c| db::dispensar_conflito_versao(c, id)).await?;
     notificar_sync_workspace(&b);
     let _ = b.tela.send(json!({ "acao": "mudou", "bancada": b.chave_da_tela() }).to_string());
     let _ = b.tela.send(json!({ "acao": "rede", "evento": "sync_p1" }).to_string());
@@ -1344,14 +1464,14 @@ async fn dispensar_conflito(State(b): State<Banco>, Path(id): Path<i64>) -> R {
 }
 
 async fn restaurar_versao(State(b): State<Banco>, Path(id): Path<i64>) -> R {
-    let era_conflito = com(&b, |c| {
+    let era_conflito = com_async(&b, move |c| {
         let era: bool = c
             .query_row("SELECT conflito != 0 FROM versoes WHERE id = ?", [id], |r| r.get(0))
             .optional()?
             .unwrap_or(false);
         db::restaurar_versao(c, id, "Paulo")?;
         Ok(era)
-    })?;
+    }).await?;
     notificar_sync_workspace(&b);
     if era_conflito {
         let _ = b.tela.send(json!({ "acao": "mudou", "bancada": b.chave_da_tela() }).to_string());
@@ -1361,35 +1481,35 @@ async fn restaurar_versao(State(b): State<Banco>, Path(id): Path<i64>) -> R {
 }
 
 async fn restaurar_item(State(b): State<Banco>, Path(id): Path<i64>) -> R {
-    com(&b, |c| db::restaurar_item(c, id, "Paulo"))?;
+    com_async(&b, move |c| db::restaurar_item(c, id, "Paulo")).await?;
     notificar_sync_workspace(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
 async fn lixeira(State(b): State<Banco>) -> R {
-    Ok(Json(com(&b, db::lixeira)?))
+    Ok(Json(com_async(&b, db::lixeira).await?))
 }
 
 async fn esvaziar_lixeira(State(b): State<Banco>) -> R {
-    let (itens, notas) = com(&b, db::esvaziar_lixeira)?;
+    let (itens, notas) = com_async(&b, db::esvaziar_lixeira).await?;
     notificar_sync_workspace(&b);
     Ok(Json(json!({ "itens": itens, "notas": notas })))
 }
 
 async fn apagar_de_vez(State(b): State<Banco>, Path(id): Path<i64>) -> R {
-    com(&b, |c| db::apagar_de_vez(c, id))?;
+    com_async(&b, move |c| db::apagar_de_vez(c, id)).await?;
     notificar_sync_workspace(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
 async fn apagar_nota(State(b): State<Banco>, Path(id): Path<i64>) -> R {
-    com(&b, |c| db::apagar_nota(c, id))?;
+    com_async(&b, move |c| db::apagar_nota(c, id)).await?;
     notificar_sync_workspace(&b);
     Ok(Json(json!({ "ok": true })))
 }
 
 async fn arquivos_do_item(State(b): State<Banco>, Path(id): Path<i64>) -> R {
-    let pasta = com(&b, |c| db::ler_item(c, id))?.pasta;
+    let pasta = com_async(&b, move |c| db::ler_item(c, id)).await?.pasta;
     Ok(Json(json!(pasta.map(|p| crate::pastas::listar_arquivos(std::path::Path::new(&p))).unwrap_or_default())))
 }
 
@@ -1406,12 +1526,14 @@ async fn trazer_arquivos(State(b): State<Banco>, Path(id): Path<i64>, Json(d): J
     if origens.is_empty() {
         return Err(Erro::Invalido("nenhum arquivo".into()));
     }
-    let (nomes, pasta) = com(&b, |c| {
-        let pasta = crate::pastas::criar(c, std::path::Path::new(&banc.caminho), &banc.nome, id, "Paulo")?;
+    let banc_caminho = banc.caminho.clone();
+    let banc_nome = banc.nome.clone();
+    let (nomes, pasta) = com_async(&b, move |c| {
+        let pasta = crate::pastas::criar(c, std::path::Path::new(&banc_caminho), &banc_nome, id, "Paulo")?;
         let nomes = crate::pastas::copiar_para(std::path::Path::new(&pasta), &destino, &origens)?;
         db::anotar(c, id, &format!("Arquivos em {destino}/: {}", nomes.join(", ")), "Paulo")?;
         Ok((nomes, pasta))
-    })?;
+    }).await?;
     notificar_sync_caminho(&b, &banc.caminho);
     Ok(Json(json!({ "copiados": nomes, "pasta": pasta })))
 }
@@ -1427,12 +1549,14 @@ async fn colar_arquivo(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Jso
     if bytes.len() > 50 * 1024 * 1024 {
         return Err(Erro::Invalido("arquivo grande demais para colar (máx. 50 MB): arraste para a página".into()));
     }
-    let caminho = com(&b, |c| {
-        let pasta = crate::pastas::criar(c, std::path::Path::new(&banc.caminho), &banc.nome, id, "Paulo")?;
+    let banc_caminho = banc.caminho.clone();
+    let banc_nome = banc.nome.clone();
+    let caminho = com_async(&b, move |c| {
+        let pasta = crate::pastas::criar(c, std::path::Path::new(&banc_caminho), &banc_nome, id, "Paulo")?;
         let alvo = crate::pastas::gravar_em_insumos(std::path::Path::new(&pasta), &nome, &bytes)?;
         db::anotar(c, id, &format!("Arquivos em insumos/: {}", alvo.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()), "Paulo")?;
         Ok(alvo)
-    })?;
+    }).await?;
     notificar_sync_caminho(&b, &banc.caminho);
     Ok(Json(json!({ "caminho": caminho })))
 }
@@ -1474,7 +1598,7 @@ async fn remover_hooks(Path(id): Path<String>) -> R {
 }
 
 async fn listar_consultas(State(b): State<Banco>) -> R {
-    Ok(Json(json!(com(&b, crate::consultas::listar)?)))
+    Ok(Json(json!(com_async(&b, crate::consultas::listar).await?)))
 }
 
 /// Salva (com `id`, atualiza) uma consulta: `{ id?, nome, sql }`.
@@ -1482,13 +1606,13 @@ async fn salvar_consulta(State(b): State<Banco>, Json(d): Json<Value>) -> R {
     let id = d.get("id").and_then(|v| v.as_i64());
     let nome = d.get("nome").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let sql = d.get("sql").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let id = com(&b, |c| crate::consultas::salvar(c, id, &nome, &sql))?;
+    let id = com_async(&b, move |c| crate::consultas::salvar(c, id, &nome, &sql)).await?;
     notificar_sync_workspace(&b);
     Ok(Json(json!({ "id": id })))
 }
 
 async fn apagar_consulta(State(b): State<Banco>, Path(id): Path<i64>) -> R {
-    com(&b, |c| crate::consultas::apagar(c, id))?;
+    com_async(&b, move |c| crate::consultas::apagar(c, id)).await?;
     notificar_sync_workspace(&b);
     Ok(Json(json!({ "ok": true })))
 }
@@ -1496,7 +1620,7 @@ async fn apagar_consulta(State(b): State<Banco>, Path(id): Path<i64>) -> R {
 /// Roda um SQL só de leitura: `{ sql }` → colunas e linhas.
 async fn rodar_consulta(State(b): State<Banco>, Json(d): Json<Value>) -> R {
     let sql = d.get("sql").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    Ok(Json(com(&b, |c| crate::consultas::rodar(c, &sql))?))
+    Ok(Json(com_async(&b, move |c| crate::consultas::rodar(c, &sql)).await?))
 }
 
 /// A lista ao vivo de dentro do texto (bloco `atelier-lista`): `codigo` é o documento onde ela está ("este") e
@@ -1504,10 +1628,10 @@ async fn rodar_consulta(State(b): State<Banco>, Json(d): Json<Value>) -> R {
 async fn lista_no_texto(State(b): State<Banco>, Json(d): Json<Value>) -> R {
     let codigo = d.get("codigo").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let config = d.get("config").cloned().unwrap_or(json!({}));
-    let itens = com(&b, |c| {
+    let itens = com_async(&b, move |c| {
         let cfg = db::config_de_lista(c, &config)?;
         db::lista_dinamica(c, &codigo, &cfg)
-    })?;
+    }).await?;
     Ok(Json(json!(itens)))
 }
 
@@ -1560,7 +1684,9 @@ async fn verificar_site(Query(q): Query<std::collections::HashMap<String, String
 /// Cria a pasta de trabalho do item dentro da bancada aberta.
 async fn criar_pasta(State(b): State<Banco>, Path(id): Path<i64>) -> R {
     let banc = b.workspace_ativo().ok_or(Erro::Invalido("nenhum workspace aberto".into()))?;
-    let caminho = com(&b, |c| crate::pastas::criar(c, std::path::Path::new(&banc.caminho), &banc.nome, id, "Paulo"))?;
+    let banc_caminho = banc.caminho.clone();
+    let banc_nome = banc.nome.clone();
+    let caminho = com_async(&b, move |c| crate::pastas::criar(c, std::path::Path::new(&banc_caminho), &banc_nome, id, "Paulo")).await?;
     notificar_sync_caminho(&b, &banc.caminho);
     Ok(Json(json!({ "pasta": caminho })))
 }
@@ -1568,7 +1694,8 @@ async fn criar_pasta(State(b): State<Banco>, Path(id): Path<i64>) -> R {
 /// Cold storage (ver `aposentar`): o que a tela mostra antes de arquivar o workspace (tamanho, arquivos grandes).
 async fn analisar_aposentar(State(b): State<Banco>, Path(id): Path<i64>) -> R {
     let banc = b.workspace_ativo().ok_or(Erro::Invalido("nenhum workspace aberto".into()))?;
-    let r = com(&b, |c| crate::aposentar::analisar(c, std::path::Path::new(&banc.caminho), id))?;
+    let banc_caminho = banc.caminho.clone();
+    let r = com_async(&b, move |c| crate::aposentar::analisar(c, std::path::Path::new(&banc_caminho), id)).await?;
     Ok(Json(r))
 }
 
@@ -1576,7 +1703,8 @@ async fn analisar_aposentar(State(b): State<Banco>, Path(id): Path<i64>) -> R {
 async fn aposentar(State(b): State<Banco>, Path(id): Path<i64>, Json(d): Json<Value>) -> R {
     let banc = b.workspace_ativo().ok_or(Erro::Invalido("nenhum workspace aberto".into()))?;
     let remover: Vec<String> = d.get("remover").and_then(|v| v.as_array()).map(|l| l.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
-    let r = com(&b, |c| crate::aposentar::aposentar(c, std::path::Path::new(&banc.caminho), id, &remover, "Paulo"))?;
+    let banc_caminho = banc.caminho.clone();
+    let r = com_async(&b, move |c| crate::aposentar::aposentar(c, std::path::Path::new(&banc_caminho), id, &remover, "Paulo")).await?;
     notificar_sync_caminho(&b, &banc.caminho);
     Ok(Json(r))
 }
@@ -1590,16 +1718,19 @@ async fn restaurar_pasta(State(b): State<Banco>, Path(id): Path<i64>) -> Respons
     };
     let raiz = std::path::PathBuf::from(&banc.caminho);
 
-    let zip_info = match com(&b, |c| crate::aposentar::zip_relativo_do_item(c, &raiz, id)) {
+    let raiz_zip = raiz.clone();
+    let zip_info = match com_async(&b, move |c| crate::aposentar::zip_relativo_do_item(c, &raiz_zip, id)).await {
         Ok(v) => v,
         Err(e) => return e.into_response(),
     };
     if let Some((zip_abs, zip_rel)) = zip_info
         && !zip_abs.is_file()
     {
-        let no_manifesto = com(&b, |c| {
-            crate::sync::arquivos::buscar_ativo_por_caminho(c, &zip_rel)
+        let zip_rel_consulta = zip_rel.clone();
+        let no_manifesto = com_async(&b, move |c| {
+            crate::sync::arquivos::buscar_ativo_por_caminho(c, &zip_rel_consulta)
         })
+        .await
         .ok()
         .flatten()
         .is_some();
@@ -1614,7 +1745,8 @@ async fn restaurar_pasta(State(b): State<Banco>, Path(id): Path<i64>) -> Respons
         }
     }
 
-    match com(&b, |c| crate::aposentar::restaurar(c, &raiz, id, "Paulo")) {
+    let raiz_rest = raiz.clone();
+    match com_async(&b, move |c| crate::aposentar::restaurar(c, &raiz_rest, id, "Paulo")).await {
         Ok(r) => {
             notificar_sync_caminho(&b, &banc.caminho);
             Json(r).into_response()
@@ -1645,7 +1777,8 @@ async fn explorar_pasta(
         .filter(|c| !c.trim().is_empty())
         .cloned()
         .ok_or_else(|| Erro::Invalido("informe o caminho".into()))?;
-    let r = com(&b, |c| crate::explorador::explorar_com_manifesto(&raiz, &caminho, Some(c)))?;
+    let raiz_exp = raiz.clone();
+    let r = com_async(&b, move |c| crate::explorador::explorar_com_manifesto(&raiz_exp, &caminho, Some(c))).await?;
     if let Some(dir_resolvido) = r.get("caminho").and_then(|v| v.as_str())
         && let Some(pref) =
             prefixo_relativo_no_workspace(&raiz, std::path::Path::new(dir_resolvido))
@@ -1748,16 +1881,38 @@ fn caminho_de(d: &Value) -> db::Res<String> {
         .ok_or(Erro::Invalido("informe o caminho do workspace".into()))
 }
 
-async fn workspaces(State(b): State<Banco>) -> R {
-    Ok(Json(lista_workspaces(&b, "workspaces")))
+async fn workspaces(State(b): State<Banco>, headers: HeaderMap) -> Response {
+    resposta_workspaces(&b, &headers, "workspaces")
 }
 
-async fn workspaces_legados(State(b): State<Banco>) -> R {
-    Ok(Json(lista_workspaces(&b, "bancadas")))
+async fn workspaces_legados(State(b): State<Banco>, headers: HeaderMap) -> Response {
+    resposta_workspaces(&b, &headers, "bancadas")
+}
+
+fn resposta_workspaces(b: &Banco, headers: &HeaderMap, chave: &str) -> Response {
+    let valor = lista_workspaces(b, chave);
+    let hash = blake3::hash(valor.to_string().as_bytes()).to_hex();
+    let etag = format!(r#""w-{}""#, &hash[..16]);
+    let mut resposta = if if_none_match_coincide(headers, Some(&etag)) {
+        StatusCode::NOT_MODIFIED.into_response()
+    } else {
+        Json(valor).into_response()
+    };
+    let h = resposta.headers_mut();
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    h.insert(header::ETAG, HeaderValue::from_str(&etag).expect("ETag local"));
+    let ws_header = b
+        .workspace_ativo()
+        .map(|w| codificar_workspace(&w.caminho))
+        .unwrap_or_else(|| "global".into());
+    if let Ok(v) = HeaderValue::from_str(&ws_header) {
+        h.insert("x-atelier-workspace", v);
+    }
+    resposta
 }
 
 fn lista_workspaces(b: &Banco, chave: &str) -> Value {
-    let cfg = cfg_de(b);
+    let cfg = b.cfg.read().unwrap_or_else(|e| e.into_inner());
     json!({
         "ativa": cfg.ativa(),
         (chave): cfg.workspaces,
@@ -1863,19 +2018,10 @@ async fn tela(State(b): State<Banco>, Json(d): Json<Value>) -> R {
         ev["metade"] = json!(n);
     }
     let banc = || b.workspace_ativo().ok_or(Erro::Invalido("nenhum workspace aberto".into()));
-    // pasta do item (criada no padrão, se ainda não tem), com o título dele
-    let pasta_do = |codigo: &str| -> Result<(String, String), Erro> {
-        let bc = banc()?;
-        Ok(com(&b, |c2| {
-            let id = db::id_por_codigo(c2, codigo)?;
-            let raiz = crate::pastas::criar(c2, std::path::Path::new(&bc.caminho), &bc.nome, id, "Agente")?;
-            Ok((raiz, db::ler_item(c2, id)?.titulo))
-        })?)
-    };
     match acao {
         "abrir" => {
             if let Some(c) = txt("pasta") {
-                let (raiz, titulo) = pasta_do(&c)?;
+                let (raiz, titulo) = pasta_do_item(&b, &c).await?;
                 ev["rota"] = json!({ "v": "pastas", "raiz": raiz, "titulo": titulo });
             } else if let Some(u) = txt("url") {
                 // site: aba dentro do atelier (com botão para o navegador do sistema); arquivo local vai como arquivo
@@ -1901,17 +2047,17 @@ async fn tela(State(b): State<Banco>, Json(d): Json<Value>) -> R {
                 let nome = p.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
                 ev["rota"] = json!({ "v": "arquivos", "raiz": raiz, "arquivo": arq, "titulo": nome });
             } else if let Some(c) = txt("codigo") {
-                let id = com(&b, |c2| db::id_por_codigo(c2, &c))?;
+                let id = com_async(&b, move |c2| db::id_por_codigo(c2, &c)).await?;
                 ev["rota"] = json!({ "v": "item", "id": id });
             } else if let Some(nome) = txt("visao") {
-                let vs = com(&b, db::listar_visoes)?;
+                let vs = com_async(&b, db::listar_visoes).await?;
                 let v = vs
                     .iter()
                     .find(|v| v.nome.to_lowercase() == nome.to_lowercase())
                     .ok_or_else(|| Erro::NaoEncontrado(format!("visão \"{nome}\" (visões: {})", vs.iter().map(|v| v.nome.as_str()).collect::<Vec<_>>().join(", "))))?;
                 ev["rota"] = json!({ "v": "visao", "id": v.id });
             } else if let Some(nome) = txt("tipo") {
-                let esq = com(&b, db::esquema)?;
+                let esq = com_async(&b, db::esquema).await?;
                 let t = esq["tipos"]
                     .as_array()
                     .into_iter()
@@ -1933,7 +2079,7 @@ async fn tela(State(b): State<Banco>, Json(d): Json<Value>) -> R {
         // Bancada do documento (codigo) ou geral (sem codigo). Fechar suspende os terminais.
         "bancada" | "fechar_bancada" | "renomear_bancada" => {
             if let Some(c) = txt("codigo") {
-                let it = com(&b, |c2| db::id_por_codigo(c2, &c).and_then(|id| db::ler_item(c2, id)))?;
+                let it = com_async(&b, move |c2| db::id_por_codigo(c2, &c).and_then(|id| db::ler_item(c2, id))).await?;
                 ev["item"] = json!({ "id": it.id, "titulo": it.titulo });
             }
             // renomear: nome vazio volta ao título do documento
@@ -1963,7 +2109,7 @@ async fn tela(State(b): State<Banco>, Json(d): Json<Value>) -> R {
         // Terminal ou agente: na pasta do documento, na raiz do workspace ou na pasta da bancada aberta.
         "terminal" => {
             if let Some(c) = txt("codigo") {
-                let (raiz, titulo) = pasta_do(&c)?;
+                let (raiz, titulo) = pasta_do_item(&b, &c).await?;
                 ev["cwd"] = json!(raiz);
                 ev["titulo"] = json!(titulo);
             } else if sim("raiz") == Some(true) || sim("bancada") == Some(true) {
@@ -1975,7 +2121,7 @@ async fn tela(State(b): State<Banco>, Json(d): Json<Value>) -> R {
         // o Explorer do Windows (ou o gerenciador do Linux) na pasta do item ou da bancada: feito aqui mesmo
         "explorador_sistema" => {
             let pasta = match txt("codigo") {
-                Some(c) => pasta_do(&c)?.0,
+                Some(c) => pasta_do_item(&b, &c).await?.0,
                 None => banc()?.caminho,
             };
             let p = std::path::Path::new(&pasta);
@@ -2009,7 +2155,8 @@ async fn tela(State(b): State<Banco>, Json(d): Json<Value>) -> R {
                 return Ok(Json(json!({ "ok": false, "estado": "o app não informou a tela (está aberto?)" })));
             }
             // a tela só conhece o id do documento; o agente usa o código
-            let e = com(&b, |c| Ok(codigos_no_estado(c, &e))).unwrap_or(e);
+            let e_cl = e.clone();
+            let e = com_async(&b, move |c| Ok(codigos_no_estado(c, &e_cl))).await.unwrap_or(e);
             return Ok(Json(json!({ "ok": true, "estado": e })));
         }
         // o agente pediu para trocar de bancada: a tela pergunta ao Paulo
@@ -2024,6 +2171,17 @@ async fn tela(State(b): State<Banco>, Json(d): Json<Value>) -> R {
     ev["bancada"] = json!(b.chave_da_tela());
     let telas = b.tela.send(ev.to_string()).unwrap_or(0);
     Ok(Json(json!({ "ok": telas > 0, "telas": telas })))
+}
+
+/// Pasta do item (criada no padrão, se ainda não tem), com o título dele.
+async fn pasta_do_item(b: &Banco, codigo: &str) -> Result<(String, String), Erro> {
+    let bc = b.workspace_ativo().ok_or(Erro::Invalido("nenhum workspace aberto".into()))?;
+    let codigo = codigo.to_string();
+    com_async(b, move |c2| {
+        let id = db::id_por_codigo(c2, &codigo)?;
+        let raiz = crate::pastas::criar(c2, std::path::Path::new(&bc.caminho), &bc.nome, id, "Agente")?;
+        Ok((raiz, db::ler_item(c2, id)?.titulo))
+    }).await
 }
 
 /// "documento (id 54)" vira "documento #a3f9c21" no estado da tela.
@@ -2299,9 +2457,10 @@ fn falhou_tarefa(e: tokio::task::JoinError) -> Erro {
 }
 
 /// Anota na linha do tempo do documento do segredo (sem o valor, nunca).
-fn anotar_no_documento(b: &Banco, documento: Option<&str>, texto: &str, autor: &str) {
+async fn anotar_no_documento(b: &Banco, documento: Option<&str>, texto: &str, autor: &str) {
     if let Some(c) = documento {
-        let _ = com(b, |conn| db::anotar(conn, db::id_por_codigo(conn, c)?, texto, autor));
+        let (c, texto, autor) = (c.to_string(), texto.to_string(), autor.to_string());
+        let _ = com_async(b, move |conn| db::anotar(conn, db::id_por_codigo(conn, &c)?, &texto, &autor)).await;
     }
 }
 
@@ -2315,18 +2474,20 @@ async fn cofre_listar(State(b): State<Banco>, Query(q): Query<std::collections::
     // `de=<código>`: os segredos do documento e dos descendentes dele (a cadeia toda)
     if let Some(c) = q.get("de") {
         let c = c.trim().trim_start_matches('#').to_lowercase();
-        let mut l = com(&b, |conn| db::codigos_descendentes(conn, db::id_por_codigo(conn, &c)?))?;
+        let c_cl = c.clone();
+        let mut l = com_async(&b, move |conn| db::codigos_descendentes(conn, db::id_por_codigo(conn, &c_cl)?)).await?;
         l.insert(0, c);
         docs = Some(l);
     }
     // `familia=<código>`: sobe até o primeiro pai e pega a árvore inteira dele (a família do workspace atual)
     if let Some(c) = q.get("familia") {
-        let l = com(&b, |conn| {
-            let raiz = db::raiz_da_familia(conn, db::id_por_codigo(conn, c)?)?;
+        let c_cl = c.clone();
+        let l = com_async(&b, move |conn| {
+            let raiz = db::raiz_da_familia(conn, db::id_por_codigo(conn, &c_cl)?)?;
             let mut l = db::codigos_descendentes(conn, raiz)?;
             l.insert(0, db::resumo_item(conn, raiz)?.0);
             Ok(l)
-        })?;
+        }).await?;
         docs = Some(l);
     }
     let busca = q.get("q").cloned();
@@ -2358,7 +2519,7 @@ async fn cofre_criar(State(b): State<Banco>, headers: axum::http::HeaderMap, Jso
     })
     .await
     .map_err(falhou_tarefa)??;
-    anotar_no_documento(&b, doc.as_deref(), "🔒 Segredo guardado no cofre.", &autor);
+    anotar_no_documento(&b, doc.as_deref(), "🔒 Segredo guardado no cofre.", &autor).await;
     avisar_cofre(&b);
     #[cfg(feature = "rede")]
     b.rede.notificar_cofre_sujo(std::path::Path::new(&banc_sync));
@@ -2422,7 +2583,7 @@ async fn cofre_mudar(State(b): State<Banco>, headers: axum::http::HeaderMap, Pat
     tokio::task::spawn_blocking(move || crate::cofre::atualizar_ref(&b2, &ref2, &d2)).await.map_err(falhou_tarefa)??;
     if trocou_valor {
         let s = tokio::task::spawn_blocking(move || crate::cofre::ler_ref(&banc, &referencia)).await.map_err(falhou_tarefa)??;
-        anotar_no_documento(&b, s.documento.as_deref(), "🔒 Segredo atualizado no cofre.", "Paulo");
+        anotar_no_documento(&b, s.documento.as_deref(), "🔒 Segredo atualizado no cofre.", "Paulo").await;
     }
     avisar_cofre(&b);
     #[cfg(feature = "rede")]
@@ -2440,7 +2601,7 @@ async fn cofre_apagar(State(b): State<Banco>, headers: axum::http::HeaderMap, Pa
     let (b2, ref2) = (banc.clone(), referencia.clone());
     let s = tokio::task::spawn_blocking(move || crate::cofre::ler_ref(&b2, &ref2)).await.map_err(falhou_tarefa)??;
     tokio::task::spawn_blocking(move || crate::cofre::apagar_ref(&banc, &referencia)).await.map_err(falhou_tarefa)??;
-    anotar_no_documento(&b, s.documento.as_deref(), "🔒 Segredo removido do cofre.", "Paulo");
+    anotar_no_documento(&b, s.documento.as_deref(), "🔒 Segredo removido do cofre.", "Paulo").await;
     avisar_cofre(&b);
     #[cfg(feature = "rede")]
     b.rede.notificar_cofre_sujo(std::path::Path::new(&banc_sync));
@@ -2502,7 +2663,7 @@ async fn cofre_pedir(State(b): State<Banco>, Json(d): Json<Value>) -> R {
             }
         };
         if !permitiu {
-            anotar_no_documento(&b, s.documento.as_deref(), &format!("🔒 Acesso de {agente} ao cofre negado."), "Paulo");
+            anotar_no_documento(&b, s.documento.as_deref(), &format!("🔒 Acesso de {agente} ao cofre negado."), "Paulo").await;
             return Err(Erro::Invalido("o Paulo negou o acesso ao segredo do cofre".into()));
         }
         if minutos > 0 {
@@ -2512,7 +2673,7 @@ async fn cofre_pedir(State(b): State<Banco>, Json(d): Json<Value>) -> R {
     }
     let (b3, id) = (banc.clone(), s.id);
     let valor = tokio::task::spawn_blocking(move || crate::cofre::valor(&b3, id)).await.map_err(falhou_tarefa)??;
-    anotar_no_documento(&b, s.documento.as_deref(), "🔒 Segredo consultado no cofre.", &agente);
+    anotar_no_documento(&b, s.documento.as_deref(), "🔒 Segredo consultado no cofre.", &agente).await;
     Ok(Json(json!({ "id": s.id, "uuid": s.uuid, "nome": s.nome, "chave": s.chave, "valor": valor })))
 }
 
@@ -2592,7 +2753,7 @@ async fn executar(State(b): State<Banco>, Json(d): Json<Value>) -> R {
     .await
     .map_err(|e| Erro::Invalido(e.to_string()))??;
     let cwd = match d.get("item").and_then(|v| v.as_i64()) {
-        Some(i) => com(&b, |c| db::ler_item(c, i))?.pasta.map(std::path::PathBuf::from),
+        Some(i) => com_async(&b, move |c| db::ler_item(c, i)).await?.pasta.map(std::path::PathBuf::from),
         None => None,
     };
     let r = crate::agentes::executar(exe, &modelo, &prompt, cwd, std::time::Duration::from_secs(600)).await?;
@@ -2682,7 +2843,8 @@ async fn backups(State(b): State<Banco>) -> R {
 async fn backup_agora(State(b): State<Banco>) -> R {
     let banc = b.workspace_ativo().ok_or(Erro::Invalido("nenhum workspace aberto".into()))?;
     let manter = cfg_de(&b).preferencias.backup.manter;
-    let p = com(&b, |c| crate::manutencao::fazer_backup(c, std::path::Path::new(&banc.caminho), manter))?;
+    let caminho = banc.caminho;
+    let p = com_async(&b, move |c| crate::manutencao::fazer_backup(c, std::path::Path::new(&caminho), manter)).await?;
     Ok(Json(json!({ "caminho": p })))
 }
 
@@ -2710,10 +2872,7 @@ async fn mudar_canal_atualizacao(State(b): State<Banco>, Json(d): Json<Value>) -
     let mut cfg = cfg_de(&b);
     if cfg.local.canal_atualizacao != novo {
         cfg.local.canal_atualizacao = novo.clone();
-        #[cfg(feature = "rede")]
-        workspace::salvar_em(&b.rede.caminho_config(), &cfg)?;
-        #[cfg(not(feature = "rede"))]
-        workspace::salvar(&cfg)?;
+        salvar_config(&b, &cfg)?;
     }
     Ok(Json(resposta_canal(&novo)))
 }
@@ -2792,10 +2951,7 @@ fn gravar_preferencias(b: &Banco, d: &Value) -> db::Res<workspace::Preferencias>
     if (j.iniciar_com_sistema, j.iniciar_escondido) != (antes.iniciar_com_sistema, antes.iniciar_escondido) {
         crate::arvore::iniciar_com_sistema(j.iniciar_com_sistema, j.iniciar_escondido).map_err(Erro::Invalido)?;
     }
-    #[cfg(feature = "rede")]
-    workspace::salvar_em(&b.rede.caminho_config(), &cfg)?;
-    #[cfg(not(feature = "rede"))]
-    workspace::salvar(&cfg)?;
+    salvar_config(b, &cfg)?;
     if d.get("orquestrador").is_some() {
         let workspaces: Vec<String> = cfg.workspaces.iter().map(|x| x.caminho.clone()).collect();
         tokio::task::spawn_blocking(move || crate::conversa::orquestra::reavaliar(&workspaces));
@@ -2833,25 +2989,25 @@ async fn criar_ou_abrir_workspace(b: &Banco, d: &Value, alocar: bool) -> R {
     if explicito.is_none() && !alocar {
         return Err(Erro::Invalido("informe o caminho do workspace".into()));
     }
-    let nome = d.get("nome").and_then(|v| v.as_str()).unwrap_or("");
-    let (nova, banco_novo) = {
-        let mut cfg = cfg_de(b);
+    let nome = d.get("nome").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let b2 = b.clone();
+    let (nova, banco_novo) = tokio::task::spawn_blocking(move || -> db::Res<(Workspace, bool)> {
+        let mut cfg = cfg_de(&b2);
         // a escolha da pasta e o cadastro acontecem sob a mesma trava: dois pedidos seguidos não pegam o mesmo destino
-        let caminho = explicito.unwrap_or_else(|| caminho_novo_workspace(&workspace::pasta_atelier(), nome, &cfg));
-        let nova = cfg.acrescentar(nome, &caminho)?;
+        let caminho = explicito.unwrap_or_else(|| caminho_novo_workspace(&workspace::pasta_atelier(), &nome, &cfg));
+        let nova = cfg.acrescentar(&nome, &caminho)?;
         let banco_novo = !workspace::banco_da(&nova.caminho).exists();
         // garante o banco criado e migrado já agora (nasce limpo: só a visão Todos os itens)
         let conn = db::abrir(&workspace::banco_da(&nova.caminho))?;
         if banco_novo {
             documento_do_workspace(&conn, &nova)?;
         }
-        #[cfg(feature = "rede")]
-        workspace::salvar_em(&b.rede.caminho_config(), &cfg)?;
-        #[cfg(not(feature = "rede"))]
-        workspace::salvar(&cfg)?;
+        salvar_config(&b2, &cfg)?;
         crate::conversa::chat::workspaces_mudaram();
-        (nova, banco_novo)
-    };
+        Ok((nova, banco_novo))
+    })
+    .await
+    .map_err(|e| Erro::Invalido(format!("criar workspace: {e}")))??;
     if d.get("ativar").and_then(|v| v.as_bool()).unwrap_or(false) {
         ativar(b, &nova.caminho).await?;
     }
@@ -2889,18 +3045,19 @@ async fn ativar(b: &Banco, caminho: &str) -> db::Res<Workspace> {
             .ok_or(Erro::NaoEncontrado("workspace".into()))?
     };
     let banco = workspace::banco_da(&alvo.caminho);
-    let nova = tokio::task::spawn_blocking(move || db::abrir(&banco))
-        .await
-        .map_err(|e| Erro::Invalido(format!("abrir workspace: {e}")))??;
-    // conn e cfg.ativa trocam juntos sob cfg.write(): `com()` nunca vê a ativa antiga com a conexão nova
-    let mut cfg = cfg_de(b);
-    *b.conn.lock().unwrap_or_else(|e| e.into_inner()) = nova;
-    cfg.ativa = Some(alvo.caminho.clone());
-    #[cfg(feature = "rede")]
-    workspace::salvar_em(&b.rede.caminho_config(), &cfg)?;
-    #[cfg(not(feature = "rede"))]
-    workspace::salvar(&cfg)?;
-    drop(cfg);
+    let b2 = b.clone();
+    let alvo_caminho = alvo.caminho.clone();
+    tokio::task::spawn_blocking(move || -> db::Res<()> {
+        let nova = db::abrir(&banco)?;
+        // conn e cfg.ativa trocam juntos sob cfg.write(): `com_no_workspace()` nunca vê a ativa antiga com a conexão nova
+        let mut cfg = cfg_de(&b2);
+        *b2.conn.lock().unwrap_or_else(|e| e.into_inner()) = nova;
+        cfg.ativa = Some(alvo_caminho);
+        salvar_config(&b2, &cfg)?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| Erro::Invalido(format!("abrir workspace: {e}")))??;
     let _ = b.tela.send(json!({ "acao": "workspace_ativo", "caminho": alvo.caminho }).to_string());
     Ok(alvo)
 }
@@ -2913,10 +3070,7 @@ async fn ativar_workspace(State(b): State<Banco>, Json(d): Json<Value>) -> R {
 async fn renomear_workspace(State(b): State<Banco>, Json(d): Json<Value>) -> R {
     let mut cfg = cfg_de(&b);
     cfg.renomear(&caminho_de(&d)?, d.get("nome").and_then(|v| v.as_str()).unwrap_or(""))?;
-    #[cfg(feature = "rede")]
-    workspace::salvar_em(&b.rede.caminho_config(), &cfg)?;
-    #[cfg(not(feature = "rede"))]
-    workspace::salvar(&cfg)?;
+    salvar_config(&b, &cfg)?;
     crate::conversa::chat::workspaces_mudaram();
     notificar_sync_renomeacao_workspace(&b);
     Ok(Json(json!({ "ok": true })))
@@ -2927,10 +3081,7 @@ async fn remover_workspace(State(b): State<Banco>, Json(d): Json<Value>) -> R {
     {
         let mut cfg = cfg_de(&b);
         cfg.remover(&caminho)?;
-        #[cfg(feature = "rede")]
-        workspace::salvar_em(&b.rede.caminho_config(), &cfg)?;
-        #[cfg(not(feature = "rede"))]
-        workspace::salvar(&cfg)?;
+        salvar_config(&b, &cfg)?;
     }
     #[cfg(feature = "rede")]
     {
@@ -3016,6 +3167,8 @@ mod testes_workspace_novo {
             cofre: super::Cofre::default(),
             #[cfg(feature = "rede")]
             rede,
+            #[cfg(not(feature = "rede"))]
+            caminho_config: dir.join("config.toml"),
         })
     }
 
@@ -3061,6 +3214,93 @@ mod testes_workspace_novo {
     }
 
     #[tokio::test]
+    async fn http_eventos_paginados_e_texto_leem_por_seq_sem_carregar_tudo() {
+        let dir = std::env::temp_dir().join(format!("atelier-http-eventos-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let b = estado_de_config_para_teste(&dir);
+
+        let cid = {
+            let conn = b.conn.lock().unwrap();
+            let id = crate::conversa::banco::criar(&conn, None, "claude", None, "HTTP", &serde_json::json!({})).unwrap();
+            for i in 0..35 {
+                let ev = if i == 12 {
+                    serde_json::json!({
+                        "tipo": "ferramenta",
+                        "id": "call-12",
+                        "nome": "Bash",
+                        "entrada": "echo ok",
+                        "saida": "saida-da-ferramenta-12",
+                        "hora": "2026-12-25T10:00:00Z",
+                    })
+                } else {
+                    serde_json::json!({ "tipo": "texto", "texto": format!("msg-{i}"), "hora": "2026-12-25T10:00:00Z" })
+                };
+                crate::conversa::banco::gravar_evento(&conn, id, i, &ev).unwrap();
+            }
+            id
+        };
+
+        // GET /api/conversas/{id}/eventos?antes_de=30&limite=10 -> seq 20..29
+        let mut q1 = std::collections::HashMap::new();
+        q1.insert("antes_de".into(), "30".into());
+        q1.insert("limite".into(), "10".into());
+        let p1 = crate::conversa::eventos_paginados(
+            axum::extract::State(b.clone()),
+            axum::extract::Path(cid),
+            axum::extract::Query(q1),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(p1["primeiro_seq"], 20);
+        assert_eq!(p1["tem_mais"], true);
+        assert_eq!(p1["total"], 35);
+        assert_eq!(p1["eventos"].as_array().unwrap().len(), 10);
+        assert_eq!(p1["eventos"][0]["texto"], "msg-20");
+        assert_eq!(p1["eventos"][9]["texto"], "msg-29");
+
+        // ?antes_de inválido (não-inteiro ou negativo) devolve Erro::Invalido (400 Bad Request) em vez de cair na cauda
+        let mut q_inv = std::collections::HashMap::new();
+        q_inv.insert("antes_de".into(), "abc".into());
+        let err_inv = crate::conversa::eventos_paginados(
+            axum::extract::State(b.clone()),
+            axum::extract::Path(cid),
+            axum::extract::Query(q_inv),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err_inv, crate::db::Erro::Invalido(_)), "esperava Erro::Invalido: {err_inv:?}");
+
+        let mut q_neg = std::collections::HashMap::new();
+        q_neg.insert("antes_de".into(), "-1".into());
+        let err_neg = crate::conversa::eventos_paginados(
+            axum::extract::State(b.clone()),
+            axum::extract::Path(cid),
+            axum::extract::Query(q_neg),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err_neg, crate::db::Erro::Invalido(_)), "esperava Erro::Invalido: {err_neg:?}");
+
+        // GET /api/conversas/{id}/texto?evento=12&ferramenta=call-12&campo=saida -> leitura direta por seq
+        let mut qt = std::collections::HashMap::new();
+        qt.insert("evento".into(), "12".into());
+        qt.insert("ferramenta".into(), "call-12".into());
+        qt.insert("campo".into(), "saida".into());
+        let txt = crate::conversa::texto(
+            axum::extract::State(b.clone()),
+            axum::extract::Path(cid),
+            axum::extract::Query(qt),
+        )
+        .await
+        .unwrap();
+        assert_eq!(txt, "saida-da-ferramenta-12");
+
+        drop(b);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn sync_notificar_valido_workspace_e_responde_ativo_conforme_feature() {
         let dir = std::env::temp_dir().join(format!("atelier-sync-notif-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -3092,6 +3332,8 @@ mod testes_workspace_novo {
             cofre: super::Cofre::default(),
             #[cfg(feature = "rede")]
             rede,
+            #[cfg(not(feature = "rede"))]
+            caminho_config: dir.join("config.toml"),
         });
 
         let ok = super::sync_notificar(
@@ -3226,6 +3468,8 @@ mod testes_workspace_novo {
             cofre: super::Cofre::default(),
             #[cfg(feature = "rede")]
             rede,
+            #[cfg(not(feature = "rede"))]
+            caminho_config: dir.join("config.toml"),
         });
 
         let caminho_grande_abs = dir.join("itens/proj/grande.png").to_string_lossy().to_string();
@@ -3381,6 +3625,206 @@ mod testes_workspace_novo {
         assert_eq!(st, axum::http::StatusCode::ACCEPTED);
         validar_payload_202(&body, "uuid-img-big", "itens/proj/grande.png");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn com_async_respeita_workspace_do_pedido_secundario() {
+        let dir = std::env::temp_dir().join(format!("atelier-com-async-{}", uuid::Uuid::new_v4()));
+        let dir_a = dir.join("principal");
+        let dir_b = dir.join("secundario");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let cam_a = dir_a.to_string_lossy().to_string();
+        let cam_b = dir_b.to_string_lossy().to_string();
+
+        let dev = crate::sync::DeviceLocal::para_teste("teste-com-async", crate::sync::identidade::os_normalizado());
+        let conn_a = crate::db::abrir_com_device(&crate::workspace::banco_da(&cam_a), &dev).unwrap();
+        let conn_b = crate::db::abrir_com_device(&crate::workspace::banco_da(&cam_b), &dev).unwrap();
+        crate::db::criar_item(&conn_a, &serde_json::json!({ "titulo": "Doc Principal" })).unwrap();
+        crate::db::criar_item(&conn_b, &serde_json::json!({ "titulo": "Doc Secundário" })).unwrap();
+        drop(conn_b);
+
+        let mut cfg = crate::workspace::Config::default();
+        cfg.workspaces.push(crate::workspace::Workspace { nome: "Principal".into(), caminho: cam_a.clone() });
+        cfg.workspaces.push(crate::workspace::Workspace { nome: "Secundário".into(), caminho: cam_b.clone() });
+        cfg.ativa = Some(cam_a.clone());
+        let cfg = std::sync::Arc::new(std::sync::RwLock::new(cfg));
+        #[cfg(feature = "rede")]
+        let rede = {
+            let (tx_rede, _) = tokio::sync::broadcast::channel(16);
+            std::sync::Arc::new(crate::rede::gerente::RedeGerente::novo(
+                dir.clone(),
+                std::sync::Arc::new(crate::rede::chaveiro::ChaveiroMemoria::novo()),
+                cfg.clone(),
+                tx_rede,
+            ))
+        };
+        let banco = std::sync::Arc::new(super::Estado {
+            conn: std::sync::Mutex::new(conn_a),
+            ativar_lock: tokio::sync::Mutex::new(()),
+            outras: std::sync::Mutex::new(Default::default()),
+            cfg,
+            tela: tokio::sync::broadcast::channel(16).0,
+            tela_estado: std::sync::Mutex::new(Default::default()),
+            cofre: super::Cofre::default(),
+            #[cfg(feature = "rede")]
+            rede,
+            #[cfg(not(feature = "rede"))]
+            caminho_config: dir.join("config.toml"),
+        });
+
+        // Sem WORKSPACE_DO_PEDIDO: lê o workspace ativo ("Principal")
+        let titulos_a: Vec<String> = super::com_async(&banco, |c| {
+            Ok(crate::db::listar_itens(c, &crate::db::Filtro::default())?.into_iter().map(|i| i.titulo).collect())
+        }).await.unwrap();
+        assert_eq!(titulos_a, vec!["Doc Principal"]);
+
+        // Com WORKSPACE_DO_PEDIDO apontando para o secundário: spawn_blocking preserva o seletor!
+        let titulos_b: Vec<String> = super::WORKSPACE_DO_PEDIDO
+            .scope(Some(cam_b.clone()), async {
+                super::com_async(&banco, |c| {
+                    Ok(crate::db::listar_itens(c, &crate::db::Filtro::default())?.into_iter().map(|i| i.titulo).collect())
+                }).await
+            })
+            .await
+            .unwrap();
+        assert_eq!(titulos_b, vec!["Doc Secundário"]);
+
+        drop(banco);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn etag_304_em_itens_formulas_e_workspaces() {
+        let dir = std::env::temp_dir().join(format!("atelier-etag-itens-ws-{}", uuid::Uuid::new_v4()));
+        let dir_a = dir.join("principal");
+        let dir_b = dir.join("extra");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        let cam_a = dir_a.to_string_lossy().to_string();
+        let cam_b = dir_b.to_string_lossy().to_string();
+
+        let b = estado_de_config_para_teste(&dir_a);
+        // cria tipo, propriedades, fórmulas e item no workspace principal
+        let (tipo, f1, f2) = super::com_async(&b, |c| {
+            let tipo = crate::db::criar_tipo(c, &serde_json::json!({ "nome": "Tarefa" }))?;
+            let num = crate::db::criar_propriedade(c, &serde_json::json!({ "nome": "Qtd", "especie": "numero" }))?;
+            let f1 = crate::db::criar_propriedade(c, &serde_json::json!({ "nome": "F1", "especie": "formula", "config": { "expressao": "{Qtd} * 10" } }))?;
+            let f2 = crate::db::criar_propriedade(c, &serde_json::json!({ "nome": "F2", "especie": "formula", "config": { "expressao": "{Qtd} + 5" } }))?;
+            for p in [num, f1, f2] {
+                crate::db::tipo_por_propriedade(c, tipo, p, &serde_json::json!({}))?;
+            }
+            crate::db::criar_item(c, &serde_json::json!({
+                "titulo": "Item A",
+                "tipo_id": tipo,
+                "props": { num.to_string(): 4 }
+            }))?;
+            Ok((tipo, f1, f2))
+        }).await.unwrap();
+
+        // 1. GET /api/itens com queries distintas gera ETags distintos e responde 304 com x-atelier-workspace
+        let r_nenhuma = super::listar(
+            axum::extract::State(b.clone()),
+            axum::http::HeaderMap::new(),
+            axum::extract::Query(vec![("formulas".into(), "nenhuma".into())]),
+        ).await.unwrap();
+        let etag_nenhuma = r_nenhuma.headers().get(axum::http::header::ETAG).unwrap().to_str().unwrap().to_string();
+        let ws_hdr = r_nenhuma.headers().get("x-atelier-workspace").unwrap().to_str().unwrap().to_string();
+        let (st, lista_nenhuma) = ler_resposta_json(r_nenhuma).await;
+        assert_eq!(st, axum::http::StatusCode::OK);
+        assert!(lista_nenhuma[0]["props"].get(f1.to_string()).is_none());
+        assert!(lista_nenhuma[0]["props"].get(f2.to_string()).is_none());
+
+        let r_so_f1 = super::listar(
+            axum::extract::State(b.clone()),
+            axum::http::HeaderMap::new(),
+            axum::extract::Query(vec![("formulas".into(), f1.to_string())]),
+        ).await.unwrap();
+        let etag_f1 = r_so_f1.headers().get(axum::http::header::ETAG).unwrap().to_str().unwrap().to_string();
+        assert_ne!(etag_nenhuma, etag_f1);
+        let (st, lista_f1) = ler_resposta_json(r_so_f1).await;
+        assert_eq!(st, axum::http::StatusCode::OK);
+        assert_eq!(lista_f1[0]["props"][f1.to_string()], serde_json::json!(40.0));
+        assert!(lista_f1[0]["props"].get(f2.to_string()).is_none());
+
+        // 304 com If-None-Match para `formulas=<f1>`, mantendo x-atelier-workspace
+        let mut h_inm = axum::http::HeaderMap::new();
+        h_inm.insert(axum::http::header::IF_NONE_MATCH, etag_f1.parse().unwrap());
+        let r_304 = super::listar(
+            axum::extract::State(b.clone()),
+            h_inm.clone(),
+            axum::extract::Query(vec![("formulas".into(), f1.to_string())]),
+        ).await.unwrap();
+        assert_eq!(r_304.status(), axum::http::StatusCode::NOT_MODIFIED);
+        assert_eq!(r_304.headers().get("x-atelier-workspace").unwrap().to_str().unwrap(), ws_hdr);
+
+        // Enviar o ETag de `formulas=<f1>` numa query diferente (`formulas=nenhuma`) NÃO devolve 304
+        let r_outra = super::listar(
+            axum::extract::State(b.clone()),
+            h_inm.clone(),
+            axum::extract::Query(vec![("formulas".into(), "nenhuma".into())]),
+        ).await.unwrap();
+        assert_eq!(r_outra.status(), axum::http::StatusCode::OK);
+
+        // Criar novo item invalida o ETag de `formulas=<f1>`
+        super::com_async(&b, move |c| {
+            crate::db::criar_item(c, &serde_json::json!({ "titulo": "Item B", "tipo_id": tipo }))?;
+            Ok(())
+        }).await.unwrap();
+        let r_novo = super::listar(
+            axum::extract::State(b.clone()),
+            h_inm,
+            axum::extract::Query(vec![("formulas".into(), f1.to_string())]),
+        ).await.unwrap();
+        assert_eq!(r_novo.status(), axum::http::StatusCode::OK);
+        assert_ne!(r_novo.headers().get(axum::http::header::ETAG).unwrap().to_str().unwrap(), etag_f1);
+
+        // 2. GET /api/v2/workspaces: 200 -> 304 -> mutação na config -> 200 com novo ETag
+        let r_ws1 = super::workspaces(axum::extract::State(b.clone()), axum::http::HeaderMap::new()).await;
+        assert_eq!(r_ws1.status(), axum::http::StatusCode::OK);
+        let etag_ws1 = r_ws1.headers().get(axum::http::header::ETAG).unwrap().to_str().unwrap().to_string();
+        let ws_hdr1 = r_ws1.headers().get("x-atelier-workspace").unwrap().to_str().unwrap().to_string();
+        assert!(!ws_hdr1.is_empty());
+
+        let mut h_ws = axum::http::HeaderMap::new();
+        h_ws.insert(axum::http::header::IF_NONE_MATCH, etag_ws1.parse().unwrap());
+        let r_ws_304 = super::workspaces(axum::extract::State(b.clone()), h_ws.clone()).await;
+        assert_eq!(r_ws_304.status(), axum::http::StatusCode::NOT_MODIFIED);
+        assert_eq!(r_ws_304.headers().get("x-atelier-workspace").unwrap().to_str().unwrap(), ws_hdr1);
+
+        // Acrescenta segundo workspace (sem tocar no config.toml global quando sem feature `rede`)
+        #[cfg(feature = "rede")]
+        let _ = super::criar_workspace(
+            axum::extract::State(b.clone()),
+            axum::Json(serde_json::json!({ "nome": "Extra", "caminho": cam_b })),
+        ).await.unwrap();
+        #[cfg(not(feature = "rede"))]
+        {
+            let mut cfg = b.cfg.write().unwrap();
+            cfg.acrescentar("Extra", &cam_b).unwrap();
+        }
+        let r_ws2 = super::workspaces(axum::extract::State(b.clone()), h_ws).await;
+        assert_eq!(r_ws2.status(), axum::http::StatusCode::OK);
+        let etag_ws2 = r_ws2.headers().get(axum::http::header::ETAG).unwrap().to_str().unwrap().to_string();
+        assert_ne!(etag_ws1, etag_ws2);
+
+        // Renomear invalida também
+        let mut h_ws2 = axum::http::HeaderMap::new();
+        h_ws2.insert(axum::http::header::IF_NONE_MATCH, etag_ws2.parse().unwrap());
+        #[cfg(feature = "rede")]
+        let _ = super::renomear_workspace(
+            axum::extract::State(b.clone()),
+            axum::Json(serde_json::json!({ "caminho": cam_a, "nome": "Principal Renomeado" })),
+        ).await.unwrap();
+        #[cfg(not(feature = "rede"))]
+        {
+            let mut cfg = b.cfg.write().unwrap();
+            cfg.renomear(&cam_a, "Principal Renomeado").unwrap();
+        }
+        let r_ws3 = super::workspaces(axum::extract::State(b.clone()), h_ws2).await;
+        assert_eq!(r_ws3.status(), axum::http::StatusCode::OK);
+
+        drop(b);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

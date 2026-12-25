@@ -18,17 +18,18 @@ interface ComRelato { tipo?: string; tarefas?: unknown; retorno?: unknown }
 
 const relatadas = (l: unknown) => (Array.isArray(l) ? (l as { id: number }[]).map((t) => t.id) : []);
 
-export function cicloDe(lista: Lista | null | undefined, eventos: (ComRelato | undefined)[], fila: ComRelato[]): Ciclo {
+export function cicloDe(lista: Lista | null | undefined, eventos: (ComRelato | undefined)[], fila: ComRelato[], baseSeq = 0): Ciclo {
   if (!lista?.itens.length) return { temLista: false, inicio: 0, tarefa: () => true, espera: () => true };
-  // lista gravada antes desta conta: a mensagem e a hora em que ela começou
+  // lista gravada antes desta conta: a mensagem e a hora em que ela começou (seq absoluto)
   const inicio = lista.inicio ?? lista.evento ?? 0;
+  const inicioLocal = Math.max(0, inicio - baseSeq);
   const em = Date.parse(lista.inicio_em ?? lista.desde ?? "") || 0;
   const depois = (quando?: string | null) => !!quando && Date.parse(quando) >= em;
   const itens = lista.itens.map((t) => t.texto);
   // o relato que o orquestrador ainda não leu, ou que leu neste ciclo
   const relatos = new Set([
     ...fila.flatMap((m) => relatadas(m.retorno)),
-    ...eventos.slice(inicio).flatMap((e) => (e?.tipo === "retorno" ? relatadas(e.tarefas) : [])),
+    ...eventos.slice(inicioLocal).flatMap((e) => (e?.tipo === "retorno" ? relatadas(e.tarefas) : [])),
   ]);
   return {
     temLista: true,

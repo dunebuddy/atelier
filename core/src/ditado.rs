@@ -11,7 +11,8 @@
 //! modelos do catálogo que dizem o `arquivo` (.gguf).
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use ort::session::Session;
@@ -578,6 +579,19 @@ pub fn baixado(m: &Modelo) -> bool {
 enum Motor {
     Nemotron(Box<Nemotron>),
     Voz(Box<voz::AoVivo>),
+    #[cfg(test)]
+    #[allow(dead_code)]
+    Simulado(TestMotor),
+}
+
+#[cfg(test)]
+struct TestMotor(std::sync::Arc<AtomicBool>);
+
+#[cfg(test)]
+impl Drop for TestMotor {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
 }
 
 pub struct Carregado {
@@ -701,6 +715,7 @@ pub fn progresso() -> Progresso {
 
 pub fn apagar(repo: &str) -> Result<(), String> {
     *CARREGADO.lock().unwrap() = None;
+    *ULTIMO_USO.lock().unwrap() = None;
     let p = pasta_modelo(repo);
     if p.exists() {
         std::fs::remove_dir_all(&p).map_err(|e| format!("não apaguei {}: {e}", p.display()))?;
@@ -713,18 +728,118 @@ pub fn apagar(repo: &str) -> Result<(), String> {
 /// Quando chegou o último áudio de um ditado que ainda não fechou. O modelo é um só para todas as janelas, e cada uma
 /// tem o seu relógio de descarga: sem isto, uma janela parada tirava o modelo de outra que estava ditando.
 static ULTIMO_AUDIO: Mutex<Option<Instant>> = Mutex::new(None);
+/// Última atividade no modelo carregado (início, áudio ou fim): alimenta o watchdog de ociosidade no backend.
+static ULTIMO_USO: Mutex<Option<Instant>> = Mutex::new(None);
+/// Quantas operações de ditado estão executando agora no backend: o watchdog nunca descarrega enquanto > 0.
+static EM_TRANSCRICAO: AtomicUsize = AtomicUsize::new(0);
+/// Garante no máximo uma thread de watchdog ativa por vez.
+static VIGIA_ATIVO: AtomicBool = AtomicBool::new(false);
+/// Sinal para acordar o watchdog imediatamente ao mudar o prazo ou descarregar o modelo.
+static VIGIA_SINAL: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
+/// Prazo de ociosidade definido explicitamente (Some(ZERO) = nunca descarregar; None = env ou padrão de 10 min).
+static PRAZO_CONFIGURADO: Mutex<Option<Duration>> = Mutex::new(None);
+
 /// Sem áudio por este tempo, o ditado foi abandonado (a tela manda um pedaço a cada quarto de segundo).
 const ABANDONADO: Duration = Duration::from_secs(10);
+/// Padrão do app (espelha `ditado.descarregar_min = 10` em `src/ditado.ts`).
+const OCIOSO_PADRAO: Duration = Duration::from_secs(10 * 60);
+/// Frequência normal de verificação do watchdog em background.
+const VERIFICACAO_VIGIA: Duration = Duration::from_secs(30);
 
 const SEM_MODELO: &str = "o modelo de ditado não está na memória";
+
+struct EmTranscricao;
+
+impl EmTranscricao {
+    fn entrar() -> Self {
+        EM_TRANSCRICAO.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for EmTranscricao {
+    fn drop(&mut self) {
+        EM_TRANSCRICAO.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 fn em_uso(ultimo: Option<Instant>) -> bool {
     ultimo.is_some_and(|t| t.elapsed() < ABANDONADO)
 }
 
+fn acordar_vigia() {
+    let (mu, cv) = &VIGIA_SINAL;
+    let mut g = mu.lock().unwrap_or_else(|e| e.into_inner());
+    *g = g.wrapping_add(1);
+    cv.notify_all();
+}
+
+/// Atualiza o prazo de ociosidade (em segundos) do watchdog no backend. `Some(0)` desliga a descarga automática
+/// (como `ditado.descarregar_min == 0` na UI); `None` volta ao padrão (`ATELIER_DITADO_OCIOSO_SEG` ou 10 min).
+pub fn definir_prazo_ocioso(segundos: Option<u64>) {
+    *PRAZO_CONFIGURADO.lock().unwrap() = segundos.map(Duration::from_secs);
+    acordar_vigia();
+}
+
+fn prazo_ocioso() -> Option<Duration> {
+    if let Some(d) = *PRAZO_CONFIGURADO.lock().unwrap() {
+        return (!d.is_zero()).then_some(d);
+    }
+    if let Some(s) = std::env::var("ATELIER_DITADO_OCIOSO_SEG").ok().and_then(|v| v.parse::<u64>().ok()) {
+        return (s > 0).then(|| Duration::from_secs(s));
+    }
+    Some(OCIOSO_PADRAO)
+}
+
+fn deve_descarregar_ocioso(agora: Instant, ultimo_uso: Option<Instant>, prazo: Option<Duration>) -> bool {
+    let (Some(uso), Some(limite)) = (ultimo_uso, prazo) else { return false };
+    agora.saturating_duration_since(uso) >= limite
+}
+
+fn registrar_uso() {
+    *ULTIMO_USO.lock().unwrap() = Some(Instant::now());
+}
+
+/// Sobe a thread única que descarrega o modelo (`atelier-mcp voz` / Nemotron) se a tela sumir ou suspender timers.
+fn garantir_vigia() {
+    if VIGIA_ATIVO.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        acordar_vigia();
+        return;
+    }
+    let r = std::thread::Builder::new().name("atelier-ditado-vigia".into()).spawn(|| {
+        let (mu, cv) = &VIGIA_SINAL;
+        let mut geracao = *mu.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let intervalo = prazo_ocioso()
+                .map(|p| p.min(VERIFICACAO_VIGIA).max(Duration::from_millis(20)))
+                .unwrap_or(VERIFICACAO_VIGIA);
+            {
+                let g = mu.lock().unwrap_or_else(|e| e.into_inner());
+                let (g_pos, _) = cv.wait_timeout_while(g, intervalo, |v| *v == geracao).unwrap_or_else(|e| e.into_inner());
+                geracao = *g_pos;
+            }
+            let carregado = CARREGADO.try_lock().map(|g| g.is_some()).unwrap_or(true);
+            if !carregado {
+                VIGIA_ATIVO.store(false, Ordering::Release);
+                // evita corrida com um carregamento iniciado logo antes de encerrar a thread
+                let ainda = CARREGADO.try_lock().map(|g| g.is_some()).unwrap_or(true);
+                if ainda && VIGIA_ATIVO.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                    continue;
+                }
+                return;
+            }
+            let _ = descarregar_se_ocioso();
+        }
+    });
+    if r.is_err() {
+        VIGIA_ATIVO.store(false, Ordering::Release);
+    }
+}
+
 /// Começa um ditado: carrega o modelo, se ainda não está na memória, e zera o que ele lembrava. `recarregar` joga fora
 /// o que está na memória e carrega de novo (a tela pede quando o modelo falhou no meio). Devolve onde ele roda.
 pub fn comecar(modelo: &Modelo, idioma: &str, na_placa: bool, recarregar: bool) -> Result<serde_json::Value, String> {
+    let _ativo = EmTranscricao::entrar();
     let mut g = CARREGADO.lock().unwrap();
     if recarregar || g.as_ref().is_some_and(|c| c.modelo != *modelo || c.na_placa != na_placa) {
         *g = None;
@@ -753,25 +868,34 @@ pub fn comecar(modelo: &Modelo, idioma: &str, na_placa: bool, recarregar: bool) 
             }
             v.info().clone()
         }
+        #[cfg(test)]
+        Motor::Simulado(_) => serde_json::json!({ "onde": "cpu" }),
     };
     *ULTIMO_AUDIO.lock().unwrap() = Some(Instant::now());
+    registrar_uso();
+    garantir_vigia();
     Ok(info)
 }
 
 /// Mais áudio. Devolve o texto inteiro até aqui (no transcribe.cpp o fim dele se corrige enquanto a pessoa fala) e onde
 /// o modelo está rodando (pode ter saído da placa no meio).
 pub fn aceitar(audio: &[f32]) -> Result<(String, serde_json::Value), String> {
+    let _ativo = EmTranscricao::entrar();
     let mut g = CARREGADO.lock().unwrap();
     let r = match &mut g.as_mut().ok_or(SEM_MODELO)?.motor {
         Motor::Nemotron(n) => n.aceitar(audio).map(|_| (n.texto(), serde_json::json!({ "onde": "cpu" }))),
         Motor::Voz(v) => v.aceitar(audio).map(|t| (t, v.info().clone())),
+        #[cfg(test)]
+        Motor::Simulado(_) => Ok((String::new(), serde_json::json!({ "onde": "cpu" }))),
     };
     // depois da conta: um pedaço demorado não pode parecer abandono
     *ULTIMO_AUDIO.lock().unwrap() = Some(Instant::now());
+    registrar_uso();
     r
 }
 
 pub fn terminar() -> Result<String, String> {
+    let _ativo = EmTranscricao::entrar();
     let mut g = CARREGADO.lock().unwrap();
     let t = match &mut g.as_mut().ok_or(SEM_MODELO)?.motor {
         Motor::Nemotron(n) => {
@@ -779,21 +903,73 @@ pub fn terminar() -> Result<String, String> {
             n.texto()
         }
         Motor::Voz(v) => v.fechar()?,
+        #[cfg(test)]
+        Motor::Simulado(_) => String::new(),
     };
     *ULTIMO_AUDIO.lock().unwrap() = None;
+    registrar_uso();
     Ok(t)
 }
 
 /// Tira o modelo da memória. `false` se há um ditado em andamento: aí ele fica.
 pub fn descarregar() -> bool {
+    if EM_TRANSCRICAO.load(Ordering::Acquire) > 0 {
+        return false;
+    }
     let mut g = CARREGADO.lock().unwrap();
-    if em_uso(*ULTIMO_AUDIO.lock().unwrap()) {
+    if EM_TRANSCRICAO.load(Ordering::Acquire) > 0 || em_uso(*ULTIMO_AUDIO.lock().unwrap()) {
         return false;
     }
     *g = None;
+    *ULTIMO_USO.lock().unwrap() = None;
     drop(g);
+    acordar_vigia();
     crate::sistema::devolver_memoria();
     true
+}
+
+/// Descarrega o modelo somente se ele continuar ocioso sob o lock de `CARREGADO`,
+/// fechando a janela TOCTOU entre a verificação do watchdog e a liberação do modelo.
+fn descarregar_se_ocioso() -> bool {
+    if EM_TRANSCRICAO.load(Ordering::Acquire) > 0 {
+        return false;
+    }
+    let mut g = CARREGADO.lock().unwrap();
+    if g.is_none()
+        || EM_TRANSCRICAO.load(Ordering::Acquire) > 0
+        || em_uso(*ULTIMO_AUDIO.lock().unwrap())
+    {
+        return false;
+    }
+    let prazo = prazo_ocioso();
+    let ultimo = *ULTIMO_USO.lock().unwrap();
+    if !deve_descarregar_ocioso(Instant::now(), ultimo, prazo) {
+        return false;
+    }
+    *g = None;
+    *ULTIMO_USO.lock().unwrap() = None;
+    drop(g);
+    acordar_vigia();
+    crate::sistema::devolver_memoria();
+    true
+}
+
+/// Converte `descarregar_min` (em minutos, conforme `ditado.descarregar_min` da UI) para o prazo
+/// do watchdog em segundos: `0` → `Some(0)` (nunca), `N > 0` → `Some(N * 60)`, negativo (`-1`,
+/// "logo depois de cada ditado") → fallback curto de 5 s caso a UI suspenda.
+fn aplicar_descarregar_min(descarregar_min: Option<i64>) {
+    let Some(min) = descarregar_min else { return };
+    let seg = if min == 0 {
+        0
+    } else if min > 0 {
+        (min as u64).saturating_mul(60)
+    } else {
+        5
+    };
+    definir_prazo_ocioso(Some(seg));
+    if CARREGADO.try_lock().map(|g| g.is_some()).unwrap_or(false) {
+        garantir_vigia();
+    }
 }
 
 // ---------- API ----------
@@ -851,12 +1027,36 @@ pub async fn api_apagar(Query(q): Query<std::collections::HashMap<String, String
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
-/// `POST /api/ditado/nativo/inicio?repo=&arquivo=&idioma=&onde=gpu|cpu&recarregar=1`: onde o modelo ficou.
-pub async fn api_inicio(Query(q): Query<std::collections::HashMap<String, String>>) -> R {
+#[derive(Deserialize)]
+pub struct PedidoPrazo {
+    pub descarregar_min: Option<i64>,
+}
+
+/// `POST /api/ditado/nativo/prazo`: atualiza o prazo de ociosidade do watchdog (em minutos),
+/// mesmo quando o modelo já está carregado na memória.
+pub async fn api_prazo(Json(p): Json<PedidoPrazo>) -> R {
+    aplicar_descarregar_min(p.descarregar_min);
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+/// `POST /api/ditado/nativo/inicio?repo=&arquivo=&idioma=&onde=gpu|cpu&recarregar=1&descarregar_min=`: onde o modelo ficou.
+pub async fn api_inicio(
+    Query(q): Query<std::collections::HashMap<String, String>>,
+    corpo: axum::body::Bytes,
+) -> R {
     let modelo = modelo_de(&q)?;
     let idioma = q.get("idioma").cloned().unwrap_or_else(|| "auto".into());
     let recarregar = q.get("recarregar").is_some_and(|v| v == "1");
     let na_placa = q.get("onde").is_none_or(|v| v != "cpu");
+    let descarregar_min = q
+        .get("descarregar_min")
+        .and_then(|v| v.parse::<i64>().ok())
+        .or_else(|| {
+            (!corpo.is_empty())
+                .then(|| serde_json::from_slice::<PedidoPrazo>(&corpo).ok().and_then(|p| p.descarregar_min))
+                .flatten()
+        });
+    aplicar_descarregar_min(descarregar_min);
     Ok(Json(bloqueando(move || comecar(&modelo, &idioma, na_placa, recarregar)).await?))
 }
 
@@ -882,9 +1082,13 @@ pub async fn api_descarregar() -> R {
 #[cfg(test)]
 mod testes {
     use super::*;
+    use std::sync::Arc;
+
+    static TESTE_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn o_modelo_fica_enquanto_alguem_dita() {
+        let _seq = TESTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert!(!em_uso(None), "ninguém ditou");
         assert!(em_uso(Some(Instant::now())), "acabou de chegar áudio");
         // ditado largado no meio (a janela fechou): depois de um tempo o modelo pode sair
@@ -896,5 +1100,89 @@ mod testes {
         assert!(descarregar());
         // sem modelo, a tela recebe um erro que diz o que houve (e recomeça o ditado)
         assert_eq!(aceitar(&[0.0; 10]).unwrap_err(), SEM_MODELO);
+    }
+
+    #[test]
+    fn watchdog_respeita_atividade_e_descarrega_quando_ocioso() {
+        let _seq = TESTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let descarregado = Arc::new(AtomicBool::new(false));
+        *PRAZO_CONFIGURADO.lock().unwrap() = Some(Duration::from_millis(80));
+        *ULTIMO_AUDIO.lock().unwrap() = None;
+        *CARREGADO.lock().unwrap() = Some(Carregado {
+            modelo: Modelo { repo: "teste/modelo".into(), arquivo: Some("m.gguf".into()) },
+            na_placa: true,
+            motor: Motor::Simulado(TestMotor(descarregado.clone())),
+        });
+        registrar_uso();
+
+        // 1) durante uma transcrição ativa (EM_TRANSCRICAO > 0), o watchdog não pode descarregar
+        let ativo = EmTranscricao::entrar();
+        garantir_vigia();
+        std::thread::sleep(Duration::from_millis(160));
+        assert!(!descarregado.load(Ordering::Acquire), "não deve descarregar durante transcrição ativa");
+        assert!(CARREGADO.lock().unwrap().is_some());
+        drop(ativo);
+
+        // 2) enquanto um ditado em streaming está recebendo áudio, também não pode descarregar
+        *ULTIMO_AUDIO.lock().unwrap() = Some(Instant::now());
+        std::thread::sleep(Duration::from_millis(140));
+        assert!(!descarregado.load(Ordering::Acquire), "não deve descarregar enquanto o ditado recebe áudio");
+
+        // 3) terminou o ditado e ficou ocioso além do prazo: o watchdog descarrega sozinho
+        *ULTIMO_AUDIO.lock().unwrap() = None;
+        registrar_uso();
+        let inicio = Instant::now();
+        while !descarregado.load(Ordering::Acquire) && inicio.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(descarregado.load(Ordering::Acquire), "watchdog deveria ter descarregado após o prazo ocioso");
+        assert!(CARREGADO.lock().unwrap().is_none());
+
+        // limpa o estado de teste
+        definir_prazo_ocioso(None);
+        assert!(deve_descarregar_ocioso(
+            Instant::now(),
+            Instant::now().checked_sub(Duration::from_secs(601)),
+            Some(OCIOSO_PADRAO),
+        ));
+        assert!(!deve_descarregar_ocioso(
+            Instant::now(),
+            Instant::now().checked_sub(Duration::from_secs(601)),
+            None,
+        ));
+    }
+
+    #[test]
+    fn descarregar_se_ocioso_revalida_sob_lock_e_respeita_descarregar_min() {
+        let _seq = TESTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let descarregado = Arc::new(AtomicBool::new(false));
+        *ULTIMO_AUDIO.lock().unwrap() = None;
+        *CARREGADO.lock().unwrap() = Some(Carregado {
+            modelo: Modelo { repo: "teste/toctou".into(), arquivo: Some("m.gguf".into()) },
+            na_placa: false,
+            motor: Motor::Simulado(TestMotor(descarregado.clone())),
+        });
+
+        // 0 min = nunca descarregar
+        aplicar_descarregar_min(Some(0));
+        assert_eq!(prazo_ocioso(), None);
+        *ULTIMO_USO.lock().unwrap() = Instant::now().checked_sub(Duration::from_secs(3600));
+        assert!(!descarregar_se_ocioso(), "prazo 0 não deve descarregar");
+        assert!(!descarregado.load(Ordering::Acquire));
+
+        // 5 min = 300 s; se ULTIMO_USO foi renovado logo antes do lock, não descarrega
+        aplicar_descarregar_min(Some(5));
+        assert_eq!(prazo_ocioso(), Some(Duration::from_secs(300)));
+        registrar_uso();
+        assert!(!descarregar_se_ocioso(), "uso recente revalidado sob lock não deve descarregar");
+        assert!(!descarregado.load(Ordering::Acquire));
+
+        // Com ULTIMO_USO expirado, descarrega atomicamente
+        *ULTIMO_USO.lock().unwrap() = Instant::now().checked_sub(Duration::from_secs(301));
+        assert!(descarregar_se_ocioso(), "ocioso expirado deve descarregar");
+        assert!(descarregado.load(Ordering::Acquire));
+        assert!(CARREGADO.lock().unwrap().is_none());
+
+        definir_prazo_ocioso(None);
     }
 }

@@ -88,12 +88,21 @@ impl Viva {
     }
 
     fn assinar_remota(&self) -> (AssinaturaRemota, broadcast::Receiver<String>, Value, i64) {
+        self.assinar_remota_com(|foto, eventos| {
+            foto["eventos"] = json!(eventos);
+        })
+    }
+
+    fn assinar_remota_com(
+        &self,
+        formatar: impl FnOnce(&mut Value, &[Value]),
+    ) -> (AssinaturaRemota, broadcast::Receiver<String>, Value, i64) {
         self.assinantes_remotos.fetch_add(1, Ordering::SeqCst);
         let q = self.quadro.lock().unwrap_or_else(|e| e.into_inner());
         let rx = self.saida_remota.get_or_init(|| broadcast::channel(1024).0).subscribe();
         let mut foto = q.resumo();
         foto["op"] = json!("tudo");
-        foto["eventos"] = json!(q.eventos);
+        formatar(&mut foto, &q.eventos);
         (
             AssinaturaRemota { contador: Arc::clone(&self.assinantes_remotos) },
             rx,
@@ -226,6 +235,16 @@ pub fn permissao_local_permitida_no_escopo(escopo: &str, chave_comando: &str) ->
         .contains(&(escopo.to_string(), k))
 }
 
+/// Remove da allowlist local todas as aprovações "sempre" vinculadas à `conversa_id`
+/// (chamado quando a conversa sai de `VIVAS`, é encerrada ou apagada).
+pub fn limpar_permissoes_locais_conversa(conversa_id: i64) {
+    let alvo = conversa_id.to_string();
+    ALLOWLIST_LOCAL_PERMISSOES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(escopo, _)| escopo.split('\0').nth(3) != Some(alvo.as_str()));
+}
+
 /// Confere se a opção de permissão é permitida via controle remoto:
 /// bloqueia sempre `allow_always` / `"sempre"` e aceita apenas `allow_once`, `reject`, `reject_once`, `cancel`
 /// (ou equivalentes em português `"uma_vez"`, `"recusar"`, `"cancelar"`).
@@ -352,6 +371,18 @@ fn entrar_na_fila(fila: &mut Vec<Value>, proximo_id: &mut u64, passou: u64, mut 
     }
 }
 
+/// Limite de eventos enviados na foto inicial (`op: "tudo"`) do WS Desktop.
+/// Conversas maiores enviam apenas a cauda e o restante é carregado sob demanda por `GET /api/conversas/{id}/eventos`.
+const LIMITE_FOTO_DESKTOP: usize = 120;
+/// Orçamento máximo aproximado (em bytes) da lista de eventos na foto `op: "tudo"` do WS Desktop.
+const MAX_BYTES_FOTO_DESKTOP: usize = 2 * 1024 * 1024;
+/// Limite padrão de eventos por página em `GET /api/conversas/{id}/eventos`.
+const LIMITE_EVENTOS_HTTP_PADRAO: usize = 100;
+/// Limite máximo aceito por página em `GET /api/conversas/{id}/eventos`.
+const LIMITE_EVENTOS_HTTP_MAX: usize = 500;
+/// Orçamento máximo (em bytes) por página em `GET /api/conversas/{id}/eventos`.
+const MAX_BYTES_EVENTOS_HTTP: usize = 2_000_000;
+
 impl Quadro {
     fn resumo(&self) -> Value {
         let fila: Vec<_> = self.fila.iter().filter(|m| m["so_agente"] != true).collect();
@@ -361,6 +392,56 @@ impl Quadro {
             "conversa": self.linha.json(), "estado": estado, "trabalhando": self.trabalhando,
             "iniciando": self.iniciando, "fila": fila, "sugestao": self.sugestao, "equipe": self.equipe, "pendencias": self.pendencias,
         })
+    }
+
+    /// Monta a foto `op: "tudo"` para o WS Desktop, paginando a cauda quando a conversa passa de
+    /// `LIMITE_FOTO_DESKTOP` eventos ou `MAX_BYTES_FOTO_DESKTOP`. Para conversas menores, envia tudo
+    /// com `primeiro_seq: 0` e `tem_mais: false`.
+    fn foto_desktop(&self) -> Value {
+        let mut f = self.resumo();
+        f["op"] = json!("tudo");
+        let total = self.eventos.len();
+        if total == 0 {
+            f["eventos"] = json!([]);
+            f["primeiro_seq"] = json!(0usize);
+            f["tem_mais"] = json!(false);
+            f["total_eventos"] = json!(0usize);
+            return f;
+        }
+        let mut primeiro_seq = total;
+        let mut contados = 0usize;
+        let mut bytes = 0usize;
+        for idx in (0..total).rev() {
+            if contados >= LIMITE_FOTO_DESKTOP {
+                break;
+            }
+            let tam = serde_json::to_string(&self.eventos[idx]).map(|s| s.len()).unwrap_or(0);
+            if contados > 0 && bytes + tam > MAX_BYTES_FOTO_DESKTOP {
+                break;
+            }
+            bytes += tam;
+            contados += 1;
+            primeiro_seq = idx;
+        }
+        let tem_mais = primeiro_seq > 0;
+        f["eventos"] = json!(&self.eventos[primeiro_seq..]);
+        f["primeiro_seq"] = json!(primeiro_seq);
+        f["tem_mais"] = json!(tem_mais);
+        f["total_eventos"] = json!(total);
+        f
+    }
+
+    /// Monta a foto `op: "tudo"` com o histórico completo (`primeiro_seq: 0`, `tem_mais: false`)
+    /// para assinantes remotos (`saida_remota`), garantindo que `enxugar_foto_para_companion`
+    /// enxergue perguntas abertas antigas fora da janela de cauda do Desktop.
+    fn foto_completa(&self) -> Value {
+        let mut f = self.resumo();
+        f["op"] = json!("tudo");
+        f["eventos"] = json!(self.eventos);
+        f["primeiro_seq"] = json!(0usize);
+        f["tem_mais"] = json!(false);
+        f["total_eventos"] = json!(self.eventos.len());
+        f
     }
 }
 
@@ -372,7 +453,16 @@ const LIMITE_SEGUNDO_PLANO: Duration = Duration::from_secs(60 * 60);
 /// Quanto a conversa que ninguém usa fica na memória, com o histórico inteiro. `ATELIER_SOLTA_CONVERSA` (segundos) é dos
 /// testes.
 static PARADA: LazyLock<Duration> = LazyLock::new(|| {
-    Duration::from_secs(std::env::var("ATELIER_SOLTA_CONVERSA").ok().and_then(|s| s.parse().ok()).unwrap_or(120))
+    Duration::from_secs(std::env::var("ATELIER_SOLTA_CONVERSA").ok().and_then(|s| s.parse().ok()).unwrap_or(20))
+});
+/// Timeout de segurança para encerrar um agente ocioso quando todos os WebSockets sumiram sem `aba_fechada`
+/// (ex.: hibernação de aba na UI ou troca de workspace). Respeita `ATELIER_SOLTA_CONVERSA` quando menor.
+static TIMEOUT_DESCONEXAO_INVOLUNTARIA: LazyLock<Duration> = LazyLock::new(|| {
+    let padrao = Duration::from_secs(30);
+    match std::env::var("ATELIER_SOLTA_CONVERSA").ok().and_then(|s| s.parse::<u64>().ok()) {
+        Some(s) => padrao.min(Duration::from_secs(s)),
+        None => padrao,
+    }
 });
 
 /// A ferramenta acabou, mas deixou trabalho rodando: o Claude Code diz isso no resultado do Bash e do Agent.
@@ -601,7 +691,7 @@ fn obter(workspace: &str, id: i64) -> Result<Arc<Viva>, Erro> {
     if let Some(v) = vivas.get(&(chave(workspace), id)) {
         return Ok(v.clone());
     }
-    let conn = conexao(workspace)?;
+    let conn = conexao_ator(workspace)?;
     let _ = banco::finalizar_eventos_pendentes_sync(&conn, id);
     let linha = banco::ler(&conn, id)?;
     let eventos = banco::eventos(&conn, id)?;
@@ -633,6 +723,29 @@ pub fn assinar_conversa_remota(
 ) -> Result<(AssinaturaRemota, broadcast::Receiver<String>, Value, i64), String> {
     let viva = obter(workspace, id).map_err(|e| e.to_string())?;
     Ok(viva.assinar_remota())
+}
+
+/// Variante de [`assinar_conversa_remota`] que permite formatar/fatiar `eventos` sob o mesmo lock
+/// sem clonar o histórico inteiro da conversa (usada pelo Companion).
+pub fn assinar_conversa_remota_com(
+    workspace: &str,
+    id: i64,
+    formatar: impl FnOnce(&mut Value, &[Value]),
+) -> Result<(AssinaturaRemota, broadcast::Receiver<String>, Value, i64), String> {
+    let viva = obter(workspace, id).map_err(|e| e.to_string())?;
+    Ok(viva.assinar_remota_com(formatar))
+}
+
+/// Empresta `(&Linha, &[Value])` diretamente de `VIVAS` (sem clonar os eventos) quando a conversa está na memória.
+/// Retorna `None` quando a conversa não está em `VIVAS`.
+pub fn com_eventos_se_viva<T>(
+    workspace: &str,
+    id: i64,
+    f: impl FnOnce(&Linha, &[Value]) -> T,
+) -> Option<T> {
+    let viva = viva_se_houver(workspace, id)?;
+    let q = viva.quadro.lock().unwrap_or_else(|e| e.into_inner());
+    Some(f(&q.linha, &q.eventos))
 }
 
 /// Notifica cada ator vivo correspondente em `VIVAS` de que `sync_ops` remotas foram aplicadas no SQLite.
@@ -670,17 +783,25 @@ pub fn resumo_para_rpc(workspace: &str, id: i64) -> Result<(Linha, Vec<Value>), 
     Ok((linha, eventos))
 }
 
+/// Lê um único evento de uma conversa (da memória se viva, ou diretamente por `seq` no SQLite).
+fn ler_evento_para_rpc(workspace: &str, id: i64, evento: i64) -> Result<Option<Value>, String> {
+    let Ok(idx) = usize::try_from(evento) else {
+        return Ok(None);
+    };
+    if let Some(ev) = com_eventos_se_viva(workspace, id, |_, eventos| eventos.get(idx).cloned()) {
+        return Ok(ev);
+    }
+    let conn = conexao(workspace).map_err(|e| e.to_string())?;
+    banco::ler_evento(&conn, id, evento).map_err(|e| e.to_string())
+}
+
 /// Extrai `(comando_exibido, opcoes)` de um evento de permissão pendente (ainda sem resposta).
 pub fn opcoes_e_comando_permissao(
     workspace: &str,
     id: i64,
     evento: i64,
 ) -> Result<Option<(Option<String>, Vec<Value>)>, String> {
-    let Ok(idx) = usize::try_from(evento) else {
-        return Ok(None);
-    };
-    let (_, eventos) = resumo_para_rpc(workspace, id)?;
-    let Some(ev) = eventos.get(idx) else {
+    let Some(ev) = ler_evento_para_rpc(workspace, id, evento)? else {
         return Ok(None);
     };
     if ev["tipo"] != "permissao" || !ev["resposta"].is_null() {
@@ -701,11 +822,7 @@ pub fn spec_pergunta_pendente(
     id: i64,
     evento: i64,
 ) -> Result<Option<Value>, String> {
-    let Ok(idx) = usize::try_from(evento) else {
-        return Ok(None);
-    };
-    let (_, eventos) = resumo_para_rpc(workspace, id)?;
-    let Some(ev) = eventos.get(idx) else {
+    let Some(ev) = ler_evento_para_rpc(workspace, id, evento)? else {
         return Ok(None);
     };
     if ev["tipo"] != "pergunta" || !ev["resposta"].is_null() {
@@ -859,12 +976,16 @@ struct Ator {
     ultimo_sinal: Instant,
     /// desde quando nenhuma tela está com a conversa aberta (as abas dos outros workspaces contam como abertas)
     sem_tela: Option<Instant>,
+    /// desde quando todos os WebSockets sumiram sem `aba_fechada` (timeout de segurança para encerrar agente ocioso)
+    sem_tela_involuntario: Option<Instant>,
     /// a conversa já teve ao menos uma tela conectada desde que subiu na memória
     teve_tela: bool,
     /// a tela avisou explicitamente que o usuário fechou a aba (evita encerrar/avisar em quedas involuntárias de WS ou ErrorBoundary)
     aba_fechada: bool,
     /// desde quando nada depende deste ator: depois de `PARADA`, a conversa sai da memória
     sem_uso: Option<Instant>,
+    /// tarefa filha que já entregou o relato ao pai: pode sair de `VIVAS` assim que ficar dispensável
+    soltar_logo: bool,
     /// algo não foi para o banco: o que está na memória é a única cópia, e a conversa fica
     falhou_ao_gravar: bool,
     /// o que a tela já sabe da conversa fechada com o agente ocupado (`Ocupado`), para não avisar duas vezes
@@ -1071,7 +1192,7 @@ impl Ator {
             precisa_historico, carregando: false, corrente: None, ferramentas: HashMap::new(), nota, planejar_aplicado: None, formularios: HashMap::new(),
             compactacoes: HashMap::new(), permissoes: HashMap::new(), sujos: BTreeSet::new(), streaming_sem_sync: BTreeSet::new(), linha_suja: false,
             medicao_inicio: None, medicao_uso: Default::default(), medicao_custo_sessao: None, medicao_custo_base: None,
-            ultimo_sinal: Instant::now(), enviado_em: None, respondeu: false, partida_fria: false, sem_tela: None, teve_tela: false, aba_fechada: false, sem_uso: None, falhou_ao_gravar: false, avisado: None, empurrada: None, segundo_plano: vec![], proximo_componente: n as u64 + 1,
+            ultimo_sinal: Instant::now(), enviado_em: None, respondeu: false, partida_fria: false, sem_tela: None, sem_tela_involuntario: None, teve_tela: false, aba_fechada: false, sem_uso: None, soltar_logo: false, falhou_ao_gravar: false, avisado: None, empurrada: None, segundo_plano: vec![], proximo_componente: n as u64 + 1,
             orquestrar_aplicado: false, pai, entregar: None, contou: String::new(), contou_em: Instant::now(), ultima_atividade: Instant::now(), ultima_atividade_iso: db::agora(), alerta_enviado: None, vigia: Default::default(), chat: Default::default(),
             mcp_logins: HashMap::new(), mcp_sem_login: BTreeSet::new(), mudo: None, mcp_fim: None,
         };
@@ -1099,7 +1220,7 @@ impl Ator {
             tokio::select! {
                 c = rx.recv() => match c {
                     None | Some(Cmd::Fechar) => break,
-                    Some(c) => { self.sem_uso = None; self.comando(c).await; self.ver_pendencias() }
+                    Some(c) => { self.sem_uso = None; self.soltar_logo = false; self.comando(c).await; self.ver_pendencias() }
                 },
                 e = receber(&mut self.entrada) => match e {
                     Some(e) => { self.ouviu(); self.do_agente(e).await }
@@ -1123,6 +1244,7 @@ impl Ator {
         self.medir_turno(true);
         self.encerrar_agente();
         self.gravar();
+        limpar_permissoes_locais_conversa(self.id);
         // o histórico sai aqui, e a memória dele volta ao sistema
         drop(self);
         crate::sistema::devolver_memoria();
@@ -1130,6 +1252,9 @@ impl Ator {
 
     /// Nada depende deste ator: nem aba, nem assinante remoto, nem trabalho, nem pendência. O que só existe na memória também o segura (a fila, o
     /// recado para a próxima mensagem, a história que a sessão do agente ainda não recebeu), para nada se perder.
+    /// Nota: `!chat::pergunta_aberta(&q.eventos)` é preservado porque `chat::tela::situacao` reporta `"esperando"`
+    /// apenas para conversas vivas em `VIVAS` (invariante coberta por `com_permissao_ou_pergunta_pendente_nao_sai`);
+    /// o processo do agente em si ainda é encerrado pelo timeout sem tela para não segurar RAM ociosa.
     fn dispensavel(&self) -> bool {
         // `entregar` só vale para a tarefa: nas outras, o fim do turno o preenche e ninguém o usa
         self.viva.assinantes_remotos.load(Ordering::SeqCst) == 0
@@ -1143,15 +1268,19 @@ impl Ator {
             && self.q(|q| q.fila.is_empty() && !(self.precisa_historico && q.linha.sessao.is_some()) && !chat::pergunta_aberta(&q.eventos))
     }
 
-    /// Sem uso há `PARADA`, a conversa sai do mapa (o histórico está no banco, e `obter` a recarrega). `true`: saiu, e o ator
-    /// acaba.
+    /// Sem uso há `PARADA` (ou imediatamente após entrega, para tarefa filha), a conversa sai do mapa
+    /// (o histórico está no banco, e `obter` a recarrega). `true`: saiu, e o ator acaba.
     fn soltar(&mut self, rx: &mpsc::UnboundedReceiver<Cmd>) -> bool {
         if !self.dispensavel() {
             self.sem_uso = None;
             return false;
         }
+        let imediato_filha = self.filha() && self.soltar_logo && self.cliente.is_none();
         // o agente ainda aberto também tem de estar quieto
-        if self.sem_uso.get_or_insert_with(Instant::now).elapsed() < *PARADA || (self.cliente.is_some() && self.ultimo_sinal.elapsed() < *PARADA) {
+        if !imediato_filha
+            && (self.sem_uso.get_or_insert_with(Instant::now).elapsed() < *PARADA
+                || (self.cliente.is_some() && self.ultimo_sinal.elapsed() < *PARADA))
+        {
             return false;
         }
         // o que só os bancos sabem, perguntado só agora
@@ -1173,6 +1302,8 @@ impl Ator {
             return false;
         }
         vivas.remove(&k);
+        drop(vivas);
+        limpar_permissoes_locais_conversa(self.id);
         true
     }
 
@@ -1217,6 +1348,7 @@ impl Ator {
         if telas_locais > 0 {
             self.teve_tela = true;
             self.sem_tela = None;
+            self.sem_tela_involuntario = None;
             self.aba_fechada = false;
             if self.avisado.take().is_some() {
                 self.avisar_fechada("aberta");
@@ -1226,15 +1358,28 @@ impl Ator {
         // Enquanto houver assinante remoto (`conversa.assinar`), nunca encerra o agente nem pergunta de fechar.
         if remotos > 0 {
             self.sem_tela = None;
+            self.sem_tela_involuntario = None;
             return;
         }
-        // desconexão involuntária (queda de render/ErrorBoundary, reconexão de WS, troca de workspace):
-        // se a conversa já teve tela e ela não avisou fechamento explícito, não avisa nem encerra o agente;
-        // se nunca teve tela (acordou headless por um chamado), segue o ciclo normal e sai após FOLGA
+        // desconexão sem `aba_fechada` (queda de render/ErrorBoundary, reconexão de WS, hibernação de aba ou troca de workspace):
+        // não dispara aviso de fechamento explícito nem derruba turno/pendência ativa, mas aplica um timeout de segurança
+        // para encerrar o agente ocioso e evitar processos zumbis.
         if self.teve_tela && !self.aba_fechada {
             self.sem_tela = None;
+            if !tem_cliente || self.ocupado().is_some() || self.turno.is_some() || self.em_chamado() {
+                self.sem_tela_involuntario = None;
+                return;
+            }
+            let limite = *TIMEOUT_DESCONEXAO_INVOLUNTARIA;
+            let desde = self.sem_tela_involuntario.get_or_insert_with(Instant::now).elapsed();
+            let silencio = if self.fora_do_turno { Duration::from_secs(60).min(limite) } else { FOLGA.min(limite) };
+            if desde >= limite && self.ultimo_sinal.elapsed() >= silencio {
+                self.encerrar_agente();
+                self.sem_tela_involuntario = None;
+            }
             return;
         }
+        self.sem_tela_involuntario = None;
         let desde = self.sem_tela.get_or_insert_with(Instant::now).elapsed();
         if !tem_cliente {
             return;
@@ -1288,6 +1433,7 @@ impl Ator {
             self.mudar_evento(i, |e| e["sub"]["estado"] = json!("parado"));
         }
         self.encerrar_agente();
+        limpar_permissoes_locais_conversa(self.id);
         if self.filha() {
             self.aviso("Parada antes de terminar.", "info");
             self.tarefa_parou();
@@ -1402,7 +1548,7 @@ impl Ator {
                 &nova_linha.estado["equipe_ignorada"],
             );
 
-            let foto = self.q(|q| {
+            self.q(|q| {
                 q.linha = nova_linha;
                 q.eventos = novos_eventos;
                 q.equipe = equipe;
@@ -1410,12 +1556,8 @@ impl Ator {
                 q.trabalhando = false;
                 q.iniciando = false;
                 q.sugestao = None;
-                let mut f = q.resumo();
-                f["op"] = json!("tudo");
-                f["eventos"] = json!(q.eventos);
-                f
+                self.mandar_foto_em(q);
             });
-            self.mandar(foto);
             return;
         }
 
@@ -1459,7 +1601,7 @@ impl Ator {
         let perm_keys: HashSet<usize> = self.permissoes.keys().copied().collect();
         let form_keys: HashSet<usize> = self.formularios.keys().copied().collect();
 
-        let foto = self.q(|q| {
+        self.q(|q| {
             let total = eventos_db.len().max(q.eventos.len());
             let mut mesclados = Vec::with_capacity(total);
             for i in 0..total {
@@ -1489,12 +1631,8 @@ impl Ator {
                 &q.equipe,
                 &q.linha.estado["equipe_ignorada"],
             );
-            let mut f = q.resumo();
-            f["op"] = json!("tudo");
-            f["eventos"] = json!(q.eventos);
-            f
+            self.mandar_foto_em(q);
         });
-        self.mandar(foto);
     }
 
     /// Drena ou força parada deste ator e faz flush final + encerramento de agente (usado tanto em
@@ -1754,6 +1892,19 @@ impl Ator {
         self.viva.difundir(v);
     }
 
+    /// Envia `op: "tudo"` separando os dois canais: o WS Desktop recebe a cauda paginada
+    /// (`foto_desktop`), enquanto `saida_remota` (quando há assinantes) recebe a foto completa
+    /// (`primeiro_seq: 0, tem_mais: false`) para que `enxugar_foto_para_companion` preserve
+    /// perguntas abertas antigas fora da janela de cauda.
+    fn mandar_foto_em(&self, q: &Quadro) {
+        if self.viva.saida.receiver_count() > 0 {
+            let _ = self.viva.saida.send(q.foto_desktop().to_string());
+        }
+        if let Some(remoto) = self.viva.saida_remota_ativa() {
+            let _ = remoto.send(q.foto_completa().to_string());
+        }
+    }
+
     fn meta(&mut self) {
         let r = self.q(|q| q.resumo());
         let mut v = r;
@@ -1972,11 +2123,8 @@ impl Ator {
                 a.retain(|x| x["evento"].as_u64().is_none_or(|e| (e as usize) < desde));
             }
         });
-        // a tela recebe a conversa de novo, inteira
-        let mut f = self.q(|q| q.resumo());
-        f["op"] = json!("tudo");
-        f["eventos"] = json!(self.q(|q| q.eventos.clone()));
-        self.mandar(f);
+        // a tela desktop recebe a cauda paginada e assinantes remotos recebem a foto completa
+        self.q(|q| self.mandar_foto_em(q));
     }
 
     fn desfazer(&mut self, evento: Option<usize>, caminho: Option<String>) {
@@ -2228,6 +2376,7 @@ impl Ator {
         // sem o agente, ninguém recebe a resposta: deixa de ser pendência
         self.permissoes.clear();
         self.formularios.clear();
+        crate::sistema::devolver_memoria();
     }
 
     fn set_iniciando(&mut self, sim: bool) {
@@ -4034,6 +4183,13 @@ fn conexao(workspace: &str) -> Result<Connection, Erro> {
     db::abrir_conexao(&crate::workspace::banco_da(workspace))
 }
 
+/// Conexão SQLite dedicada de cada `Ator`, com cache reduzido (512 KiB em vez dos ~2 MiB padrão).
+fn conexao_ator(workspace: &str) -> Result<Connection, Erro> {
+    let conn = conexao(workspace)?;
+    conn.execute_batch("PRAGMA cache_size = -512;")?;
+    Ok(conn)
+}
+
 /// `GET /api/conversas?item=&arvore=1&arquivadas=1`
 pub async fn listar(State(b): State<Banco>, Query(q): Query<HashMap<String, String>>) -> R {
     let banc = workspace_de(&b)?;
@@ -4137,10 +4293,47 @@ pub async fn apagar(State(b): State<Banco>, Path(id): Path<i64>) -> R {
         let _ = v.cmd.send(Cmd::Fechar);
         v.difundir(json!({ "op": "apagada" }));
     }
+    limpar_permissoes_locais_conversa(id);
     // dá tempo do ator gravar o que tinha antes de apagar
     tokio::time::sleep(Duration::from_millis(300)).await;
     bloqueando(move || { banco::apagar_e_limpar(&banc.caminho, &conexao(&banc.caminho)?, id)?; chat::conversa_apagada(&banc.caminho, id); Ok(()) }).await?;
     Ok(Json(json!({ "ok": true })))
+}
+
+/// `GET /api/conversas/{id}/eventos?antes_de=<seq>&limite=<N>`: página anterior de eventos da conversa,
+/// lida diretamente do SQLite por `seq` sem carregar o histórico inteiro.
+pub async fn eventos_paginados(
+    State(b): State<Banco>,
+    Path(id): Path<i64>,
+    Query(q): Query<HashMap<String, String>>,
+) -> R {
+    let banc = workspace_de(&b)?.caminho;
+    let antes_de = match q.get("antes_de") {
+        None => None,
+        Some(s) => match s.parse::<i64>() {
+            Ok(v) if v >= 0 => Some(v),
+            _ => return Err(Erro::Invalido(format!("antes_de inválido: {s}"))),
+        },
+    };
+    let limite = q
+        .get("limite")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(LIMITE_EVENTOS_HTTP_PADRAO)
+        .clamp(1, LIMITE_EVENTOS_HTTP_MAX);
+    let resp = bloqueando(move || {
+        let conn = conexao(&banc)?;
+        // garante 404 caso a conversa não exista
+        let _ = banco::ler(&conn, id)?;
+        let pag = banco::eventos_janela(&conn, id, antes_de, limite, MAX_BYTES_EVENTOS_HTTP)?;
+        Ok(json!({
+            "eventos": pag.eventos,
+            "primeiro_seq": pag.primeiro_seq,
+            "tem_mais": pag.tem_mais,
+            "total": pag.total,
+        }))
+    })
+    .await?;
+    Ok(Json(resp))
 }
 
 /// `GET /api/conversas/{id}/texto?evento=&ferramenta=&campo=entrada|saida`: a entrada ou o resultado inteiro de uma
@@ -4157,10 +4350,29 @@ pub async fn texto(State(b): State<Banco>, Path(id): Path<i64>, Query(q): Query<
     let (res, conv_uuid) = bloqueando(move || {
         let c = conexao(&banc)?;
         let uuid = banco::uuid_da_conversa(&c, id).ok();
-        let eventos = orquestra::eventos_da_tarefa(&banc, &c, id);
-        let serve = |e: &&Value| e["tipo"] == "ferramenta" && e["id"] == ferramenta.as_str();
-        let e = eventos.get(evento).filter(serve).or_else(|| eventos.iter().rev().find(serve))
-            .ok_or(Erro::NaoEncontrado("essa chamada de ferramenta".into()))?;
+        let serve = |e: &Value| e["tipo"] == "ferramenta" && e["id"] == ferramenta.as_str();
+        // Caminho rápido O(1): lê apenas o evento pelo `seq` (sem carregar a conversa inteira)
+        let achado = if evento != usize::MAX {
+            if let Some(ev) = com_eventos_se_viva(&banc, id, |_, evs| evs.get(evento).cloned()) {
+                ev.filter(serve)
+            } else {
+                banco::ler_evento(&c, id, evento as i64)?.filter(serve)
+            }
+        } else {
+            None
+        };
+        // Fallback: caso `evento` tenha sido omitido ou deslocado após voltar atrás, busca pelo id da ferramenta
+        let e = match achado {
+            Some(ev) => ev,
+            None => {
+                if let Some(ev) = com_eventos_se_viva(&banc, id, |_, evs| evs.iter().rev().find(|e| serve(e)).cloned()) {
+                    ev
+                } else {
+                    banco::eventos(&c, id)?.into_iter().rev().find(serve)
+                }
+                .ok_or(Erro::NaoEncontrado("essa chamada de ferramenta".into()))?
+            }
+        };
         let txt = match e[format!("{campo}_arquivo")].as_str() {
             Some(p) => {
                 let p = crate::explorador::dentro(&PathBuf::from(&banc).join("conversas"), std::path::Path::new(p))?;
@@ -4697,10 +4909,7 @@ async fn ligar(socket: WebSocket, viva: Arc<Viva>) {
     // foto + inscrição sob o mesmo trinco: nada se perde entre uma e outra
     let (foto, mut sub) = {
         let q = viva.quadro.lock().unwrap_or_else(|e| e.into_inner());
-        let mut f = q.resumo();
-        f["op"] = json!("tudo");
-        f["eventos"] = json!(q.eventos);
-        (f.to_string(), viva.saida.subscribe())
+        (q.foto_desktop().to_string(), viva.saida.subscribe())
     };
     if tx.send(Message::Text(foto.into())).await.is_err() {
         return;
@@ -6189,6 +6398,243 @@ mod testes_equipe_parada {
             }
         }
         assert_eq!(estados, vec!["parado"], "equipe parada e orquestrador parado: tem de avisar parado, mesmo sem nota");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod testes_paginacao_e_ciclo_de_vida {
+    use super::*;
+
+    fn preparar_ator_em_disco(n_eventos: usize) -> (std::path::PathBuf, Ator, mpsc::UnboundedReceiver<Cmd>, i64) {
+        let dir = std::env::temp_dir().join(format!("atelier-fatia-d-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ws = dir.to_string_lossy().into_owned();
+        let dev = crate::sync::DeviceLocal::para_teste("teste-fatia-d", crate::sync::identidade::os_normalizado());
+        let conn = db::abrir_com_device(&crate::workspace::banco_da(&ws), &dev).unwrap();
+        let cid = banco::criar(&conn, None, "claude", Some(&ws), "Longa", &json!({})).unwrap();
+        let mut eventos = Vec::with_capacity(n_eventos);
+        for i in 0..n_eventos {
+            let ev = json!({ "tipo": "texto", "texto": format!("ev-{i}"), "hora": "2026-12-25T10:00:00Z" });
+            banco::gravar_evento(&conn, cid, i, &ev).unwrap();
+            eventos.push(ev);
+        }
+        let linha = banco::ler(&conn, cid).unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let viva = Arc::new(Viva {
+            workspace: ws.clone(),
+            cmd: tx,
+            saida: broadcast::channel(64).0,
+            saida_remota: OnceLock::new(),
+            quadro: Mutex::new(Quadro {
+                linha,
+                eventos,
+                trabalhando: false,
+                iniciando: false,
+                fila: vec![],
+                proximo_id: 1,
+                fila_passou: 0,
+                sugestao: None,
+                equipe: vec![],
+                pendencias: vec![],
+                saude: None,
+            }),
+            assinantes_remotos: Arc::new(AtomicUsize::new(0)),
+        });
+        let ator = Ator::novo(viva, conn, ws, cid, None);
+        (dir, ator, rx, cid)
+    }
+
+    #[tokio::test]
+    async fn foto_paginada_desktop_endpoint_eventos_e_anexa_com_indice_absoluto() {
+        // 1) Conversa pequena (<= 120 eventos): entrega tudo com primeiro_seq = 0 e tem_mais = false
+        let (dir_p, ator_p, _rx_p, _) = preparar_ator_em_disco(10);
+        let foto_p = ator_p.q(|q| q.foto_desktop());
+        assert_eq!(foto_p["op"], "tudo");
+        assert_eq!(foto_p["primeiro_seq"], 0);
+        assert_eq!(foto_p["tem_mais"], false);
+        assert_eq!(foto_p["total_eventos"], 10);
+        assert_eq!(foto_p["eventos"].as_array().unwrap().len(), 10);
+        drop(ator_p);
+        let _ = std::fs::remove_dir_all(&dir_p);
+
+        // 2) Conversa longa (150 eventos): foto desktop traz a cauda de 120 (seq 30..149)
+        let (dir, mut ator, _rx, cid) = preparar_ator_em_disco(150);
+        let mut sub = ator.viva.saida.subscribe();
+        let foto = ator.q(|q| q.foto_desktop());
+        assert_eq!(foto["op"], "tudo");
+        assert_eq!(foto["primeiro_seq"], 30);
+        assert_eq!(foto["tem_mais"], true);
+        assert_eq!(foto["total_eventos"], 150);
+        let evs = foto["eventos"].as_array().unwrap();
+        assert_eq!(evs.len(), 120);
+        assert_eq!(evs[0]["texto"], "ev-30");
+        assert_eq!(evs[119]["texto"], "ev-149");
+
+        // 3) Endpoint HTTP GET /api/conversas/{id}/eventos?antes_de=30&limite=20
+        let pag1 = banco::eventos_janela(&ator.conn, cid, Some(30), 20, MAX_BYTES_EVENTOS_HTTP).unwrap();
+        assert_eq!(pag1.primeiro_seq, 10);
+        assert!(pag1.tem_mais);
+        assert_eq!(pag1.total, 150);
+        assert_eq!(pag1.eventos.len(), 20);
+        assert_eq!(pag1.eventos[0]["texto"], "ev-10");
+        assert_eq!(pag1.eventos[19]["texto"], "ev-29");
+
+        let pag2 = banco::eventos_janela(&ator.conn, cid, Some(pag1.primeiro_seq), 20, MAX_BYTES_EVENTOS_HTTP).unwrap();
+        assert_eq!(pag2.primeiro_seq, 0);
+        assert!(!pag2.tem_mais);
+        assert_eq!(pag2.eventos.len(), 10);
+        assert_eq!(pag2.eventos[0]["texto"], "ev-0");
+
+        // 4) `op: "ev"` e `op: "anexa"` continuam usando índice absoluto `i = 150`
+        ator.atualizacao(&json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "novo " },
+        }));
+        ator.atualizacao(&json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "trecho" },
+        }));
+        let mut msgs = Vec::new();
+        while let Ok(s) = sub.try_recv() {
+            msgs.push(serde_json::from_str::<Value>(&s).unwrap());
+        }
+        assert!(
+            msgs.iter().any(|m| m["op"] == "ev" && m["i"] == 150 && m["ev"]["texto"] == "novo "),
+            "esperava op=ev no seq absoluto 150: {msgs:?}"
+        );
+        assert!(
+            msgs.iter().any(|m| m["op"] == "anexa" && m["i"] == 150 && m["trecho"] == "trecho"),
+            "esperava op=anexa no seq absoluto 150: {msgs:?}"
+        );
+
+        drop(ator);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn foto_tudo_ao_vivo_envia_cauda_no_desktop_e_preserva_pergunta_antiga_no_companion() {
+        let (dir, ator, _rx, _cid) = preparar_ator_em_disco(150);
+        // Coloca uma pergunta aberta antiga no seq = 2 (fora da cauda desktop de 120 eventos: 30..149)
+        ator.q(|q| {
+            q.eventos[2] = json!({
+                "tipo": "pergunta",
+                "texto": "Aprova o plano?",
+                "opcoes": ["Sim", "Não"],
+                "hora": "2026-12-25T10:00:00Z",
+            });
+        });
+
+        let mut sub_desktop = ator.viva.saida.subscribe();
+        let (_guard, mut sub_remoto, _foto_ini, _gen) = ator.viva.assinar_remota();
+
+        // Emite `op: "tudo"` ao vivo (mesmo caminho usado por `SyncAplicado` e `cortar`)
+        ator.q(|q| ator.mandar_foto_em(q));
+
+        let msg_desktop: Value = serde_json::from_str(&sub_desktop.try_recv().unwrap()).unwrap();
+        assert_eq!(msg_desktop["op"], "tudo");
+        assert_eq!(msg_desktop["primeiro_seq"], 30);
+        assert_eq!(msg_desktop["tem_mais"], true);
+        assert_eq!(msg_desktop["eventos"].as_array().unwrap().len(), 120);
+
+        let mut msg_remoto: Value = serde_json::from_str(&sub_remoto.try_recv().unwrap()).unwrap();
+        assert_eq!(msg_remoto["op"], "tudo");
+        assert_eq!(msg_remoto["primeiro_seq"], 0);
+        assert_eq!(msg_remoto["tem_mais"], false);
+        assert_eq!(msg_remoto["eventos"].as_array().unwrap().len(), 150);
+        assert_eq!(msg_remoto["eventos"][2]["tipo"], "pergunta");
+
+        #[cfg(feature = "rede")]
+        {
+            crate::rede::companion_rpc::enxugar_foto_para_companion(&mut msg_remoto);
+            let evs_comp = msg_remoto["eventos"].as_array().unwrap();
+            assert!(
+                evs_comp.iter().any(|e| e["tipo"] == "pergunta" && e["seq"] == 2 && e["texto"] == "Aprova o plano?"),
+                "pergunta aberta antiga (seq=2) deve chegar no Companion após enxugar_foto_para_companion: {evs_comp:?}"
+            );
+        }
+
+        drop(ator);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn desconexao_sem_aba_fechada_encerra_agente_ocioso_apos_timeout_e_preserva_ocupado() {
+        let (dir, mut ator, _rx, _) = preparar_ator_em_disco(1);
+        let sub = ator.viva.saida.subscribe();
+        ator.avaliar_fechamento(true);
+        assert!(ator.teve_tela);
+        assert!(!ator.aba_fechada);
+        drop(sub);
+
+        // Enquanto trabalhando, nunca dispara timeout involuntário nem encerra agente
+        ator.q(|q| q.trabalhando = true);
+        ator.sessao_viva = Some("sess-ocupada".into());
+        ator.sem_tela_involuntario = Some(Instant::now() - *TIMEOUT_DESCONEXAO_INVOLUNTARIA - Duration::from_secs(5));
+        ator.ultimo_sinal = Instant::now() - Duration::from_secs(120);
+        ator.avaliar_fechamento(true);
+        assert!(ator.sessao_viva.is_some(), "agente trabalhando não pode ser encerrado por timeout involuntário");
+        assert!(ator.sem_tela_involuntario.is_none());
+
+        // Quando fica ocioso sem nenhum WS (ex.: aba hibernada sem `aba_fechada`), inicia contagem e encerra após o timeout
+        ator.q(|q| q.trabalhando = false);
+        ator.avaliar_fechamento(true);
+        assert!(ator.sem_tela_involuntario.is_some());
+        assert!(ator.sessao_viva.is_some(), "antes do timeout ainda não encerra");
+
+        ator.sem_tela_involuntario = Some(Instant::now() - *TIMEOUT_DESCONEXAO_INVOLUNTARIA - Duration::from_secs(1));
+        ator.ultimo_sinal = Instant::now() - Duration::from_secs(120);
+        ator.avaliar_fechamento(true);
+        assert!(ator.sessao_viva.is_none(), "após timeout de segurança sem WS o agente ocioso deve encerrar");
+        assert_eq!(ator.avisado, None, "não dispara aviso de fechamento explícito");
+
+        drop(ator);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn allowlist_local_permissoes_e_limpa_ao_sair_de_vivas() {
+        let (dir, mut ator, rx, cid) = preparar_ator_em_disco(1);
+        let chave_mapa = (chave(&ator.workspace), cid);
+        VIVAS.lock().unwrap().insert(chave_mapa.clone(), ator.viva.clone());
+
+        let escopo_desta = escopo_permissao_para("dev-x", "linux", "bash", cid, "/tmp/a");
+        let escopo_outra = escopo_permissao_para("dev-x", "linux", "bash", cid + 999_999, "/tmp/a");
+        registrar_permissao_local_escopo(&escopo_desta, "cargo test --lib");
+        registrar_permissao_local_escopo(&escopo_outra, "cargo test --lib");
+        assert!(permissao_local_permitida_no_escopo(&escopo_desta, "cargo test --lib"));
+        assert!(permissao_local_permitida_no_escopo(&escopo_outra, "cargo test --lib"));
+
+        // Força saída por `soltar` (sem assinantes e com tempo de espera vencido)
+        ator.sem_uso = Some(Instant::now() - *PARADA - Duration::from_secs(1));
+        assert!(ator.soltar(&rx), "ator dispensável vencido deve sair de VIVAS");
+        assert!(!VIVAS.lock().unwrap().contains_key(&chave_mapa));
+        assert!(
+            !permissao_local_permitida_no_escopo(&escopo_desta, "cargo test --lib"),
+            "allowlist da conversa que saiu de VIVAS deve ser limpa"
+        );
+        assert!(
+            permissao_local_permitida_no_escopo(&escopo_outra, "cargo test --lib"),
+            "allowlist de outra conversa deve permanecer intacta"
+        );
+        limpar_permissoes_locais_conversa(cid + 999_999);
+
+        drop(ator);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tarefa_filha_sinalizada_para_soltar_logo_sai_sem_esperar_parada() {
+        let (dir, mut ator, rx, cid) = preparar_ator_em_disco(1);
+        let chave_mapa = (chave(&ator.workspace), cid);
+        VIVAS.lock().unwrap().insert(chave_mapa.clone(), ator.viva.clone());
+        ator.pai = Some(cid + 100);
+        ator.soltar_logo = true;
+        // Mesmo com `sem_uso` recente (None), tarefa filha já entregue sai imediatamente
+        assert!(ator.soltar(&rx), "tarefa filha após entrega deve sair de VIVAS sem esperar PARADA");
+        assert!(!VIVAS.lock().unwrap().contains_key(&chave_mapa));
+
+        drop(ator);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

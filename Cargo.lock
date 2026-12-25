@@ -287,7 +287,7 @@ dependencies = [
 
 [[package]]
 name = "atelier"
-version = "0.9.2-rc.2"
+version = "0.9.2-rc.3"
 dependencies = [
  "atelier-core",
  "gtk",
@@ -310,7 +310,7 @@ dependencies = [
 
 [[package]]
 name = "atelier-companion-ffi"
-version = "0.9.2-rc.2"
+version = "0.9.2-rc.3"
 dependencies = [
  "atelier-core",
  "atelier-rede-protocolo",
@@ -331,7 +331,7 @@ dependencies = [
 
 [[package]]
 name = "atelier-core"
-version = "0.9.2-rc.2"
+version = "0.9.2-rc.3"
 dependencies = [
  "atelier-rede-protocolo",
  "axum",
@@ -384,7 +384,7 @@ dependencies = [
 
 [[package]]
 name = "atelier-librarian"
-version = "0.9.2-rc.2"
+version = "0.9.2-rc.3"
 dependencies = [
  "atelier-core",
  "base64 0.22.1",
@@ -406,7 +406,7 @@ dependencies = [
 
 [[package]]
 name = "atelier-mcp"
-version = "0.9.2-rc.2"
+version = "0.9.2-rc.3"
 dependencies = [
  "atelier-core",
  "mimalloc",
@@ -416,7 +416,7 @@ dependencies = [
 
 [[package]]
 name = "atelier-rede-protocolo"
-version = "0.9.2-rc.2"
+version = "0.9.2-rc.3"
 dependencies = [
  "base64 0.22.1",
  "blake3",

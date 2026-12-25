@@ -1,6 +1,6 @@
 [package]
 name = "atelier-mcp"
-version = "0.9.2-rc.3"
+version = "0.9.2-rc.4"
 edition = "2024"
 description = "Servidor MCP (stdio) do atelier: dá aos agentes leitura e escrita no workspace aberto"
 

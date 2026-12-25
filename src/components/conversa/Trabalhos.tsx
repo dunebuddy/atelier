@@ -1,7 +1,7 @@
 // A equipe do orquestrador, na barra ao lado do chat: quem está trabalhando, em quê e o que faz agora. Não é um lugar
 // para conversar: quem fala com a equipe é o orquestrador, e o Paulo fala com ele. `Retorno`: o relato de uma tarefa no fio.
 import { useContext, useEffect, useState } from "react";
-import { Check, ChevronDown, Circle, CircleHelp, Clock, ExternalLink, Hand, Hourglass, PackageCheck, RotateCw, Square, X } from "lucide-react";
+import { Check, ChevronDown, Circle, CircleHelp, Clock, ExternalLink, Hand, Hourglass, PackageCheck, RotateCw, Square, Timer, X } from "lucide-react";
 import { abrir, avisar, falhou } from "../../ui";
 import { api, BASE } from "../../api";
 import { abrirChamada, IdDaConversa } from "./daConversa";
@@ -51,11 +51,12 @@ export interface Trabalho {
   nota_paulo?: number | null;
   voltou_depois?: boolean;
 }
-/** O que o orquestrador aguarda de fora (esperas.rs). `fim` vazio: ainda esperando. */
+/** O que a conversa aguarda de fora ou um timer agendado (esperas.rs). `fim` vazio: ainda esperando. */
 export interface Espera {
   id: number; o_que: string; link?: string | null; tipico_min?: number | null;
-  desde: string; fim?: "ok" | "falhou" | "sem_noticia" | null; terminou_em?: string | null;
+  desde: string; fim?: "ok" | "falhou" | "sem_noticia" | "cancelado" | null; terminou_em?: string | null;
   vigiado?: boolean; status_externo?: string | null; conclusao?: string | null; detalhe?: string | null;
+  tipo?: string; vence_em?: number; vez?: number; max_vezes?: number;
 }
 export type Relato = Pick<Trabalho, "id" | "tarefa" | "agente" | "modelo" | "estado" | "esforco" | "esforco_aplicado" | "esforco_erro"> & { texto: string; arquivos: string[] };
 
@@ -133,36 +134,75 @@ function duracao(t: Trabalho) {
   return s < 60 ? "menos de 1 min" : s < 3600 ? `${Math.round(s / 60)} min` : `${Math.floor(s / 3600)} h ${Math.round((s % 3600) / 60)} min`;
 }
 
-const FIM = { ok: "Deu certo", falhou: "Falhou", sem_noticia: "Sem notícia" };
-const CLASSE_DO_FIM = { ok: "pronta", falhou: "falhou", sem_noticia: "interrompida" };
-const ICONE_DO_FIM = { ok: <Check size={12} strokeWidth={2.5} />, falhou: <X size={12} />, sem_noticia: <CircleHelp size={12} /> };
+const FIM: Record<NonNullable<Espera["fim"]>, string> = { ok: "Deu certo", falhou: "Falhou", sem_noticia: "Sem notícia", cancelado: "Cancelada" };
+const CLASSE_DO_FIM: Record<NonNullable<Espera["fim"]>, string> = { ok: "pronta", falhou: "falhou", sem_noticia: "interrompida", cancelado: "cancelada" };
+const ICONE_DO_FIM: Record<NonNullable<Espera["fim"]>, React.ReactNode> = { ok: <Check size={12} strokeWidth={2.5} />, falhou: <X size={12} />, sem_noticia: <CircleHelp size={12} />, cancelado: <X size={12} /> };
 
-/** O que o orquestrador aguarda de fora: exibido dentro do card Tarefas, alinhado com a lista (#123, #127). */
-export function Esperas({ lista, solo }: { lista: Espera[]; solo?: boolean }) {
-  // o tempo passado anda sozinho
-  const [, setAgora] = useState(0);
+function formatarContagemRegressiva(venceEm: number, agora: number): string {
+  const seg = Math.max(0, Math.ceil((venceEm - agora) / 1000));
+  if (seg <= 0) return "agora";
+  if (seg < 60) return `em ${seg} s`;
+  if (seg < 3600) {
+    const m = Math.floor(seg / 60);
+    const s = seg % 60;
+    return s > 0 ? `em ${m} min ${s} s` : `em ${m} min`;
+  }
+  const h = Math.floor(seg / 3600);
+  const m = Math.floor((seg % 3600) / 60);
+  return m > 0 ? `em ${h} h ${m} min` : `em ${h} h`;
+}
+
+/** O que a conversa aguarda de fora (ou timers agendados): exibido dentro do card Tarefas (#123, #127). */
+export function Esperas({ lista, solo, aoCancelarEspera }: { lista: Espera[]; solo?: boolean; aoCancelarEspera?: (id: number) => void }) {
+  // tick de 1 s somente enquanto houver timer ativo visível; 20 s para esperas comuns abertas; nenhum quando tudo fechou
+  const [agora, setAgora] = useState(() => Date.now());
+  const temTimerAtivo = lista.some((e) => !e.fim && typeof e.vence_em === "number");
   const aberta = lista.some((e) => !e.fim);
   useEffect(() => {
     if (!aberta) return;
-    const t = window.setInterval(() => setAgora(Date.now()), 20_000);
+    setAgora(Date.now());
+    const t = window.setInterval(() => setAgora(Date.now()), temTimerAtivo ? 1_000 : 20_000);
     return () => window.clearInterval(t);
-  }, [aberta]);
+  }, [aberta, temTimerAtivo]);
   if (!lista.length) return null;
   return (
     <ul className={`cv-esperas${solo ? " solo" : ""}`}>
       {lista.map((e) => {
-        const min = Math.max(0, Math.floor(((e.fim && e.terminou_em ? new Date(e.terminou_em).getTime() : Date.now()) - new Date(e.desde).getTime()) / 60_000));
+        const ehTimer = e.tipo === "timer" || typeof e.vence_em === "number";
+        const timerAtivo = !e.fim && typeof e.vence_em === "number";
+        const min = Math.max(0, Math.floor(((e.fim && e.terminou_em ? new Date(e.terminou_em).getTime() : agora) - new Date(e.desde).getTime()) / 60_000));
         const tempo = e.fim ? `${FIM[e.fim]} em ${min} min` : e.tipico_min ? `${min} de ~${e.tipico_min} min` : `há ${min} min`;
         const det = e.detalhe?.trim();
         const textoVigia = det
           ? (det.toLowerCase().startsWith("vigiando") || det.toLowerCase().startsWith("acompanhando") ? det : `Vigiando CI · ${det}`)
           : "Vigiando CI";
+        const mostrarVez = (e.max_vezes ?? 1) > 1;
+        const horaDesde = new Date(e.desde).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
         return (
           <li key={e.id} className={`cv-espera ${e.fim ? CLASSE_DO_FIM[e.fim] : "esperando"}`}>
-            <span className="quem" title="Espera do orquestrador"><Hourglass size={13} /></span>
+            <span className="quem" title={ehTimer ? "Timer agendado" : "Espera"}>
+              {ehTimer ? <Timer size={13} /> : <Hourglass size={13} />}
+            </span>
             <span className="cv-espera-corpo">
-              <span className="cv-espera-titulo" title={e.o_que}>{e.o_que}</span>
-              <span className="cv-espera-det">{e.fim === "sem_noticia" ? FIM.sem_noticia : tempo} · desde {new Date(e.desde).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" })}</span>
+              <span className="cv-espera-titulo-linha">
+                <span className="cv-espera-titulo" title={e.o_que}>{e.o_que}</span>
+                {mostrarVez && (
+                  <span className="cv-espera-vez" title={`Disparo ${e.vez ?? 1} de ${e.max_vezes}`}>
+                    {e.vez ?? 1}/{e.max_vezes}
+                  </span>
+                )}
+              </span>
+              <span className="cv-espera-det">
+                {e.fim === "cancelado" ? (
+                  "cancelada"
+                ) : e.fim === "sem_noticia" ? (
+                  FIM.sem_noticia
+                ) : timerAtivo ? (
+                  <span className="cv-espera-contagem">{formatarContagemRegressiva(e.vence_em!, agora)}</span>
+                ) : (
+                  tempo
+                )} · desde {horaDesde}
+              </span>
               {!e.fim && (e.vigiado || det) && (
                 <span className="cv-espera-vigia" title={det ? `Monitoramento automático: ${det}` : "Monitoramento automático do CI"}>
                   <i className="cv-espera-ponto" aria-hidden="true" />
@@ -172,7 +212,20 @@ export function Esperas({ lista, solo }: { lista: Espera[]; solo?: boolean }) {
               {!e.fim && !!e.tipico_min && <i className="orq-espera-barra"><em style={{ width: `${Math.min(100, (min / e.tipico_min) * 100)}%` }} /></i>}
             </span>
             {e.link && <button className="orq-espera-link" title={e.link} aria-label={`Abrir o link de ${e.o_que}`} onClick={() => abrir({ v: "site", url: e.link! }, true)}><ExternalLink size={12} /></button>}
-            <span className="marca" title={e.fim ? FIM[e.fim] : "Aguardando"}>{e.fim ? ICONE_DO_FIM[e.fim] : <Clock size={12} />}</span>
+            {!e.fim && aoCancelarEspera && (
+              <button
+                type="button"
+                className="cv-espera-cancelar"
+                title={ehTimer ? "Cancelar timer" : "Cancelar espera"}
+                aria-label={`Cancelar ${ehTimer ? "timer" : "espera"}: ${e.o_que}`}
+                onClick={() => aoCancelarEspera(e.id)}
+              >
+                <X size={12} />
+              </button>
+            )}
+            <span className="marca" title={e.fim ? FIM[e.fim] : ehTimer ? "Timer ativo" : "Aguardando"}>
+              {e.fim ? ICONE_DO_FIM[e.fim] : <Clock size={12} />}
+            </span>
           </li>
         );
       })}

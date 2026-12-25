@@ -2269,12 +2269,12 @@ fn cortar_texto_companion(s: &str, max: usize) -> String {
 }
 
 /// A versão leve de um evento da conversa para o Companion, com o `seq` (índice real no fio da conversa).
-/// `None` para o que é bastidor (`pensamento`, `retorno`, `chamado`, ferramenta oculta ou de tarefa filha).
+/// `None` para o que é bastidor (`pensamento`, `retorno`, `chamado`, `sugestao_assunto`, ferramenta oculta ou de tarefa filha).
 /// Ferramenta fica só com o cabeçalho (sem `saida` nem conteúdo de diff): são elas que pesam megabytes.
 pub fn compactar_evento_companion(seq: usize, ev: &Value) -> Option<Value> {
     let obj = ev.as_object()?;
     let tipo = ev["tipo"].as_str().unwrap_or("");
-    if matches!(tipo, "pensamento" | "retorno" | "chamado") {
+    if matches!(tipo, "pensamento" | "retorno" | "chamado" | "sugestao_assunto") {
         return None;
     }
     let mut saida = if tipo == "ferramenta" {
@@ -2310,10 +2310,12 @@ pub fn compactar_evento_companion(seq: usize, ev: &Value) -> Option<Value> {
     Some(Value::Object(saida))
 }
 
-/// Conta como "mensagem visível" na cota da página. Pergunta dispensada sem resposta não conta.
+/// Conta como "mensagem visível" na cota da página. Pergunta dispensada sem resposta
+/// e divisor de assunto desfeito não contam.
 fn evento_visivel_companion(compacto: &Value) -> bool {
     match compacto["tipo"].as_str() {
         Some("usuario" | "texto" | "permissao" | "aviso" | "troca") => true,
+        Some("assunto") => compacto["desfeito"] != true,
         Some("pergunta") => !(compacto["dispensada"] == true && compacto["resposta"].is_null()),
         _ => false,
     }
@@ -4487,6 +4489,53 @@ mod testes {
         let sem = compactar_evento_companion(1, &json!({ "tipo": "ferramenta", "id": "t", "status": "pending" })).unwrap();
         assert!(sem.get("locais").is_none());
         assert_eq!(sem["diffs"], json!([]));
+    }
+
+    #[test]
+    fn compactar_e_visibilidade_tratam_assunto_e_sugestao_assunto() {
+        let ativo = json!({
+            "tipo": "assunto",
+            "nome": "Migração P2P",
+            "hora": "2026-12-25T15:00:00Z",
+            "desfeito": false
+        });
+        let desfeito = json!({
+            "tipo": "assunto",
+            "nome": "Antigo",
+            "hora": "2026-12-25T15:01:00Z",
+            "desfeito": true
+        });
+        let sugestao = json!({
+            "tipo": "sugestao_assunto",
+            "agente": "claude",
+            "nome": "Outro tema",
+            "motivo": "Mudança de assunto",
+            "estado": "aberta",
+            "hora": "2026-12-25T15:02:00Z"
+        });
+
+        let c_ativo = compactar_evento_companion(10, &ativo).expect("assunto ativo deve passar");
+        assert_eq!(c_ativo["seq"], json!(10));
+        assert!(evento_visivel_companion(&c_ativo), "assunto ativo deve ser visível");
+
+        let c_desfeito = compactar_evento_companion(11, &desfeito).expect("assunto desfeito mantém seq");
+        assert!(!evento_visivel_companion(&c_desfeito), "assunto desfeito não conta como visível");
+
+        assert!(
+            compactar_evento_companion(12, &sugestao).is_none(),
+            "sugestao_assunto deve ser descartada para o Companion"
+        );
+        assert!(
+            !evento_visivel_companion(&sugestao),
+            "sugestao_assunto não conta como visível"
+        );
+
+        // Valida paginação: assunto ativo conta na cota de visíveis; sugestao_assunto é omitida
+        let eventos = vec![usuario("oi"), ativo, sugestao, texto("olá")];
+        let (pagina, tem_mais, primeiro) = fatiar_pagina_companion(&eventos, None, 2, 1_500_000);
+        assert_eq!(seqs(&pagina), vec![1, 3], "apenas assunto ativo (1) e texto (3) entram na cota de 2 visíveis");
+        assert_eq!(primeiro, Some(1));
+        assert!(tem_mais);
     }
 
     #[test]

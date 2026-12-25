@@ -1,0 +1,183 @@
+/* Divisor e sugestão de assunto na conversa (issue #72) */
+
+.cv-assunto-divisor {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 18px 0 8px;
+  font-size: 12px;
+  color: var(--texto-2);
+}
+
+.cv-assunto-divisor .linha {
+  flex: 1;
+  height: 1px;
+  background: var(--borda);
+}
+
+.cv-assunto-pilula {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: min(82%, 520px);
+  padding: 4px 11px;
+  border: 1px solid var(--borda);
+  border-radius: 99px;
+  background: var(--bg);
+  color: var(--texto-2);
+  transition: border-color .15s ease;
+}
+
+.cv-assunto-divisor:hover .cv-assunto-pilula,
+.cv-assunto-divisor:focus-within .cv-assunto-pilula {
+  border-color: color-mix(in srgb, var(--acento) 38%, var(--borda));
+}
+
+.cv-assunto-icone {
+  flex-shrink: 0;
+  color: var(--acento);
+  opacity: .85;
+}
+
+.cv-assunto-nome {
+  font-weight: 550;
+  color: var(--texto-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cv-assunto-desfazer {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 2px;
+  padding: 1px 7px;
+  border-radius: 99px;
+  font-size: 11px;
+  color: var(--texto-3);
+  background: transparent;
+  opacity: 0;
+  max-width: 0;
+  overflow: hidden;
+  padding-inline: 0;
+  pointer-events: none;
+  transition: opacity .15s ease, max-width .18s ease, padding .15s ease, background .15s ease, color .15s ease;
+}
+
+.cv-assunto-divisor:hover .cv-assunto-desfazer,
+.cv-assunto-divisor:focus-within .cv-assunto-desfazer {
+  opacity: 1;
+  max-width: 96px;
+  padding: 1px 7px;
+  pointer-events: auto;
+}
+
+.cv-assunto-desfazer:hover,
+.cv-assunto-desfazer:focus-visible {
+  background: var(--hover);
+  color: var(--texto);
+}
+
+/* Cartão discreto de sugestão de assunto */
+.cv-assunto-sugestao {
+  margin: 8px 0 4px 29px;
+  padding: 9px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  border: 1px solid var(--borda);
+  border-left: 3px solid color-mix(in srgb, var(--acento) 65%, var(--borda));
+  border-radius: 10px;
+  background: var(--bg-fundo);
+  color: var(--texto-2);
+  font-size: 12.5px;
+}
+
+.cv-assunto-sugestao-corpo {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+.cv-assunto-sugestao-icone {
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--acento) 12%, transparent);
+  color: var(--acento);
+  flex-shrink: 0;
+}
+
+.cv-assunto-sugestao-texto {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.cv-assunto-sugestao-titulo {
+  line-height: 1.4;
+  color: var(--texto-2);
+}
+
+.cv-assunto-sugestao-titulo strong {
+  color: var(--texto);
+  font-weight: 600;
+}
+
+.cv-assunto-sugestao-motivo {
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--texto-3);
+}
+
+.cv-assunto-sugestao-acoes {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.cv-assunto-btn-primario,
+.cv-assunto-btn-secundario {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 5px 11px;
+  border-radius: 7px;
+  font-size: 12px;
+  font-weight: 550;
+  transition: background .15s ease, border-color .15s ease, color .15s ease;
+}
+
+.cv-assunto-btn-primario {
+  border: 1px solid color-mix(in srgb, var(--acento) 35%, transparent);
+  background: color-mix(in srgb, var(--acento) 14%, transparent);
+  color: var(--acento);
+}
+
+.cv-assunto-btn-primario:hover,
+.cv-assunto-btn-primario:focus-visible {
+  border-color: color-mix(in srgb, var(--acento) 55%, transparent);
+  background: color-mix(in srgb, var(--acento) 22%, transparent);
+}
+
+.cv-assunto-btn-secundario {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--texto-3);
+}
+
+.cv-assunto-btn-secundario:hover,
+.cv-assunto-btn-secundario:focus-visible {
+  border-color: var(--borda);
+  background: var(--hover);
+  color: var(--texto-2);
+}

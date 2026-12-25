@@ -23,6 +23,7 @@ pub mod sync_chat;
 pub mod sync_cofre;
 pub mod sync_p1;
 pub mod tela_captura;
+pub mod tela_detector;
 pub mod tela_entrada;
 #[cfg(target_os = "linux")]
 mod tela_linux;

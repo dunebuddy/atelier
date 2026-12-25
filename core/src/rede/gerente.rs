@@ -91,6 +91,10 @@ use super::sync_cofre::{
 };
 use super::tela::QuadroTela;
 use super::tela_captura::FabricaBackendTela;
+use super::tela_detector::{
+    self, ConfigDetectorTela, DetectorNativoTela, MAX_RESUMO_CHARS, MAX_TTL_TELA_ATENCAO_SEGS,
+    SinalTelaAtencao,
+};
 use super::tela_seguranca::{ConfigTelaRemota, EstadoConfigTela, PeerTela, TemposTela};
 use super::tela_servidor::{AmbienteHospedeiroTela, IdentidadeHospedeiro, RespostaAbrirTela, ServidorTela};
 use super::sync_p1::{
@@ -966,7 +970,7 @@ pub struct RedeGerente {
     proprio_pub_cache: RwLock<Option<[u8; 32]>>,
     reconexao_reset_notify: Arc<Notify>,
     reconexao_automatica: bool,
-    conexoes: Mutex<HashMap<[u8; 32], Vec<ConexaoAtiva>>>,
+    conexoes: Arc<Mutex<HashMap<[u8; 32], Vec<ConexaoAtiva>>>>,
     prox_conn_id: AtomicU64,
     ultimo_contato_par: Mutex<HashMap<[u8; 32], Instant>>,
     pares_offline_confirmados: Mutex<HashSet<[u8; 32]>>,
@@ -990,6 +994,11 @@ pub struct RedeGerente {
     pub(super) companion: EstadoCompanion,
     /// Portal Remoto de Tela/Janela (#150): sessões de hospedeiro no `CANAL_TELA` e pontes de cliente.
     portal_tela: Arc<ServidorTela>,
+    /// Detector genérico de janelas/espera (#150, Fatia 2): config local e supervisão nativa sob demanda.
+    config_detector_tela: RwLock<ConfigDetectorTela>,
+    detector_tela_cfg_tx: watch::Sender<ConfigDetectorTela>,
+    detector_nativo_tela: Mutex<Option<DetectorNativoTela>>,
+    turno_ativo_detector: Arc<AtomicBool>,
     prox_sub_id: AtomicU64,
     rpcs_cmd_pendentes: Mutex<HashMap<String, ([u8; 32], oneshot::Sender<ConversaCmdResp>)>>,
     bastoes_pendentes: Mutex<HashMap<String, ([u8; 32], oneshot::Sender<ConversaBastaoCeder>)>>,
@@ -1050,6 +1059,8 @@ impl RedeGerente {
         let estado_cfg = RwLock::new((Arc::clone(&cfg), caminho_cfg_padrao));
         let companion = EstadoCompanion::novo(&pasta_atelier);
         let portal_tela = Arc::new(ServidorTela::novo(&pasta_atelier, Arc::clone(&chaveiro)));
+        let cfg_detector = tela_detector::carregar_config(&pasta_atelier);
+        let (detector_tela_cfg_tx, _) = watch::channel(cfg_detector.clone());
 
         Self {
             pasta_atelier,
@@ -1085,7 +1096,7 @@ impl RedeGerente {
             proprio_pub_cache: RwLock::new(None),
             reconexao_reset_notify: Arc::new(Notify::new()),
             reconexao_automatica: true,
-            conexoes: Mutex::new(HashMap::new()),
+            conexoes: Arc::new(Mutex::new(HashMap::new())),
             prox_conn_id: AtomicU64::new(1),
             ultimo_contato_par: Mutex::new(HashMap::new()),
             pares_offline_confirmados: Mutex::new(HashSet::new()),
@@ -1102,6 +1113,10 @@ impl RedeGerente {
             assinaturas_rpc: Arc::new(Mutex::new(HashMap::new())),
             companion,
             portal_tela,
+            config_detector_tela: RwLock::new(cfg_detector),
+            detector_tela_cfg_tx,
+            detector_nativo_tela: Mutex::new(None),
+            turno_ativo_detector: Arc::new(AtomicBool::new(false)),
             prox_sub_id: AtomicU64::new(1),
             rpcs_cmd_pendentes: Mutex::new(HashMap::new()),
             bastoes_pendentes: Mutex::new(HashMap::new()),
@@ -3456,6 +3471,9 @@ impl RedeGerente {
         if req.controle_remoto_bloqueado == Some(true) {
             self.encerrar_sessoes_companion();
             self.portal_tela.derrubar_todas("controle_remoto_bloqueado");
+        }
+        if req.controle_remoto_bloqueado.is_some() {
+            self.reconciliar_detector_nativo_tela();
         }
 
         if precisa_reiniciar {
@@ -7243,6 +7261,7 @@ impl RedeGerente {
     async fn parar_ouvintes_e_conexoes_sem_lock(&self) {
         // 1. Encerra listeners TCP e tarefas de fundo ANTES de drenar handshakes e conexões,
         // garantindo que nenhum novo `accept()` registre conexão após `conexoes.drain()`.
+        self.parar_detector_nativo_tela();
         *self
             .watcher_controle
             .lock()
@@ -7450,6 +7469,8 @@ impl RedeGerente {
                 }
             }
         }
+        drop(mapa);
+        self.reconciliar_detector_nativo_tela();
     }
 
     async fn tratar_conexao_entrada(
@@ -8092,6 +8113,9 @@ impl RedeGerente {
                         "device_pub_hex": hex_minusculo(&par_pub),
                     }));
                 }
+                if par_papel == PapelDispositivo::Par {
+                    gerente_c.reconciliar_detector_nativo_tela();
+                }
             }
         });
 
@@ -8272,6 +8296,12 @@ impl RedeGerente {
                 "device_pub_hex": hex_minusculo(&par_pub),
                 "rota": rota_ev,
             }));
+        }
+        if !somente_renovacao
+            && canal == CanalTransporte::Urgente
+            && par_papel == PapelDispositivo::Par
+        {
+            self.reconciliar_detector_nativo_tela();
         }
     }
 
@@ -14466,6 +14496,102 @@ impl RedeGerente {
                 }));
             }
 
+            MensagemRpc::TelaAtencao {
+                workspace_id,
+                conversa_uuid,
+                episodio_id,
+                origem,
+                resumo,
+                ativo,
+                ttl_segs,
+            } => {
+                // Validação estrita de limites do payload ANTES de tocar catálogo/disco.
+                let ep_id = episodio_id.trim().to_string();
+                if !tela_detector::validar_episodio_id(&ep_id) {
+                    return;
+                }
+                if !tela_detector::origem_valida(&origem) {
+                    return;
+                }
+                if ttl_segs > MAX_TTL_TELA_ATENCAO_SEGS {
+                    return;
+                }
+                if resumo.chars().count() > MAX_RESUMO_CHARS {
+                    return;
+                }
+                let resumo_limpo = tela_detector::sanitizar_resumo(&resumo);
+                if ativo && resumo_limpo.is_empty() {
+                    return;
+                }
+                let ws_id = match workspace_id {
+                    Some(s) => {
+                        let t = s.trim().to_string();
+                        if t.chars().count() > 128 {
+                            return;
+                        }
+                        (!t.is_empty()).then_some(t)
+                    }
+                    None => None,
+                };
+                let conv_uuid = match conversa_uuid {
+                    Some(s) => {
+                        let t = s.trim().to_string();
+                        if t.chars().count() > 128 {
+                            return;
+                        }
+                        (!t.is_empty()).then_some(t)
+                    }
+                    None => None,
+                };
+
+                // Identidade (`device_id`, `device_nome`) derivada EXCLUSIVAMENTE do `par_pub` mTLS.
+                let g = Arc::clone(self);
+                let autenticado = tokio::task::spawn_blocking(move || -> Option<(String, String)> {
+                    let Ok((reg, bancs, bloqueado)) = g.carregar_contexto_par_rpc_sync(&par_pub)
+                    else {
+                        return None;
+                    };
+                    let ctx = ContextoPoliticaRpc {
+                        papel_autenticado: reg.papel,
+                        par_pub_tls: par_pub,
+                        controle_remoto_bloqueado: bloqueado,
+                        workspaces_autorizados: &bancs,
+                        companion_permitido: false,
+                        agora_unix: agora_unix_secs(),
+                        sha256_comando_real: None,
+                        tipo_opcao_permissao: None,
+                        spec_pergunta_pendente: None,
+                        chave_p256_pinada: None,
+                    };
+                    if validar_politica_rpc(&ctx, OperacaoPoliticaRpc::TelaAtencao).is_ok() {
+                        Some((reg.device_id, reg.nome))
+                    } else {
+                        None
+                    }
+                })
+                .await
+                .ok()
+                .flatten();
+
+                let Some((device_id, device_nome)) = autenticado else {
+                    return;
+                };
+
+                self.emitir_tela(json!({
+                    "acao": "rede",
+                    "evento": "tela_atencao",
+                    "device_id": device_id,
+                    "device_nome": device_nome,
+                    "workspace_id": ws_id,
+                    "conversa_uuid": conv_uuid,
+                    "episodio_id": ep_id,
+                    "origem": origem,
+                    "resumo": resumo_limpo,
+                    "ativo": ativo,
+                    "ttl_segs": ttl_segs,
+                }));
+            }
+
             MensagemRpc::ConversaStreaming {
                 workspace_id,
                 conversa_uuid,
@@ -19525,8 +19651,149 @@ impl RedeGerente {
     /// Grava a configuração local selada (desligar derruba as sessões abertas).
     pub fn tela_salvar_config(&self, cfg: ConfigTelaRemota) -> ResRede<EstadoPortalTelaUi> {
         self.portal_tela.salvar_config(cfg)?;
+        self.reconciliar_detector_nativo_tela();
         self.emitir_tela(json!({ "acao": "rede", "evento": "tela_config_mudou" }));
         Ok(self.tela_config())
+    }
+
+    /// Configuração local do detector de janelas/espera (`tela_detector.json`, nunca sincroniza).
+    pub fn config_detector_tela(&self) -> ConfigDetectorTela {
+        self.config_detector_tela
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Persiste atomicamente `tela_detector.json`, atualiza o supervisor nativo e devolve a config normalizada.
+    pub fn salvar_config_detector_tela(
+        &self,
+        cfg: ConfigDetectorTela,
+    ) -> Result<ConfigDetectorTela, String> {
+        let salva = tela_detector::salvar_config(&self.pasta_atelier, &cfg)?;
+        *self
+            .config_detector_tela
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = salva.clone();
+        let _ = self.detector_tela_cfg_tx.send(salva.clone());
+        self.reconciliar_detector_nativo_tela();
+        self.emitir_tela(json!({ "acao": "rede", "evento": "tela_detector_config_mudou" }));
+        Ok(salva)
+    }
+
+    /// Informa ao detector nativo se há algum turno de agente ativo nesta máquina
+    /// (usado em regras com `so_durante_turno_ativo == true`).
+    pub fn definir_turno_agente_ativo_detector(&self, ativo: bool) {
+        self.turno_ativo_detector.store(ativo, Ordering::Release);
+    }
+
+    /// Envia `MensagemRpc::TelaAtencao` pelo `CANAL_URGENTE` para todos os peers `Par` autenticados
+    /// conectados (fail-closed: não envia se `ConfigTelaRemota.habilitada != true` ou kill-switch ligado;
+    /// nunca envia para `Librarian` nem `Companion`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn notificar_tela_atencao(
+        &self,
+        workspace_id: Option<String>,
+        conversa_uuid: Option<String>,
+        episodio_id: String,
+        origem: String,
+        resumo: String,
+        ativo: bool,
+        ttl_segs: u32,
+    ) {
+        enviar_tela_atencao_para_pares(
+            &self.portal_tela,
+            &self.cfg,
+            &self.conexoes,
+            workspace_id,
+            conversa_uuid,
+            episodio_id,
+            origem,
+            resumo,
+            ativo,
+            ttl_segs,
+        );
+    }
+
+    fn tem_par_urgente_conectado(&self) -> bool {
+        let mapa = self.conexoes.lock().unwrap_or_else(|e| e.into_inner());
+        mapa.values().any(|lista| {
+            lista.iter().any(|c| {
+                c.canal == CanalTransporte::Urgente
+                    && !c.somente_renovacao
+                    && c.papel == PapelDispositivo::Par
+            })
+        })
+    }
+
+    fn parar_detector_nativo_tela(&self) {
+        let mut g = self
+            .detector_nativo_tela
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(mut det) = g.take() {
+            det.parar();
+        }
+    }
+
+    /// Liga/desliga o detector nativo automaticamente conforme `ConfigTelaRemota.habilitada`,
+    /// `ConfigDetectorTela.habilitado`, rede ativa, ausência de kill-switch e ao menos um `Par` conectado.
+    /// Zero consumo de CPU/threads quando desligado.
+    fn reconciliar_detector_nativo_tela(&self) {
+        let (rede_ativa, bloqueado) = {
+            let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
+            (
+                cfg.preferencias.rede.estado == "ativa",
+                cfg.preferencias.rede.controle_remoto_bloqueado,
+            )
+        };
+        let det_habilitado = self
+            .config_detector_tela
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .habilitado;
+        let deve_rodar = rede_ativa
+            && !bloqueado
+            && det_habilitado
+            && self.tem_par_urgente_conectado()
+            && {
+                let est = self.portal_tela.config();
+                est.aviso.is_none() && est.config.habilitada
+            };
+
+        let mut guard = self
+            .detector_nativo_tela
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !deve_rodar {
+            if let Some(mut det) = guard.take() {
+                det.parar();
+            }
+            return;
+        }
+        if guard.is_some() {
+            return;
+        }
+
+        let portal = Arc::clone(&self.portal_tela);
+        let cfg = Arc::clone(&self.cfg);
+        let conexoes = Arc::clone(&self.conexoes);
+        let cfg_rx = self.detector_tela_cfg_tx.subscribe();
+        let turno = Arc::clone(&self.turno_ativo_detector);
+
+        *guard = DetectorNativoTela::iniciar(cfg_rx, turno, move |sinal: SinalTelaAtencao| {
+            enviar_tela_atencao_para_pares(
+                &portal,
+                &cfg,
+                &conexoes,
+                sinal.workspace_id,
+                sinal.conversa_uuid,
+                sinal.episodio_id,
+                sinal.origem,
+                sinal.resumo,
+                sinal.ativo,
+                sinal.ttl_segs,
+            );
+        });
     }
 
     /// Abre a tela de um `Par` (lado cliente) e devolve `sessao_id` + `ws_token` para o WebSocket local.
@@ -19610,6 +19877,95 @@ impl RedeGerente {
         }
         self.portal_tela.descartar_ponte(&ponte_id);
         Err(ultimo)
+    }
+}
+
+/// Envia `MensagemRpc::TelaAtencao` pelo `CANAL_URGENTE` estritamente para peers `Par` conectados,
+/// respeitando fail-closed de `ConfigTelaRemota.habilitada` e do kill-switch local.
+#[allow(clippy::too_many_arguments)]
+fn enviar_tela_atencao_para_pares(
+    portal_tela: &ServidorTela,
+    cfg: &RwLock<Config>,
+    conexoes: &Mutex<HashMap<[u8; 32], Vec<ConexaoAtiva>>>,
+    workspace_id: Option<String>,
+    conversa_uuid: Option<String>,
+    episodio_id: String,
+    origem: String,
+    resumo: String,
+    ativo: bool,
+    ttl_segs: u32,
+) {
+    let bloqueado = cfg
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .preferencias
+        .rede
+        .controle_remoto_bloqueado;
+    if bloqueado {
+        return;
+    }
+    let tela_est = portal_tela.config();
+    if tela_est.aviso.is_some() || !tela_est.config.habilitada {
+        return;
+    }
+
+    let ep_id = episodio_id.trim().to_string();
+    if !tela_detector::validar_episodio_id(&ep_id) {
+        return;
+    }
+    if !tela_detector::origem_valida(&origem) {
+        return;
+    }
+    let resumo_limpo = tela_detector::sanitizar_resumo(&resumo);
+    if ativo && resumo_limpo.is_empty() {
+        return;
+    }
+    let ttl = if ativo {
+        ttl_segs.min(MAX_TTL_TELA_ATENCAO_SEGS)
+    } else {
+        0
+    };
+    let ws_id = workspace_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s.chars().count() <= 128);
+    let conv_uuid = conversa_uuid
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s.chars().count() <= 128);
+
+    // Envia estritamente para `Par` em `CANAL_URGENTE` (NUNCA para `Librarian` nem `Companion`).
+    let senders: Vec<mpsc::Sender<Vec<u8>>> = {
+        let mapa = conexoes.lock().unwrap_or_else(|e| e.into_inner());
+        mapa.values()
+            .filter_map(|lista| {
+                lista
+                    .iter()
+                    .find(|c| {
+                        c.canal == CanalTransporte::Urgente
+                            && !c.somente_renovacao
+                            && c.papel == PapelDispositivo::Par
+                    })
+                    .map(|c| c.tx_enviar.clone())
+            })
+            .collect()
+    };
+    if senders.is_empty() {
+        return;
+    }
+
+    let msg = MensagemRpc::TelaAtencao {
+        workspace_id: ws_id,
+        conversa_uuid: conv_uuid,
+        episodio_id: ep_id,
+        origem,
+        resumo: resumo_limpo,
+        ativo,
+        ttl_segs: ttl,
+    };
+    let Ok(bytes) = serde_json::to_vec(&msg) else {
+        return;
+    };
+    for tx in senders {
+        let _ = tx.try_send(bytes.clone());
     }
 }
 
@@ -22403,5 +22759,265 @@ mod testes {
         );
         drop(conn);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn tela_atencao_fail_closed_identidade_mtls_e_validacao_limites() {
+        let tmp_a = PastaTemp::nova("ta-a");
+        let tmp_b = PastaTemp::nova("ta-b");
+
+        let (tx_a, mut rx_a) = broadcast::channel(64);
+        let no_a = Arc::new(
+            RedeGerente::novo(
+                tmp_a.0.clone(),
+                Arc::new(ChaveiroMemoria::novo()),
+                Arc::new(RwLock::new(Config::default())),
+                tx_a,
+            )
+            .com_loopback_teste(true),
+        );
+        let info_a = no_a
+            .criar_rede_pessoal("paulo".into(), vec!["127.0.0.1".into()], 0)
+            .await
+            .unwrap();
+
+        let dados_pair = no_a
+            .iniciar_pareamento(PapelDispositivo::Par, Vec::new())
+            .await
+            .unwrap();
+
+        let (tx_b, mut rx_b) = broadcast::channel(64);
+        let no_b = Arc::new(
+            RedeGerente::novo(
+                tmp_b.0.clone(),
+                Arc::new(ChaveiroMemoria::novo()),
+                Arc::new(RwLock::new(Config::default())),
+                tx_b,
+            )
+            .com_loopback_teste(true),
+        );
+        let no_b_c = Arc::clone(&no_b);
+        let qr_payload = dados_pair.qr_payload.clone();
+        let h_entrar = tokio::spawn(async move {
+            no_b_c
+                .entrar_na_rede(ReqEntrarRede {
+                    qr_payload: Some(qr_payload),
+                    ..Default::default()
+                })
+                .await
+        });
+
+        let sessao_id = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(ev) = rx_a.recv().await
+                    && ev.get("evento").and_then(Value::as_str) == Some("pareamento_sas")
+                    && ev.get("lado").and_then(Value::as_str) == Some("servidor")
+                {
+                    return ev["sessao_id"].as_str().unwrap().to_string();
+                }
+            }
+        })
+        .await
+        .unwrap();
+        no_a.confirmar_sas(&sessao_id, true).unwrap();
+        let _ = h_entrar.await.unwrap().unwrap();
+
+        // Aguarda conexão mTLS `Urgente` de `Par` ficar ativa em `no_a`.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !no_a.tem_par_urgente_conectado() {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Config do detector: leitura padrão + salvamento persistente
+        assert_eq!(no_a.config_detector_tela(), ConfigDetectorTela::default());
+        let salva = no_a
+            .salvar_config_detector_tela(ConfigDetectorTela {
+                habilitado: true,
+                silencio_agente_segs: 15,
+                detectar_urgencia_so: true,
+                incluir_titulo_janela: false,
+                regras: vec![],
+            })
+            .unwrap();
+        assert_eq!(salva.silencio_agente_segs, 15);
+        assert_eq!(no_a.config_detector_tela(), salva);
+
+        // 1. Fail-closed: com `ConfigTelaRemota.habilitada == false` (padrão), nada é enviado.
+        no_a.notificar_tela_atencao(
+            Some("ws-1".into()),
+            Some("conv-1".into()),
+            "ep-bloqueado".into(),
+            tela_detector::ORIGEM_TURNO_SILENCIOSO.into(),
+            "Não deve sair".into(),
+            true,
+            60,
+        );
+        let recebeu_bloqueado = tokio::time::timeout(Duration::from_millis(250), async {
+            loop {
+                match rx_b.recv().await {
+                    Ok(ev) if ev.get("evento").and_then(Value::as_str) == Some("tela_atencao") => {
+                        return Some(ev);
+                    }
+                    Ok(_) => continue,
+                    Err(_) => return None,
+                }
+            }
+        })
+        .await;
+        assert!(
+            recebeu_bloqueado.is_err(),
+            "fail-closed violado: recebeu tela_atencao com tela_remota desligada: {recebeu_bloqueado:?}"
+        );
+
+        // 2. Habilita `ConfigTelaRemota` no emissor e envia `TelaAtencao`: receptor deriva identidade do `par_pub` mTLS.
+        no_a.tela_salvar_config(ConfigTelaRemota {
+            habilitada: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+        no_a.notificar_tela_atencao(
+            Some("ws-1".into()),
+            Some("conv-1".into()),
+            "ep-valido-1".into(),
+            tela_detector::ORIGEM_TURNO_SILENCIOSO.into(),
+            "Agente aguardando processo externo: pinentry".into(),
+            true,
+            60,
+        );
+
+        let ev_ok = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(ev) = rx_b.recv().await
+                    && ev.get("evento").and_then(Value::as_str) == Some("tela_atencao")
+                {
+                    return ev;
+                }
+            }
+        })
+        .await
+        .expect("receptor deveria emitir SSE evento tela_atencao");
+
+        assert_eq!(ev_ok["acao"], "rede");
+        assert_eq!(ev_ok["evento"], "tela_atencao");
+        assert_eq!(ev_ok["device_id"], info_a.device_id);
+        assert!(
+            !ev_ok["device_nome"].as_str().unwrap_or_default().is_empty(),
+            "device_nome deve vir do registro autenticado mTLS"
+        );
+        assert_eq!(ev_ok["workspace_id"], "ws-1");
+        assert_eq!(ev_ok["conversa_uuid"], "conv-1");
+        assert_eq!(ev_ok["episodio_id"], "ep-valido-1");
+        assert_eq!(ev_ok["origem"], "turno_silencioso");
+        assert_eq!(
+            ev_ok["resumo"],
+            "Agente aguardando processo externo: pinentry"
+        );
+        assert_eq!(ev_ok["ativo"], true);
+        assert_eq!(ev_ok["ttl_segs"], 60);
+
+        // 3. Receptor rejeita payload fora dos limites (ttl > 300 ou resumo > 120 chars).
+        let senders_a = no_a.listar_canais_urgentes_normais();
+        let (_, tx_raw) = senders_a.first().expect("canal urgente ativo");
+        let msg_invalida = MensagemRpc::TelaAtencao {
+            workspace_id: None,
+            conversa_uuid: None,
+            episodio_id: "ep-ttl-invalido".into(),
+            origem: "janela_nativa".into(),
+            resumo: "Excedendo TTL".into(),
+            ativo: true,
+            ttl_segs: 999,
+        };
+        let _ = tx_raw
+            .send(serde_json::to_vec(&msg_invalida).unwrap())
+            .await;
+
+        let msg_resumo_grande = MensagemRpc::TelaAtencao {
+            workspace_id: None,
+            conversa_uuid: None,
+            episodio_id: "ep-resumo-grande".into(),
+            origem: "janela_nativa".into(),
+            resumo: "X".repeat(MAX_RESUMO_CHARS + 10),
+            ativo: true,
+            ttl_segs: 30,
+        };
+        let _ = tx_raw
+            .send(serde_json::to_vec(&msg_resumo_grande).unwrap())
+            .await;
+
+        let recebeu_invalido = tokio::time::timeout(Duration::from_millis(250), async {
+            loop {
+                match rx_b.recv().await {
+                    Ok(ev) if ev.get("evento").and_then(Value::as_str) == Some("tela_atencao") => {
+                        return Some(ev);
+                    }
+                    Ok(_) => continue,
+                    Err(_) => return None,
+                }
+            }
+        })
+        .await;
+        assert!(
+            recebeu_invalido.is_err(),
+            "receptor não deveria aceitar TelaAtencao fora dos limites: {recebeu_invalido:?}"
+        );
+
+        // 4. Emissor NUNCA envia `TelaAtencao` para `Companion` nem `Librarian`.
+        let (tx_comp, mut rx_comp) = mpsc::channel(4);
+        let (tx_lib, mut rx_lib) = mpsc::channel(4);
+        let (d1, _) = watch::channel(false);
+        let (d2, _) = watch::channel(false);
+        {
+            let mut mapa = no_a.conexoes.lock().unwrap();
+            mapa.insert(
+                [0xC1u8; 32],
+                vec![ConexaoAtiva {
+                    id: 9901,
+                    canal: CanalTransporte::Urgente,
+                    papel: PapelDispositivo::Companion,
+                    rota: "lan".into(),
+                    peer_addr: "127.0.0.1:9901".parse().unwrap(),
+                    eh_cliente: false,
+                    conectado_em: Instant::now(),
+                    somente_renovacao: false,
+                    tx_enviar: tx_comp,
+                    derrubar_tx: d1,
+                    handle: tokio::spawn(async {}),
+                }],
+            );
+            mapa.insert(
+                [0xB1u8; 32],
+                vec![ConexaoAtiva {
+                    id: 9902,
+                    canal: CanalTransporte::Urgente,
+                    papel: PapelDispositivo::Librarian,
+                    rota: "lan".into(),
+                    peer_addr: "127.0.0.1:9902".parse().unwrap(),
+                    eh_cliente: false,
+                    conectado_em: Instant::now(),
+                    somente_renovacao: false,
+                    tx_enviar: tx_lib,
+                    derrubar_tx: d2,
+                    handle: tokio::spawn(async {}),
+                }],
+            );
+        }
+        no_a.notificar_tela_atencao(
+            None,
+            None,
+            "ep-so-par".into(),
+            tela_detector::ORIGEM_JANELA_NATIVA.into(),
+            "Janela urgente".into(),
+            true,
+            30,
+        );
+        assert!(rx_comp.try_recv().is_err(), "Companion não deve receber TelaAtencao");
+        assert!(rx_lib.try_recv().is_err(), "Librarian não deve receber TelaAtencao");
+
+        no_a.pausar_rede().await.unwrap();
+        no_b.pausar_rede().await.unwrap();
     }
 }

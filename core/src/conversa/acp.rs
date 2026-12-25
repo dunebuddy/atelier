@@ -194,6 +194,15 @@ impl Cliente {
         self.erros.lock().unwrap_or_else(|x| x.into_inner()).iter().rev().take(8).rev().cloned().collect::<Vec<_>>().join("\n")
     }
 
+    /// PID do processo do adaptador do agente, enquanto ainda está aberto.
+    pub fn pid(&self) -> Option<u32> {
+        self.filho
+            .lock()
+            .unwrap_or_else(|x| x.into_inner())
+            .as_ref()
+            .and_then(|c| c.id())
+    }
+
     /// Encerra o processo do agente (e o que ele abriu, no que der).
     pub fn encerrar(&self) {
         if let Some(mut f) = self.filho.lock().unwrap_or_else(|x| x.into_inner()).take() {
@@ -259,6 +268,18 @@ mod testes {
             while !matches!(rx.recv().await, Some(Entrada::Saiu { .. }) | None) {}
             let r = tokio::time::timeout(std::time::Duration::from_secs(2), c.pedir("session/new", json!({}), 120)).await;
             assert_eq!(r, Ok(Err("o agente fechou".into())));
+        });
+    }
+
+    /// `pid()` devolve o PID enquanto o processo do agente está aberto e `None` depois de encerrar.
+    #[test]
+    fn pid_fica_disponivel_ate_encerrar() {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let (c, _rx) = Cliente::abrir(&que_cai("sleep 5")).unwrap();
+            let pid = c.pid();
+            assert!(pid.is_some_and(|p| p > 0), "esperado PID válido, veio {pid:?}");
+            c.encerrar();
+            assert_eq!(c.pid(), None);
         });
     }
 }

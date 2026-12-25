@@ -7,26 +7,32 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.IBinder
 import androidx.core.content.ContextCompat
-import br.com.atelier.companion.platform.network.CoordenadorReconexao
 import br.com.atelier.companion.platform.network.MonitorConectividade
 import br.com.atelier.companion.platform.notifications.AtelierNotificacoes
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 
 /**
- * Foreground Service `connectedDevice`: mantém a ligação com a Rede Pessoal viva em segundo plano
- * e reage às trocas de rede. `START_STICKY` recria o serviço com `Intent` nulo; o estado vem das
- * preferências, e a parada explícita (`ACAO_PARAR`) as desliga para ele não voltar sozinho.
+ * Foreground Service `connectedDevice`: mantém a ligação com a Rede Pessoal viva em segundo plano,
+ * espelha o estado real de conexão na notificação persistente e repassa trocas de rede à sessão.
+ * `START_STICKY` recria o serviço com `Intent` nulo; o estado vem das preferências, e a parada
+ * explícita (`ACAO_PARAR`) as desliga para ele não voltar sozinho.
  */
 class AtelierConexaoService : Service() {
-    private val escopo = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val escopo =
+        CoroutineScope(
+            SupervisorJob() +
+                Dispatchers.Default +
+                CoroutineExceptionHandler { _, _ -> }
+        )
     private lateinit var notificacoes: AtelierNotificacoes
     private lateinit var preferencias: PreferenciasPlataforma
     private lateinit var monitor: MonitorConectividade
-    private lateinit var reconexao: CoordenadorReconexao
     private var emExecucao = false
 
     override fun onCreate() {
@@ -34,7 +40,6 @@ class AtelierConexaoService : Service() {
         notificacoes = AtelierNotificacoes(this)
         preferencias = PreferenciasPlataforma(this)
         monitor = MonitorConectividade(this)
-        reconexao = CoordenadorReconexao(escopo)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -62,20 +67,25 @@ class AtelierConexaoService : Service() {
     private fun iniciarEmPrimeiroPlano() {
         startForeground(
             AtelierNotificacoes.ID_SERVICO,
-            notificacoes.montarServico(reconectando = true),
+            notificacoes.montarServico(reconectando = EstadoServicoConexao.reconectando.value),
             ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
         )
         if (emExecucao) return
         emExecucao = true
         monitor.iniciar()
         escopo.launch {
-            // Cada troca de rota (Wi-Fi ↔ dados ↔ VPN) dispara nova reconexão.
-            monitor.rota.collect { reconexao.disparar(it) }
+            // Cada troca de rota (Wi-Fi ↔ dados ↔ VPN) aciona a verificação/reconexão real da sessão.
+            monitor.rota.drop(1).collect { rota -> EstadoServicoConexao.notificarTrocaDeRota(rota) }
         }
         escopo.launch {
-            reconexao.reconectando.collect { reconectando ->
-                getSystemService(NotificationManager::class.java)
-                    .notify(AtelierNotificacoes.ID_SERVICO, notificacoes.montarServico(reconectando))
+            EstadoServicoConexao.reconectando.collect { reconectando ->
+                runCatching {
+                    getSystemService(NotificationManager::class.java)
+                        .notify(
+                            AtelierNotificacoes.ID_SERVICO,
+                            notificacoes.montarServico(reconectando),
+                        )
+                }
             }
         }
     }
@@ -83,7 +93,6 @@ class AtelierConexaoService : Service() {
     private fun encerrar() {
         emExecucao = false
         monitor.parar()
-        reconexao.parar()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }

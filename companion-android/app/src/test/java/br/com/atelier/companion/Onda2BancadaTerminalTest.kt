@@ -86,10 +86,11 @@ class Onda2BancadaTerminalTest {
             return true
         }
 
-        override suspend fun enviarQuadro(json: String) {
+        override suspend fun enviarQuadro(json: String): Boolean {
             val q = CodecQuadrosRpc.desserializar(json)
             enviadas.add(q)
             manipulador?.invoke(q, this)
+            return true
         }
 
         override fun quadrosRecebidos(): Flow<String> = recebidas

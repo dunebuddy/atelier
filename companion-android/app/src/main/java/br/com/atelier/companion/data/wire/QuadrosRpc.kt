@@ -1010,6 +1010,18 @@ sealed interface QuadroRpc {
             const val TIPO = "sinal_atencao_ack"
         }
     }
+
+    /** Erro de controle enviado pelo servidor fora de uma resposta RPC pareada. */
+    data class ErroControle(
+        val codigo: String,
+        val mensagem: String,
+    ) : QuadroRpc {
+        override val tipo: String = TIPO
+
+        companion object {
+            const val TIPO = "erro_controle"
+        }
+    }
 }
 
 /** Codec JSON zero-bloat (`org.json`) para todos os [QuadroRpc] do protocolo Companion. */
@@ -1421,6 +1433,14 @@ object CodecQuadrosRpc {
                     workspaceId = obj.exigirString("bancada_id"),
                     cursor = obj.exigirLong("cursor"),
                 )
+            QuadroRpc.ErroControle.TIPO ->
+                QuadroRpc.ErroControle(
+                    codigo = obj.optStringOrNull("codigo") ?: "erro_controle",
+                    mensagem =
+                        obj.optStringOrNull("mensagem")
+                            ?: obj.optStringOrNull("erro")
+                            ?: "erro de controle do servidor",
+                )
             else -> throw IllegalArgumentException("tipo de quadro RPC desconhecido: $tipo")
         }
     }
@@ -1764,6 +1784,10 @@ object CodecQuadrosRpc {
             is QuadroRpc.SinalAtencaoAck -> {
                 obj.put("bancada_id", q.workspaceId)
                 obj.put("cursor", q.cursor)
+            }
+            is QuadroRpc.ErroControle -> {
+                obj.put("codigo", q.codigo)
+                obj.put("mensagem", q.mensagem)
             }
         }
         return obj

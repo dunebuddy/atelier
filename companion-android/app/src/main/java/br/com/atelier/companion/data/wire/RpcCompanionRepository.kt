@@ -34,6 +34,7 @@ import br.com.atelier.companion.model.Tema
 import br.com.atelier.companion.model.TerminalResumo
 import br.com.atelier.companion.model.TipoPendencia
 import br.com.atelier.companion.model.TransferenciaP0
+import br.com.atelier.companion.platform.network.BackoffReconexao
 import br.com.atelier.companion.platform.network.ParEstado
 import br.com.atelier.companion.platform.network.PonteTransporte
 import br.com.atelier.companion.platform.network.RotaRede
@@ -43,12 +44,20 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
@@ -81,6 +90,9 @@ class RpcCompanionRepository(
     private val timeoutMs: Long = 15_000L,
     private val gerarUuid: () -> String = { UUID.randomUUID().toString() },
     private val agora: () -> Long = { System.currentTimeMillis() / 1000 },
+    private val backoffReconexao: BackoffReconexao = BackoffReconexao(baseMs = 1_000L, tetoMs = 15_000L),
+    private val relogioMs: () -> Long = { System.currentTimeMillis() },
+    private val prazoGracaOtimistaMs: Long = PRAZO_GRACA_OTIMISTA_MS,
 ) : CompanionRepository {
 
     override val tema = MutableStateFlow(temaInicial)
@@ -172,6 +184,12 @@ class RpcCompanionRepository(
     private val _ultimoErroRpc = MutableStateFlow<ErroRpc?>(null)
     val ultimoErroRpc: StateFlow<ErroRpc?> = _ultimoErroRpc
 
+    private val _erroRecente = MutableStateFlow<String?>(null)
+    override val erroRecente: StateFlow<String?> = _erroRecente
+
+    private val _gatilhoRefreshDocumento = MutableStateFlow(0L)
+    override val gatilhoRefreshDocumento: StateFlow<Long> = _gatilhoRefreshDocumento
+
     private val _conversaAtiva = MutableStateFlow<String?>(null)
     val conversaAtiva: StateFlow<String?> = _conversaAtiva
 
@@ -189,85 +207,233 @@ class RpcCompanionRepository(
     @Volatile private var workspaceId: String = workspaceId
 
     private val geracoesPorConversa = ConcurrentHashMap<String, Long>()
+    private val esperasGeracao = ConcurrentHashMap<String, CompletableDeferred<Long>>()
     private val pendenciasPorEventoId = LinkedHashMap<String, PendenciaAtencao>()
     private val eventosAtencaoProcessados = HashSet<String>()
     private val diffsCache = ConcurrentHashMap<String, DiffUnificado>()
 
-    private val pendentes = ConcurrentHashMap<String, CompletableDeferred<QuadroRpc>>()
+    /** Rastreamento separado da fila para merge seguro: servidor + otimistas em voo + falhos. */
+    private val travaFila = Any()
+    private val filaServidorPorConversa = HashMap<String, List<ItemFila>>()
+    private val filaOtimistaPorConversa = HashMap<String, MutableList<ItemFila>>()
+    private val filaFalhaPorConversa = HashMap<String, MutableList<ItemFila>>()
+    private val enviosEmVooIds = ConcurrentHashMap.newKeySet<Long>()
+    private val otimistaAguardandoMetaAteMs = ConcurrentHashMap<Long, Long>()
+    private val canceladosLocais = ConcurrentHashMap.newKeySet<Long>()
+
+    private val pendentes = ConcurrentHashMap<String, CompletableDeferred<QuadroRpc?>>()
     private val pendentesMutantes = ConcurrentHashMap.newKeySet<String>()
     @Volatile private var helloPendente: CompletableDeferred<QuadroRpc.CompanionHelloResp>? = null
 
+    private val manipuladorExcecao = CoroutineExceptionHandler { _, e ->
+        if (e !is CancellationException) {
+            registrarErro("erro_interno_rpc", e.message ?: "falha inesperada na sessão")
+        }
+    }
+    private val jobRaiz = SupervisorJob(escopo.coroutineContext[Job])
+    private val escopoRepo =
+        CoroutineScope(escopo.coroutineContext.minusKey(Job) + jobRaiz + manipuladorExcecao)
+
+    private val travaReconexao = Mutex()
+    @Volatile private var desconectadoManualmente = false
+    @Volatile private var supervisaoAtiva = false
+    @Volatile private var emTrocaDePc = false
+
     private var jobEscuta: Job? = null
+    private var jobSupervisao: Job? = null
+    private var jobReconexao: Job? = null
     private var jobCargaP0: Job? = null
 
     init {
         iniciarEscuta()
+        iniciarSupervisaoConexao()
+    }
+
+    private fun registrarErro(codigo: String, mensagem: String, redirecionado: Boolean = false) {
+        _ultimoErroRpc.value = ErroRpc(codigo, mensagem, redirecionado)
+        _erroRecente.value = mensagem
+    }
+
+    private fun limparErroSe(predicado: (ErroRpc) -> Boolean) {
+        val atual = _ultimoErroRpc.value ?: return
+        if (predicado(atual)) {
+            _ultimoErroRpc.value = null
+            _erroRecente.value = null
+        }
+    }
+
+    override fun dispensarErroRecente() {
+        _erroRecente.value = null
     }
 
     private fun iniciarEscuta() {
         jobEscuta?.cancel()
         jobEscuta =
-            escopo.launch {
+            escopoRepo.launch {
                 ponte.quadrosRecebidos().collect { bruto ->
-                    val quadro =
-                        try {
-                            CodecQuadrosRpc.desserializar(bruto)
-                        } catch (_: IllegalArgumentException) {
-                            return@collect
+                    try {
+                        val quadro = CodecQuadrosRpc.desserializar(bruto)
+                        processarQuadroRecebido(quadro)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        val msg = e.message.orEmpty()
+                        // Mantém compatibilidade forward com tipos novos de quadro sem poluir a UI.
+                        if (!msg.startsWith("tipo de quadro RPC desconhecido")) {
+                            registrarErro(
+                                "quadro_invalido",
+                                msg.ifBlank { "erro ao processar quadro recebido" },
+                            )
                         }
-                    processarQuadroRecebido(quadro)
+                    }
+                }
+            }
+    }
+
+    private fun iniciarSupervisaoConexao() {
+        jobSupervisao?.cancel()
+        jobSupervisao =
+            escopoRepo.launch {
+                ponte.conectado.collect { vivo ->
+                    if (!vivo && supervisaoAtiva && !desconectadoManualmente && !emTrocaDePc) {
+                        cancelarComandosMutantesPendentes("conexao_perdida")
+                        conexao.update { it?.copy(reconectando = true) }
+                        agendarReconexaoAutomatica(rotaPreferida(), imediata = false)
+                    }
+                }
+            }
+    }
+
+    private fun rotaPreferida(): RotaRede =
+        if (conexao.value?.mandatario?.rota.equals("Tailscale", ignoreCase = true)) {
+            RotaRede.TAILSCALE
+        } else {
+            RotaRede.LAN
+        }
+
+    fun marcarReconectando(ativo: Boolean) {
+        conexao.update { it?.copy(reconectando = ativo) }
+    }
+
+    /** Cancela espera do backoff e dispara uma nova tentativa de reconexão imediatamente. */
+    fun forcarReconexaoImediata(rota: RotaRede = rotaPreferida()) {
+        if (desconectadoManualmente) return
+        supervisaoAtiva = true
+        agendarReconexaoAutomatica(rota, imediata = true)
+    }
+
+    private fun agendarReconexaoAutomatica(rota: RotaRede, imediata: Boolean) {
+        if (desconectadoManualmente) return
+        if (imediata) {
+            jobReconexao?.cancel()
+        } else if (jobReconexao?.isActive == true) {
+            return
+        }
+        jobReconexao =
+            escopoRepo.launch {
+                backoffReconexao.reiniciar()
+                conexao.update { it?.copy(reconectando = true) }
+                if (!imediata) {
+                    delay(backoffReconexao.proximo())
+                }
+                while (isActive && !desconectadoManualmente) {
+                    val ok =
+                        seguroBool("reconexao_automatica") {
+                            conectar(rota, manterReconectandoSeFalhar = true)
+                        }
+                    if (ok) {
+                        backoffReconexao.reiniciar()
+                        return@launch
+                    }
+                    conexao.update { it?.copy(reconectando = true) }
+                    delay(backoffReconexao.proximo())
                 }
             }
     }
 
     fun encerrar() {
+        desconectadoManualmente = true
+        supervisaoAtiva = false
         synchronized(travaWorkspace) { ultimoPcMandatarioId = null }
         emResposta.value = null
-        fila.value = emptyList()
+        synchronized(travaFila) {
+            filaServidorPorConversa.clear()
+            filaOtimistaPorConversa.clear()
+            filaFalhaPorConversa.clear()
+            enviosEmVooIds.clear()
+            otimistaAguardandoMetaAteMs.clear()
+            canceladosLocais.clear()
+            fila.value = emptyList()
+        }
         limparTarefas()
         limparMesasETerminal()
         cancelarComandosMutantesPendentes("repositorio_encerrado")
-        pendentes.values.forEach { it.cancel() }
+        pendentes.values.forEach { it.complete(null) }
         pendentes.clear()
+        esperasGeracao.values.forEach { it.cancel() }
+        esperasGeracao.clear()
         helloPendente?.cancel()
         helloPendente = null
         jobCargaP0?.cancel()
+        jobReconexao?.cancel()
+        jobSupervisao?.cancel()
         jobEscuta?.cancel()
+        jobRaiz.cancel()
     }
 
     /** Conecta pela [rota], faz `companion_hello`, reconcilia `sinal_atencao` e atualiza conversas. */
-    suspend fun conectar(rota: RotaRede = RotaRede.LAN): Boolean {
-        val voltou = ponte.reconectar(rota)
-        if (!voltou) {
-            conexao.update { it?.copy(reconectando = false) }
-            return false
+    suspend fun conectar(
+        rota: RotaRede = RotaRede.LAN,
+        manterReconectandoSeFalhar: Boolean = false,
+    ): Boolean =
+        travaReconexao.withLock {
+            if (desconectadoManualmente) return@withLock false
+            val voltou =
+                try {
+                    ponte.reconectar(rota)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    registrarErro("reconexao_falhou", e.message ?: "falha ao reconectar transporte")
+                    false
+                }
+            if (!voltou) {
+                if (!manterReconectandoSeFalhar) {
+                    conexao.update { it?.copy(reconectando = false) }
+                }
+                return@withLock false
+            }
+            val ok = apresentarAoPc(manterReconectandoSeFalhar)
+            if (ok) supervisaoAtiva = true
+            ok
         }
-        return apresentarAoPc()
-    }
 
     /**
      * Com o transporte de pé: `companion_hello`, estado de rede (Workspaces, somente leitura, PCs,
      * tema) e, havendo Workspace ativo, `sinal_atencao` e conversas. Sem nenhum Workspace liberado
      * (ingresso direto recém-aceito) continua conectado, esperando o push `companion_estado_rede`.
      */
-    private suspend fun apresentarAoPc(): Boolean {
+    private suspend fun apresentarAoPc(manterReconectandoSeFalhar: Boolean = false): Boolean {
         assinadaId = null
         val esperaHello = CompletableDeferred<QuadroRpc.CompanionHelloResp>()
         helloPendente = esperaHello
-        enviar(
-            QuadroRpc.CompanionHello(
-                appVersao = appVersao,
-                deviceId = deviceId,
-                workspacesSolicitados = listOfNotNull(workspaceId.ifEmpty { null }),
-                ultimoCursorAtencao = _cursorAtencao.value,
+        val enviouHello =
+            enviar(
+                QuadroRpc.CompanionHello(
+                    appVersao = appVersao,
+                    deviceId = deviceId,
+                    workspacesSolicitados = listOfNotNull(workspaceId.ifEmpty { null }),
+                    ultimoCursorAtencao = _cursorAtencao.value,
+                )
             )
-        )
-        val respHello = withTimeoutOrNull(timeoutMs) { esperaHello.await() }
+        val respHello =
+            if (enviouHello) withTimeoutOrNull(timeoutMs) { esperaHello.await() } else null
         helloPendente = null
         if (respHello == null || !respHello.ok) {
-            _ultimoErroRpc.value =
-                ErroRpc("hello_falhou", respHello?.erro ?: "sem resposta ao companion_hello")
-            conexao.update { it?.copy(reconectando = false) }
+            registrarErro("hello_falhou", respHello?.erro ?: "sem resposta ao companion_hello")
+            if (!manterReconectandoSeFalhar) {
+                conexao.update { it?.copy(reconectando = false) }
+            }
             return false
         }
 
@@ -298,6 +464,9 @@ class RpcCompanionRepository(
                     ),
                 reconectando = false,
             )
+        limparErroSe {
+            it.codigo in setOf("sem_conexao", "timeout_rpc", "hello_falhou", "reconexao_falhou", "reconexao_automatica")
+        }
         if (semWorkspace) return true
 
         // Somente operações idempotentes após conectar/reconectar:
@@ -306,12 +475,12 @@ class RpcCompanionRepository(
         } else {
             enviar(QuadroRpc.SinalAtencaoAssinar(workspaceId, _cursorAtencao.value))
             atualizarConversas()
-            escopo.launch { seguro("mesas_listar_erro") { atualizarMesas() } }
+            escopoRepo.launch { seguro("mesas_listar_erro") { atualizarMesas() } }
         }
         _conversaAtiva.value?.let { ativa ->
             if (assinadaId != ativa) assinarConversa(ativa)
             // Reconexão: a tela já está aberta e não pede o plano de novo.
-            escopo.launch { atualizarPlano(ativa) }
+            escopoRepo.launch { atualizarPlano(ativa) }
         }
         return true
     }
@@ -334,7 +503,7 @@ class RpcCompanionRepository(
             pares
                 .filter { it.enderecos.isNotEmpty() }
                 .map { ParEstado(it.deviceId, it.nome, it.enderecos) }
-        if (guardar.isNotEmpty()) escopo.launch { ponte.registrarParesRede(guardar) }
+        if (guardar.isNotEmpty()) escopoRepo.launch { ponte.registrarParesRede(guardar) }
     }
 
     /**
@@ -401,7 +570,15 @@ class RpcCompanionRepository(
         synchronized(brutosPorConversa) { brutosPorConversa.clear() }
         zerarPaginacao()
         emResposta.value = null
-        fila.value = emptyList()
+        synchronized(travaFila) {
+            filaServidorPorConversa.clear()
+            filaOtimistaPorConversa.clear()
+            filaFalhaPorConversa.clear()
+            enviosEmVooIds.clear()
+            otimistaAguardandoMetaAteMs.clear()
+            canceladosLocais.clear()
+            fila.value = emptyList()
+        }
         plano.value = emptyList()
         limparTarefas()
         limparMesasETerminal()
@@ -411,6 +588,8 @@ class RpcCompanionRepository(
         pergunta.value = CartaoPergunta(0L, "", "", emptyList(), textoLivre = false)
         permissao.value = CartaoPermissao(0L, "", "", "", 0L)
         geracoesPorConversa.clear()
+        esperasGeracao.values.forEach { it.cancel() }
+        esperasGeracao.clear()
         diffsCache.clear()
         synchronized(pendenciasPorEventoId) {
             pendenciasPorEventoId.clear()
@@ -426,7 +605,7 @@ class RpcCompanionRepository(
         if (workspaceId.isEmpty()) return
         enviar(QuadroRpc.SinalAtencaoAssinar(workspaceId, _cursorAtencao.value))
         atualizarConversas()
-        escopo.launch { seguro("mesas_listar_erro") { atualizarMesas() } }
+        escopoRepo.launch { seguro("mesas_listar_erro") { atualizarMesas() } }
         atualizarCanaisSwarm()
     }
 
@@ -439,33 +618,40 @@ class RpcCompanionRepository(
 
     override suspend fun conectarNoPc(deviceId: String) {
         // Regra de ouro: NUNCA reenviar comandos mutantes pendentes ao reconectar.
-        cancelarComandosMutantesPendentes("troca_de_pc")
-        emResposta.value = null
-        fila.value = emptyList()
-        limparTarefas()
-        conexao.update { it?.copy(reconectando = true) }
-        val voltou =
-            try {
-                ponte.conectarNoPar(deviceId)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                false
+        emTrocaDePc = true
+        try {
+            cancelarComandosMutantesPendentes("troca_de_pc")
+            emResposta.value = null
+            limparFilaParaReconexao()
+            limparTarefas()
+            conexao.update { it?.copy(reconectando = true) }
+            val voltou =
+                try {
+                    ponte.conectarNoPar(deviceId)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    false
+                }
+            if (!voltou) {
+                registrarErro("trocar_pc_erro", "Não consegui conectar nesse computador agora.")
+                conexao.update { it?.copy(reconectando = false) }
+                return
             }
-        if (!voltou) {
-            _ultimoErroRpc.value =
-                ErroRpc("trocar_pc_erro", "Não consegui conectar nesse computador agora.")
-            conexao.update { it?.copy(reconectando = false) }
-            return
-        }
-        val conectou = seguroBool("trocar_pc_erro") { apresentarAoPc() }
-        val efetivo = conexao.value?.mandatario?.deviceId
-        if (conectou && efetivo != null && efetivo != deviceId) {
-            _ultimoErroRpc.value =
-                ErroRpc(
+            val conectou =
+                travaReconexao.withLock {
+                    seguroBool("trocar_pc_erro") { apresentarAoPc() }
+                }
+            if (conectou) supervisaoAtiva = true
+            val efetivo = conexao.value?.mandatario?.deviceId
+            if (conectou && efetivo != null && efetivo != deviceId) {
+                registrarErro(
                     "trocar_pc_erro",
                     "Esse computador não respondeu; segui conectado em ${conexao.value?.mandatario?.nome}.",
                 )
+            }
+        } finally {
+            emTrocaDePc = false
         }
     }
 
@@ -480,9 +666,9 @@ class RpcCompanionRepository(
         if (workspaceId.isEmpty()) return
         // O recarregamento pede resposta ao PC: não pode rodar dentro do laço que as recebe.
         if (trocou) {
-            escopo.launch { seguro("workspace_trocar_erro") { carregarWorkspaceAtivo() } }
+            escopoRepo.launch { seguro("workspace_trocar_erro") { carregarWorkspaceAtivo() } }
         } else if (q.somenteLeitura != leituraAntes || q.bancadasAutorizadas != autorizadosAntes) {
-            escopo.launch {
+            escopoRepo.launch {
                 seguro("conversa_listar_erro") { atualizarConversas() }
                 seguro("mesas_listar_erro") { atualizarMesas() }
             }
@@ -505,26 +691,91 @@ class RpcCompanionRepository(
         enviar(QuadroRpc.ConversaAssinar(workspaceId, conversaUuid, ultimoEvento = ultimoId))
     }
 
+    /** Reenvia `conversa_assinar` da conversa aberta mesmo se `assinadaId == conversa` para forçar snapshot `tudo`. */
+    suspend fun forcarReassinarConversaAtiva(): Boolean {
+        val ativa = assinadaId ?: _conversaAtiva.value ?: return true
+        if (workspaceId.isEmpty()) return true
+        _conversaAtiva.value = ativa
+        assinadaId = ativa
+        return enviar(QuadroRpc.ConversaAssinar(workspaceId, ativa, ultimoEvento = null))
+    }
+
+    override suspend fun sincronizarAoVoltarAoPrimeiroPlano() {
+        if (desconectadoManualmente) return
+        if (!ponte.conectado.value || !ponte.estaConectado() || conexao.value == null) {
+            forcarReconexaoImediata()
+            return
+        }
+        if (workspaceId.isEmpty()) {
+            val ok = conectar(rotaPreferida(), manterReconectandoSeFalhar = true)
+            if (!ok) agendarReconexaoAutomatica(rotaPreferida(), imediata = false)
+            return
+        }
+        val (conversasOk, mesasOk) =
+            coroutineScope {
+                val c = async { seguroBool("conversa_listar_erro") { carregarConversasComStatus() } }
+                val m = async { seguroBool("mesas_listar_erro") { atualizarMesasComStatus() } }
+                c.await() to m.await()
+            }
+        if ((!conversasOk && !mesasOk) || !ponte.estaConectado()) {
+            ponte.sinalizarDesconectado()
+            conexao.update { it?.copy(reconectando = true) }
+            forcarReconexaoImediata()
+            return
+        }
+        val ativa = assinadaId ?: _conversaAtiva.value
+        if (ativa != null) {
+            val enviou = forcarReassinarConversaAtiva()
+            if (!enviou) {
+                ponte.sinalizarDesconectado()
+                conexao.update { it?.copy(reconectando = true) }
+                forcarReconexaoImediata()
+                return
+            }
+            escopoRepo.launch { seguro("conversa_plano_erro") { atualizarPlano(ativa) } }
+        }
+        _gatilhoRefreshDocumento.update { it + 1L }
+    }
+
+    override suspend fun atualizarListasEmSegundoPlano() {
+        if (desconectadoManualmente || workspaceId.isEmpty()) return
+        if (!ponte.conectado.value || !ponte.estaConectado() || conexao.value?.reconectando == true) {
+            return
+        }
+        val (conversasOk, mesasOk) =
+            coroutineScope {
+                val c = async { seguroBool("conversa_listar_erro") { carregarConversasComStatus() } }
+                val m = async { seguroBool("mesas_listar_erro") { atualizarMesasComStatus() } }
+                c.await() to m.await()
+            }
+        if (!conversasOk && !mesasOk && !ponte.estaConectado()) {
+            ponte.sinalizarDesconectado()
+            conexao.update { it?.copy(reconectando = true) }
+            agendarReconexaoAutomatica(rotaPreferida(), imediata = false)
+        }
+    }
+
     suspend fun atualizarConversas(): List<ConversaResumo> {
         _carregandoConversas.value = true
         try {
-            return carregarConversas()
+            carregarConversasComStatus()
+            return conversas.value
         } finally {
             _carregandoConversas.value = false
         }
     }
 
-    private suspend fun carregarConversas(): List<ConversaResumo> {
+    private suspend fun carregarConversasComStatus(): Boolean {
         val reqId = gerarUuid()
         val resp =
             requisitar<QuadroRpc.ConversaListarResp>(
                 reqId,
                 QuadroRpc.ConversaListarReq(reqId, workspaceId),
                 mutante = false,
-            ) ?: return conversas.value
+            ) ?: return false
         if (!resp.ok) {
-            _ultimoErroRpc.value = ErroRpc("conversa_listar_erro", resp.erro ?: "falha ao listar")
-            return conversas.value
+            registrarErro("conversa_listar_erro", resp.erro ?: "falha ao listar")
+            return true
         }
         resp.conversas.forEach { geracoesPorConversa[it.conversaUuid] = it.mandatarioGeracao }
         // o agente aprendido no `foto`/`meta` sobrevive a uma lista que ainda não o traz
@@ -540,12 +791,11 @@ class RpcCompanionRepository(
         if (emR != null && lista.any { it.id == emR && !it.emAndamento } && !envioEmVoo) {
             emResposta.value = null
         }
-        // A ativa some da lista (ou ainda não existe): cai na primeira, ou em nenhuma se vazia.
-        val ativa = _conversaAtiva.value
-        if (ativa == null || lista.none { it.id == ativa }) {
+        // Nunca sobrescreve a conversa aberta ou assinada (ex.: aba ou histórico fora da lista de ativas).
+        if (_conversaAtiva.value == null && assinadaId == null) {
             _conversaAtiva.value = lista.firstOrNull()?.id
         }
-        return lista
+        return true
     }
 
     suspend fun atualizarPlano(conversaUuid: String) {
@@ -719,7 +969,7 @@ class RpcCompanionRepository(
             plano.value = emptyList()
             limparTarefas()
             alterados.value = emptyList()
-            fila.value = emptyList()
+            synchronized(travaFila) { publicarFila(conversa) }
         }
         seguro("conversa_abrir_erro") {
             if (assinadaId != conversa) assinarConversa(conversa)
@@ -745,9 +995,9 @@ class RpcCompanionRepository(
         erroAnteriores.value = false
     }
 
-    /** Aceita a conversa exibida ou uma assinatura que ainda pertence ao Workspace ativo. */
+    /** Prioriza a conversa realmente assinada; só recorre a `_conversaAtiva` se nada foi assinado. */
     private fun ehAtual(conversa: String): Boolean =
-        (_conversaAtiva.value ?: assinadaId) == conversa
+        if (assinadaId != null) assinadaId == conversa else _conversaAtiva.value == conversa
 
     override suspend fun carregarAnteriores(conversa: String) {
         if (conversa != _conversaAtiva.value || donoPaginacao != conversa) return
@@ -764,13 +1014,12 @@ class RpcCompanionRepository(
                     mutante = false,
                 )
             if (resp == null) {
-                _ultimoErroRpc.value = ErroRpc("conversa_historico_erro", "sem resposta ao carregar anteriores")
+                registrarErro("conversa_historico_erro", "sem resposta ao carregar anteriores")
                 erroAnteriores.value = true
                 return
             }
             if (!resp.ok) {
-                _ultimoErroRpc.value =
-                    ErroRpc("conversa_historico_erro", resp.erro ?: "falha ao carregar anteriores")
+                registrarErro("conversa_historico_erro", resp.erro ?: "falha ao carregar anteriores")
                 erroAnteriores.value = true
                 return
             }
@@ -818,7 +1067,7 @@ class RpcCompanionRepository(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            _ultimoErroRpc.value = ErroRpc(codigo, e.message ?: "falha de transporte")
+            registrarErro(codigo, e.message ?: "falha de transporte")
         }
     }
 
@@ -828,7 +1077,7 @@ class RpcCompanionRepository(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            _ultimoErroRpc.value = ErroRpc(codigo, e.message ?: "falha de transporte")
+            registrarErro(codigo, e.message ?: "falha de transporte")
             false
         }
 
@@ -840,7 +1089,7 @@ class RpcCompanionRepository(
         // Regra de ouro: NUNCA reenviar comandos mutantes pendentes ao reconectar.
         cancelarComandosMutantesPendentes("reconexao_em_curso")
         emResposta.value = null
-        fila.value = emptyList()
+        limparFilaParaReconexao()
         limparTarefas()
         limparMesasETerminal()
         val atual = conexao.value
@@ -931,18 +1180,28 @@ class RpcCompanionRepository(
     }
 
     override suspend fun enviarMensagem(conversa: String, texto: String) {
-        if (somenteLeitura.value || texto.isBlank()) return
+        val textoLimpo = texto.trim()
+        if (textoLimpo.isEmpty()) return
+        if (somenteLeitura.value) {
+            registrarErro("somente_leitura", "Este celular está em somente leitura.")
+            return
+        }
         val reqId = gerarUuid()
         // Feedback otimista: o card "pensando…" e o botão Parar aparecem já, antes da resposta.
         // Um `fim`/`trabalhando=false` que chegue antes do `ok` limpa o estado (e o `ok` não o
-        // reativa); falha no comando reverte.
+        // reativa); falha no comando reverte o estado "pensando" mas preserva a mensagem na fila.
         val geracao = ++geracaoEnvio
+        val idLocal = -geracao
         val jaEstavaRespondendo = emResposta.value == conversa
         emResposta.value = conversa
         if (jaEstavaRespondendo) {
             // já em turno: a mensagem entra na fila; aparece na hora, sem "sumir" durante o RPC
-            val otimista = ItemFila(id = -geracao, texto = texto.trim(), pendente = true)
-            fila.update { it + otimista }
+            val otimista = ItemFila(id = idLocal, texto = textoLimpo, pendente = true)
+            enviosEmVooIds.add(idLocal)
+            synchronized(travaFila) {
+                filaOtimistaPorConversa.getOrPut(conversa) { mutableListOf() }.add(otimista)
+                publicarFila(conversa)
+            }
         }
         envioEmVoo = true
         val resp =
@@ -950,24 +1209,132 @@ class RpcCompanionRepository(
                 enviarComandoMutante(
                     requestUuid = reqId,
                     conversaUuid = conversa,
-                    acao = AcaoConversaWire.Enviar(texto = texto.trim()),
+                    acao = AcaoConversaWire.Enviar(texto = textoLimpo),
                 )
+            } catch (t: Throwable) {
+                enviosEmVooIds.remove(idLocal)
+                throw t
             } finally {
                 if (geracao == geracaoEnvio) envioEmVoo = false
             }
         if (resp == null || !resp.ok) {
-            fila.update { l -> l.filterNot { it.id == -geracao } }
+            enviosEmVooIds.remove(idLocal)
+            otimistaAguardandoMetaAteMs.remove(idLocal)
+            val foiCancelado = canceladosLocais.remove(idLocal)
+            val motivo =
+                if (resp != null) motivoFalhaEnvio(resp.codigo, resp.erro)
+                else _ultimoErroRpc.value?.mensagem ?: "Não foi possível enviar ao PC."
+            synchronized(travaFila) {
+                filaOtimistaPorConversa[conversa]?.removeAll { it.id == idLocal }
+                if (!foiCancelado) {
+                    val falhos = filaFalhaPorConversa.getOrPut(conversa) { mutableListOf() }
+                    falhos.removeAll { it.id == idLocal }
+                    falhos.add(
+                        ItemFila(
+                            id = idLocal,
+                            texto = textoLimpo,
+                            pendente = false,
+                            falhou = true,
+                            erro = motivo,
+                        )
+                    )
+                }
+                publicarFila(conversa)
+            }
             // se o agente já respondia, falhar o enfileiramento não parou o turno em curso
             if (!jaEstavaRespondendo && geracao == geracaoEnvio && emResposta.value == conversa) {
                 emResposta.value = null
             }
+        } else {
+            canceladosLocais.remove(idLocal)
+            var agendarExpiracao = false
+            synchronized(travaFila) {
+                if (jaEstavaRespondendo) {
+                    // Transição atômica de "em voo" para "prazo de graça aguardando meta novo":
+                    // impede que `ok=true` antes do `meta()` novo (ou um `meta` stale com fila=[])
+                    // apague o item otimista antes da confirmação real da fila pelo servidor.
+                    if (filaOtimistaPorConversa[conversa]?.any { it.id == idLocal } == true) {
+                        otimistaAguardandoMetaAteMs[idLocal] = relogioMs() + prazoGracaOtimistaMs
+                    }
+                    enviosEmVooIds.remove(idLocal)
+                    reconciliarOtimistasComServidor(conversa)
+                    agendarExpiracao = otimistaAguardandoMetaAteMs.containsKey(idLocal)
+                    publicarFila(conversa)
+                } else {
+                    enviosEmVooIds.remove(idLocal)
+                }
+            }
+            if (agendarExpiracao) {
+                escopoRepo.launch {
+                    delay(prazoGracaOtimistaMs)
+                    expirarOtimistaAposPrazo(conversa, idLocal)
+                }
+            }
         }
     }
 
+    private fun expirarOtimistaAposPrazo(conversa: String, idLocal: Long) {
+        synchronized(travaFila) {
+            val prazo = otimistaAguardandoMetaAteMs[idLocal] ?: return
+            if (relogioMs() < prazo) return
+            otimistaAguardandoMetaAteMs.remove(idLocal)
+            val otimistas = filaOtimistaPorConversa[conversa] ?: return
+            if (otimistas.removeAll { it.id == idLocal }) {
+                if (otimistas.isEmpty()) filaOtimistaPorConversa.remove(conversa)
+                publicarFila(conversa)
+            }
+        }
+    }
+
+    /** Se a mensagem virou turno imediato no servidor (evento `usuario`), limpa o otimista sem esperar o prazo. */
+    private fun reconciliarOtimistaPorEventoUsuario(conversa: String, textoEvento: String) {
+        val chave = textoEvento.trim()
+        if (chave.isEmpty()) return
+        synchronized(travaFila) {
+            val otimistas = filaOtimistaPorConversa[conversa] ?: return
+            val idx = otimistas.indexOfFirst { it.id !in enviosEmVooIds && it.texto.trim() == chave }
+            if (idx >= 0) {
+                val removido = otimistas.removeAt(idx)
+                otimistaAguardandoMetaAteMs.remove(removido.id)
+                if (otimistas.isEmpty()) filaOtimistaPorConversa.remove(conversa)
+                publicarFila(conversa)
+            }
+        }
+    }
+
+    override suspend fun reenviarItemFalho(conversa: String, id: Long) {
+        val item =
+            synchronized(travaFila) {
+                val falhos = filaFalhaPorConversa[conversa] ?: return@synchronized null
+                val encontrado = falhos.firstOrNull { it.id == id && it.falhou } ?: return@synchronized null
+                falhos.removeAll { it.id == id }
+                publicarFila(conversa)
+                encontrado
+            } ?: return
+        enviarMensagem(conversa, item.texto)
+    }
+
     override suspend fun tirarDaFila(conversa: String, id: Long) {
-        if (id <= 0L) return // otimista: ainda sem id real do servidor
-        val item = fila.value.firstOrNull { it.id == id }
-        fila.update { l -> l.filterNot { it.id == id } }
+        if (id <= 0L) {
+            // Item local (otimista em voo ou que falhou): remove imediatamente sem ir ao PC.
+            canceladosLocais.add(id)
+            enviosEmVooIds.remove(id)
+            otimistaAguardandoMetaAteMs.remove(id)
+            synchronized(travaFila) {
+                filaOtimistaPorConversa[conversa]?.removeAll { it.id == id }
+                filaFalhaPorConversa[conversa]?.removeAll { it.id == id }
+                publicarFila(conversa)
+            }
+            return
+        }
+        val item =
+            synchronized(travaFila) {
+                val atual = filaServidorPorConversa[conversa].orEmpty()
+                val encontrado = atual.firstOrNull { it.id == id }
+                filaServidorPorConversa[conversa] = atual.filterNot { it.id == id }
+                publicarFila(conversa)
+                encontrado
+            }
         val resp =
             enviarComandoMutante(
                 requestUuid = gerarUuid(),
@@ -975,11 +1342,113 @@ class RpcCompanionRepository(
                 acao = AcaoConversaWire.TirarDaFila(id),
             )
         if ((resp == null || !resp.ok) && item != null && ehAtual(conversa)) {
-            fila.update { l -> if (l.any { it.id == id }) l else (l + item).sortedBy { it.id } }
+            synchronized(travaFila) {
+                val atual = filaServidorPorConversa[conversa].orEmpty()
+                if (atual.none { it.id == id }) {
+                    filaServidorPorConversa[conversa] = (atual + item).sortedBy { it.id }
+                    publicarFila(conversa)
+                }
+            }
         }
     }
 
-    /** `fila` na raiz (`tudo`) ou em `meta`; ausente = não mexe. Ignora ocultos/retorno/sem id. */
+    private fun limparFilaParaReconexao() {
+        synchronized(travaFila) {
+            filaServidorPorConversa.clear()
+            filaOtimistaPorConversa.clear()
+            enviosEmVooIds.clear()
+            otimistaAguardandoMetaAteMs.clear()
+            val ativa = assinadaId ?: _conversaAtiva.value
+            if (ativa != null) publicarFila(ativa) else fila.value = emptyList()
+        }
+    }
+
+    /** Deve ser chamado com [travaFila] adquirido. */
+    private fun reconciliarOtimistasComServidor(conversa: String) {
+        val otimistas = filaOtimistaPorConversa[conversa] ?: return
+        if (otimistas.isEmpty()) return
+        val servidor = filaServidorPorConversa[conversa].orEmpty()
+        val disponiveis = HashMap<String, Int>()
+        servidor.forEach { item ->
+            val chave = item.texto.trim()
+            disponiveis[chave] = (disponiveis[chave] ?: 0) + 1
+        }
+        val agoraMs = relogioMs()
+        val iter = otimistas.iterator()
+        while (iter.hasNext()) {
+            val ot = iter.next()
+            val chave = ot.texto.trim()
+            val qtd = disponiveis[chave] ?: 0
+            if (qtd > 0) {
+                disponiveis[chave] = qtd - 1
+                otimistaAguardandoMetaAteMs.remove(ot.id)
+                iter.remove()
+            } else {
+                val emVoo = ot.id in enviosEmVooIds
+                val prazo = otimistaAguardandoMetaAteMs[ot.id]
+                val dentroDaGraca = prazo != null && agoraMs < prazo
+                if (!emVoo && !dentroDaGraca) {
+                    // Prazo de graça encerrado sem item na fila do servidor (ex.: virou turno imediato).
+                    otimistaAguardandoMetaAteMs.remove(ot.id)
+                    iter.remove()
+                }
+            }
+        }
+        if (otimistas.isEmpty()) filaOtimistaPorConversa.remove(conversa)
+    }
+
+    /** Deve ser chamado com [travaFila] adquirido. */
+    private fun publicarFila(conversa: String) {
+        if (!ehAtual(conversa)) return
+        val servidor = filaServidorPorConversa[conversa].orEmpty()
+        val otimistas = filaOtimistaPorConversa[conversa].orEmpty()
+        val falhos = filaFalhaPorConversa[conversa].orEmpty()
+        val disponiveis = HashMap<String, Int>()
+        servidor.forEach { item ->
+            val chave = item.texto.trim()
+            disponiveis[chave] = (disponiveis[chave] ?: 0) + 1
+        }
+        val otimistasVisiveis =
+            otimistas.filter { ot ->
+                val chave = ot.texto.trim()
+                val qtd = disponiveis[chave] ?: 0
+                if (qtd > 0) {
+                    disponiveis[chave] = qtd - 1
+                    false
+                } else {
+                    true
+                }
+            }
+        fila.value = servidor + otimistasVisiveis + falhos
+    }
+
+    private fun motivoFalhaEnvio(codigo: String?, erro: String?): String =
+        when (codigo) {
+            CODIGO_NAO_EH_MANDATARIO -> erro?.takeIf { it.isNotBlank() } ?: "Outro PC assumiu a conversa."
+            CODIGO_GERACAO_DIVERGENTE -> "A conversa mudou no PC. Toque em Reenviar."
+            "somente_leitura" -> "Este celular está em somente leitura."
+            else -> erro?.takeIf { it.isNotBlank() } ?: "O PC recusou o envio."
+        }
+
+    private fun rotuloAnexoFila(obj: JSONObject): String {
+        val anexos = obj.optJSONArray("anexos")
+        if (anexos != null && anexos.length() > 0) {
+            val nomes =
+                (0 until anexos.length()).mapNotNull { i ->
+                    anexos.optJSONObject(i)?.optString("nome", "")?.trim()?.takeIf { it.isNotEmpty() }
+                }
+            if (nomes.isNotEmpty()) return "📎 ${nomes.joinToString(", ")}"
+        }
+        val refs = obj.optJSONArray("referencias")
+        if (refs != null && refs.length() > 0) return "(referência)"
+        return "(anexo)"
+    }
+
+    /**
+     * `fila` na raiz (`tudo`) ou em `meta`; ausente = não mexe. Faz MERGE preservando itens
+     * otimistas ainda em voo (`pendente`) e itens que falharam (`falhou`), além de aceitar itens
+     * que contenham apenas anexos ou referências.
+     */
     private fun atualizarFila(conversa: String, obj: JSONObject) {
         if (!ehAtual(conversa)) return
         val arr =
@@ -991,12 +1460,26 @@ class RpcCompanionRepository(
         for (i in 0 until arr.length()) {
             val f = arr.optJSONObject(i) ?: continue
             val id = f.optLong("id", 0L)
-            val texto = f.optString("texto", "")
+            val textoBruto = f.optString("texto", "")
             val retorno = if (f.isNull("retorno")) "" else f.optString("retorno", "")
-            if (f.optBoolean("oculto", false) || retorno.isNotEmpty() || id <= 0L || texto.isBlank()) continue
+            if (f.optBoolean("oculto", false) || retorno.isNotEmpty() || id <= 0L) continue
+            val temAnexoOuRef =
+                (f.optJSONArray("anexos")?.length() ?: 0) > 0 ||
+                    (f.optJSONArray("anexos_uuids")?.length() ?: 0) > 0 ||
+                    (f.optJSONArray("referencias")?.length() ?: 0) > 0
+            val texto =
+                when {
+                    textoBruto.isNotBlank() -> textoBruto
+                    temAnexoOuRef -> rotuloAnexoFila(f)
+                    else -> continue
+                }
             itens.add(ItemFila(id, texto))
         }
-        fila.value = itens
+        synchronized(travaFila) {
+            filaServidorPorConversa[conversa] = itens
+            reconciliarOtimistasComServidor(conversa)
+            publicarFila(conversa)
+        }
     }
 
     override suspend fun pararTurno(conversa: String) {
@@ -1073,7 +1556,7 @@ class RpcCompanionRepository(
         if (anterior != null && !anterior.cancelada && anterior.progresso < 1f) return
         transferencia.value = TransferenciaP0(caminho, 0f)
         val tarefa =
-            escopo.launch {
+            escopoRepo.launch {
                 try {
                     val aoProgredir: (Float) -> Unit = { progresso ->
                         transferencia.update { atual ->
@@ -1197,8 +1680,12 @@ class RpcCompanionRepository(
     }
 
     override suspend fun atualizarMesas() {
+        atualizarMesasComStatus()
+    }
+
+    private suspend fun atualizarMesasComStatus(): Boolean {
         val ws = workspaceId
-        if (ws.isEmpty()) return
+        if (ws.isEmpty()) return true
         if (!capacidades.value.suportaMesas()) {
             val abas = conversas.value.filter { it.aoVivo }.map {
                 AbaMesa("conversa", it.titulo, conversaUuid = it.id, agente = it.agente,
@@ -1206,11 +1693,11 @@ class RpcCompanionRepository(
             }
             val geral = MesaResumo("geral", "Geral", aberta = true, ativa = true, abas = abas)
             synchronized(travaWorkspace) {
-                if (workspaceId != ws) return
+                if (workspaceId != ws) return true
                 _mesas.value = listOf(abasLocais["geral"].orEmpty().fold(geral, MesaResumo::abrirAba))
                 _mesaAtiva.value = "geral"
             }
-            return
+            return true
         }
         val reqId = gerarUuid()
         val resp =
@@ -1218,15 +1705,15 @@ class RpcCompanionRepository(
                 reqId,
                 QuadroRpc.CompanionMesasListarReq(reqId, ws),
                 mutante = false,
-            ) ?: return
+            ) ?: return false
         if (!resp.ok) {
-            _ultimoErroRpc.value = ErroRpc("mesas_listar_erro", resp.erro ?: "falha ao listar bancadas")
-            return
+            registrarErro("mesas_listar_erro", resp.erro ?: "falha ao listar bancadas")
+            return true
         }
-        if (workspaceId != ws) return
+        if (workspaceId != ws) return true
         val lista = resp.mesas.filterNot { it.arquivada }.map { it.paraModelo() }
         synchronized(travaWorkspace) {
-            if (workspaceId != ws) return
+            if (workspaceId != ws) return true
             _mesas.value = lista.map { mesa ->
                 val locais = abasLocais[mesa.chave].orEmpty().filter { mesa.abrirAba(it) != mesa }
                 abasLocais[mesa.chave] = locais
@@ -1241,6 +1728,7 @@ class RpcCompanionRepository(
                     ?: lista.firstOrNull()
             _mesaAtiva.value = escolhida?.chave
         }
+        return true
     }
 
     override suspend fun selecionarMesa(mesaChave: String) {
@@ -1251,7 +1739,7 @@ class RpcCompanionRepository(
             _terminais.value = emptyList()
         }
         if (!capacidades.value.suportaMesas()) return
-        escopo.launch { seguro("terminal_listar_erro") { atualizarTerminais(mesaChave) } }
+        escopoRepo.launch { seguro("terminal_listar_erro") { atualizarTerminais(mesaChave) } }
     }
 
     override suspend fun carregarDocumento(codigo: String) {
@@ -1275,7 +1763,7 @@ class RpcCompanionRepository(
                     val antigos = cache.keys.filterNot { it in abertos }.dropLast(7)
                     documentos.value = cache - antigos.toSet() + (chave to resp.paraModelo())
                 } else {
-                    _ultimoErroRpc.value = ErroRpc("documento_ler_erro", resp.erro ?: "falha ao carregar documento")
+                    registrarErro("documento_ler_erro", resp.erro ?: "falha ao carregar documento")
                 }
             }
         } finally {
@@ -1295,8 +1783,7 @@ class RpcCompanionRepository(
             ) ?: return
         if (workspaceId != ws) return
         if (!resp.ok) {
-            _ultimoErroRpc.value =
-                ErroRpc("terminal_listar_erro", resp.erro ?: "falha ao listar terminais")
+            registrarErro("terminal_listar_erro", resp.erro ?: "falha ao listar terminais")
             return
         }
         val lista = resp.terminais.map { it.paraModelo() }
@@ -1318,8 +1805,7 @@ class RpcCompanionRepository(
                 mutante = true,
             ) ?: return
         if (!resp.ok) {
-            _ultimoErroRpc.value =
-                ErroRpc("terminal_abrir_erro", resp.erro ?: "falha ao abrir terminal")
+            registrarErro("terminal_abrir_erro", resp.erro ?: "falha ao abrir terminal")
             return
         }
         if (ws != workspaceId) return
@@ -1372,8 +1858,7 @@ class RpcCompanionRepository(
                 mutante = true,
             ) ?: return
         if (!resp.ok) {
-            _ultimoErroRpc.value =
-                ErroRpc("terminal_escrever_erro", resp.erro ?: "falha ao escrever no terminal")
+            registrarErro("terminal_escrever_erro", resp.erro ?: "falha ao escrever no terminal")
         }
     }
 
@@ -1395,8 +1880,7 @@ class RpcCompanionRepository(
                 mutante = true,
             ) ?: return
         if (!resp.ok) {
-            _ultimoErroRpc.value =
-                ErroRpc("terminal_fechar_erro", resp.erro ?: "falha ao fechar terminal")
+            registrarErro("terminal_fechar_erro", resp.erro ?: "falha ao fechar terminal")
             return
         }
         if (ws != workspaceId) return
@@ -1434,35 +1918,106 @@ class RpcCompanionRepository(
 
     // ---------- Internos de protocolo ----------
 
+    private suspend fun executarComandoMutanteUmaVez(
+        requestUuid: String,
+        conversaUuid: String,
+        geracaoEsperada: Long,
+        acao: AcaoConversaWire,
+        assinaturaPermissaoV2: AssinaturaPermissaoV2Wire? = null,
+    ): QuadroRpc.ConversaCmdResp? {
+        val quadro =
+            QuadroRpc.ConversaCmd(
+                requestUuid = requestUuid,
+                workspaceId = workspaceId,
+                conversaUuid = conversaUuid,
+                geracaoEsperada = geracaoEsperada,
+                acao = acao,
+                assinaturaPermissaoV2 = assinaturaPermissaoV2,
+            )
+        return requisitar(requestUuid, quadro, mutante = true)
+    }
+
     private suspend fun enviarComandoMutante(
         requestUuid: String,
         conversaUuid: String,
         acao: AcaoConversaWire,
         assinaturaPermissaoV2: AssinaturaPermissaoV2Wire? = null,
     ): QuadroRpc.ConversaCmdResp? {
-        if (somenteLeitura.value) return null
-        val geracao = geracoesPorConversa[conversaUuid] ?: 0L
-        val quadro =
-            QuadroRpc.ConversaCmd(
+        if (somenteLeitura.value) {
+            registrarErro("somente_leitura", "Este celular está em somente leitura.")
+            return null
+        }
+        val geracaoEnviada = geracoesPorConversa[conversaUuid] ?: 0L
+        val resp =
+            executarComandoMutanteUmaVez(
                 requestUuid = requestUuid,
-                workspaceId = workspaceId,
                 conversaUuid = conversaUuid,
-                geracaoEsperada = geracao,
+                geracaoEsperada = geracaoEnviada,
                 acao = acao,
                 assinaturaPermissaoV2 = assinaturaPermissaoV2,
-            )
-        val resp = requisitar<QuadroRpc.ConversaCmdResp>(requestUuid, quadro, mutante = true)
-            ?: return null
-        if (!resp.ok) {
-            val codigo = resp.codigo ?: "erro_rpc"
-            val mensagem = resp.erro ?: "comando remoto recusado"
-            if (codigo == CODIGO_NAO_EH_MANDATARIO || codigo == CODIGO_GERACAO_DIVERGENTE) {
-                tratarRedirecionamentoMandatario(conversaUuid, resp)
-            } else {
-                _ultimoErroRpc.value = ErroRpc(codigo, mensagem, redirecionado = false)
+            ) ?: return null
+        if (resp.ok) return resp
+
+        val codigo = resp.codigo ?: "erro_rpc"
+        val mensagem = resp.erro ?: "comando remoto recusado"
+        if (codigo == CODIGO_GERACAO_DIVERGENTE) {
+            val novaGeracao = resolverGeracaoDivergente(conversaUuid, geracaoEnviada, resp)
+            if (novaGeracao != null && novaGeracao != geracaoEnviada) {
+                val retryResp =
+                    executarComandoMutanteUmaVez(
+                        requestUuid = gerarUuid(),
+                        conversaUuid = conversaUuid,
+                        geracaoEsperada = novaGeracao,
+                        acao = acao,
+                        assinaturaPermissaoV2 = assinaturaPermissaoV2,
+                    )
+                if (retryResp != null && retryResp.ok) {
+                    limparErroSe { it.codigo == CODIGO_GERACAO_DIVERGENTE }
+                    return retryResp
+                }
+                if (retryResp != null) {
+                    val retryCodigo = retryResp.codigo ?: "erro_rpc"
+                    val retryMsg = retryResp.erro ?: "comando remoto recusado"
+                    if (retryCodigo == CODIGO_NAO_EH_MANDATARIO || retryCodigo == CODIGO_GERACAO_DIVERGENTE) {
+                        tratarRedirecionamentoMandatario(conversaUuid, retryResp)
+                    } else {
+                        registrarErro(retryCodigo, retryMsg, redirecionado = false)
+                    }
+                }
+                return retryResp
             }
+            return resp
+        }
+
+        if (codigo == CODIGO_NAO_EH_MANDATARIO) {
+            tratarRedirecionamentoMandatario(conversaUuid, resp)
+        } else {
+            registrarErro(codigo, mensagem, redirecionado = false)
         }
         return resp
+    }
+
+    /**
+     * Quando o servidor devolve `geracao_divergente`, obtém a nova geração via campo inline
+     * (`nova_geracao`), via `atualizarConversas()` ou, se a conversa não estiver na lista de ativas
+     * (compatibilidade com Desktop v0.9.2-rc.2), aguardando brevemente o snapshot `tudo` da re-assinatura.
+     */
+    private suspend fun resolverGeracaoDivergente(
+        conversaUuid: String,
+        geracaoAnterior: Long,
+        resp: QuadroRpc.ConversaCmdResp,
+    ): Long? {
+        val espera = CompletableDeferred<Long>()
+        esperasGeracao[conversaUuid] = espera
+        try {
+            tratarRedirecionamentoMandatario(conversaUuid, resp)
+            val atual = geracoesPorConversa[conversaUuid]
+            if (atual != null && atual != geracaoAnterior) return atual
+            val recebida = withTimeoutOrNull(ESPERA_NOVA_GERACAO_MS) { espera.await() }
+            return recebida ?: geracoesPorConversa[conversaUuid]
+        } finally {
+            esperasGeracao.remove(conversaUuid, espera)
+        }
     }
 
     private suspend fun tratarRedirecionamentoMandatario(
@@ -1470,12 +2025,11 @@ class RpcCompanionRepository(
         resp: QuadroRpc.ConversaCmdResp,
     ) {
         val codigo = resp.codigo ?: CODIGO_NAO_EH_MANDATARIO
-        _ultimoErroRpc.value =
-            ErroRpc(
-                codigo = codigo,
-                mensagem = resp.erro ?: "mandatário ou geração da conversa mudou",
-                redirecionado = true,
-            )
+        registrarErro(
+            codigo = codigo,
+            mensagem = resp.erro ?: "mandatário ou geração da conversa mudou",
+            redirecionado = true,
+        )
         resp.novaGeracao?.let { geracoesPorConversa[conversaUuid] = it }
         resp.novoMandatarioDeviceId?.let { novoDev ->
             conversas.update { lista ->
@@ -1488,7 +2042,11 @@ class RpcCompanionRepository(
             }
         }
         // Reconcilia catálogo quando o servidor não trouxe os metadados inline e re-assina (idempotente).
-        if (resp.novaGeracao == null || resp.novoMandatarioDeviceId == null) {
+        val precisaListar =
+            (codigo == CODIGO_GERACAO_DIVERGENTE && resp.novaGeracao == null) ||
+                (codigo == CODIGO_NAO_EH_MANDATARIO &&
+                    (resp.novaGeracao == null || resp.novoMandatarioDeviceId == null))
+        if (precisaListar) {
             atualizarConversas()
         }
         enviar(QuadroRpc.ConversaAssinar(workspaceId, conversaUuid, ultimoEvento = null))
@@ -1499,15 +2057,29 @@ class RpcCompanionRepository(
         quadro: QuadroRpc,
         mutante: Boolean,
     ): T? {
-        val deferred = CompletableDeferred<QuadroRpc>()
+        if (!ponte.conectado.value || !ponte.estaConectado()) {
+            registrarErro("sem_conexao", "Sem conexão com o PC — reconectando…")
+            if (supervisaoAtiva && !desconectadoManualmente) {
+                agendarReconexaoAutomatica(rotaPreferida(), imediata = false)
+            }
+            return null
+        }
+        val deferred = CompletableDeferred<QuadroRpc?>()
         pendentes[requestUuid] = deferred
         if (mutante) pendentesMutantes.add(requestUuid)
         try {
-            enviar(quadro)
+            if (!enviar(quadro)) {
+                registrarErro("sem_conexao", "Sem conexão com o PC — reconectando…")
+                if (supervisaoAtiva && !desconectadoManualmente) {
+                    agendarReconexaoAutomatica(rotaPreferida(), imediata = false)
+                }
+                return null
+            }
             val resposta = withTimeoutOrNull(timeoutMs) { deferred.await() }
+            if (resposta == null && deferred.isActive && mutante) {
+                registrarErro("timeout_rpc", "O PC demorou demais para responder.")
+            }
             return resposta as? T
-        } catch (_: CancellationException) {
-            return null
         } finally {
             pendentes.remove(requestUuid, deferred)
             if (mutante) pendentesMutantes.remove(requestUuid)
@@ -1517,14 +2089,16 @@ class RpcCompanionRepository(
     private fun cancelarComandosMutantesPendentes(motivo: String) {
         val ids = pendentesMutantes.toList()
         pendentesMutantes.clear()
+        if (ids.isNotEmpty() && motivo == "conexao_perdida") {
+            registrarErro("sem_conexao", "Sem conexão com o PC — reconectando…")
+        }
         ids.forEach { id ->
-            pendentes.remove(id)?.cancel(CancellationException(motivo))
+            pendentes.remove(id)?.complete(null)
         }
     }
 
-    private suspend fun enviar(quadro: QuadroRpc) {
+    private suspend fun enviar(quadro: QuadroRpc): Boolean =
         ponte.enviarQuadro(CodecQuadrosRpc.serializar(quadro))
-    }
 
     private suspend fun processarQuadroRecebido(quadro: QuadroRpc) {
         when (quadro) {
@@ -1562,6 +2136,7 @@ class RpcCompanionRepository(
                 pendentes.remove(quadro.requestUuid)?.complete(quadro)
             is QuadroRpc.ConversaStreaming -> processarStreaming(quadro)
             is QuadroRpc.SinalAtencao -> processarSinalAtencao(quadro)
+            is QuadroRpc.ErroControle -> registrarErro(quadro.codigo, quadro.mensagem)
             else -> {}
         }
     }
@@ -1569,8 +2144,13 @@ class RpcCompanionRepository(
     private suspend fun processarStreaming(quadro: QuadroRpc.ConversaStreaming) {
         val conversa = quadro.conversaUuid
         val workspaceParaReassinar = synchronized(travaWorkspace) {
-            if (quadro.workspaceId != workspaceId || !ehAtual(conversa)) return
-            geracoesPorConversa[conversa] = quadro.mandatarioGeracao
+            if (quadro.workspaceId != workspaceId) return
+            // Atualiza geração mesmo antes de checar ehAtual caso haja auto-retry aguardando.
+            val geracaoAnterior = geracoesPorConversa.put(conversa, quadro.mandatarioGeracao)
+            if (quadro.op == OpStreaming.TUDO || geracaoAnterior != quadro.mandatarioGeracao) {
+                esperasGeracao[conversa]?.complete(quadro.mandatarioGeracao)
+            }
+            if (!ehAtual(conversa)) return
             when (quadro.op) {
                 OpStreaming.ATRASOU -> return@synchronized workspaceId
                 OpStreaming.TUDO -> aplicarSnapshot(conversa, quadro.eventoJson)
@@ -1680,6 +2260,9 @@ class RpcCompanionRepository(
                 // o fio local é só uma janela: o `seq` real entra direto, sem exigir 0..i-1
                 synchronized(brutosPorConversa) {
                     brutosPorConversa.getOrPut(conversa) { TreeMap() }[i] = ProjecaoConversa.compactar(novo)
+                }
+                if (novo.optString("tipo", "") == "usuario") {
+                    reconciliarOtimistaPorEventoUsuario(conversa, novo.optString("texto", ""))
                 }
                 reprojetar(conversa)
             }
@@ -1942,6 +2525,8 @@ class RpcCompanionRepository(
 
     companion object {
         const val LIMITE_PAGINA = 15
+        private const val ESPERA_NOVA_GERACAO_MS = 2_000L
+        private const val PRAZO_GRACA_OTIMISTA_MS = 3_000L
         private val ESTADOS_FINAIS = setOf("pronta", "falhou", "parada", "interrompida", "cancelada")
         const val CODIGO_NAO_EH_MANDATARIO = "nao_eh_mandatario"
         const val CODIGO_GERACAO_DIVERGENTE = "geracao_divergente"

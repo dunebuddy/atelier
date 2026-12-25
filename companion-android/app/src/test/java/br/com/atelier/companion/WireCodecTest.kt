@@ -351,10 +351,11 @@ class WireCodecTest {
             return true
         }
 
-        override suspend fun enviarQuadro(json: String) {
+        override suspend fun enviarQuadro(json: String): Boolean {
             val q = CodecQuadrosRpc.desserializar(json)
             enviadas.add(q)
             manipuladorEnvio?.invoke(q, this)
+            return true
         }
 
         override fun quadrosRecebidos(): Flow<String> = recebidas

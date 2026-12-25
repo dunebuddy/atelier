@@ -195,6 +195,12 @@ class PreviewCompanionRepository(
         fila.update { l -> l.filterNot { it.id == id } }
     }
 
+    override suspend fun reenviarItemFalho(conversa: String, id: Long) {
+        val item = fila.value.firstOrNull { it.id == id && it.falhou } ?: return
+        fila.update { l -> l.filterNot { it.id == id } }
+        enviarMensagem(conversa, item.texto)
+    }
+
     override suspend fun pararTurno(conversa: String) {
         if (emResposta.value != conversa || capacidades(conversa)?.parar != true) return
         turno++

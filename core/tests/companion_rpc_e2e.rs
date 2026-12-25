@@ -2784,18 +2784,25 @@ fn pagina_len_15(r: &Value) -> usize {
     ev.len()
 }
 
+fn instalar_agente_falso_claude() {
+    static INSTALADO: std::sync::Once = std::sync::Once::new();
+    INSTALADO.call_once(|| {
+        let casa = home_global();
+        let falso = apoio::exemplo("agente_falso");
+        let sufixo = std::env::consts::EXE_SUFFIX;
+        for destino in [
+            casa.join(format!("bin/claude{sufixo}")),
+            casa.join(format!("acp/claude/claude-agent-acp{sufixo}")),
+        ] {
+            std::fs::create_dir_all(destino.parent().unwrap()).unwrap();
+            std::fs::copy(&falso, destino).unwrap();
+        }
+    });
+}
+
 #[tokio::test]
 async fn e2e_20_tirar_da_fila_preserva_fila_visivel_na_foto_e_no_delta() {
-    let casa = home_global();
-    let falso = apoio::exemplo("agente_falso");
-    let sufixo = std::env::consts::EXE_SUFFIX;
-    for destino in [
-        casa.join(format!("bin/claude{sufixo}")),
-        casa.join(format!("acp/claude/claude-agent-acp{sufixo}")),
-    ] {
-        std::fs::create_dir_all(destino.parent().unwrap()).unwrap();
-        std::fs::copy(&falso, destino).unwrap();
-    }
+    instalar_agente_falso_claude();
 
     let mut c = montar("e20", true).await;
     let (cid, uuid) = c.conversa(&c.banc, "Fila", &[]);
@@ -4451,5 +4458,237 @@ async fn e2e_41_conversa_listar_historico_busca_no_sql_alem_do_limite_antigo() {
     assert_eq!(uuids(&r).len(), 100);
     assert_eq!(r["proximo_deslocamento"], 100);
     assert_eq!(r["conversas"][0]["titulo"], "Palha 304", "mais recente primeiro");
+    c.encerrar().await;
+}
+
+#[tokio::test]
+async fn e2e_42_conversa_cmd_resp_informa_bastao_e_fechamento_emite_atrasou() {
+    let mut c = montar("e42", true).await;
+    let bid = c.bid.clone();
+    let dev_local = c.no_a.device().device_id;
+
+    // 1. `geracao_divergente`: geração esperada desatualizada (0 vs atual 1) devolve
+    // `nova_geracao: 1` e `novo_mandatario_device_id: dev_local`.
+    let (cid_local, uuid_local) = c.conversa(&c.banc, "Divergencia", &[]);
+    let req_div = req_id();
+    let r_div = c
+        .cli()
+        .chamar(
+            json!({
+                "tipo": "conversa_cmd",
+                "request_uuid": req_div,
+                "bancada_id": bid,
+                "conversa_uuid": uuid_local,
+                "geracao_esperada": 0,
+                "acao": { "acao": "parar" }
+            }),
+            "conversa_cmd_resp",
+        )
+        .await;
+    assert_eq!(r_div["ok"], false, "{r_div}");
+    assert_eq!(r_div["codigo"], "geracao_divergente", "{r_div}");
+    assert_eq!(r_div["nova_geracao"], 1, "{r_div}");
+    assert_eq!(r_div["novo_mandatario_device_id"], dev_local, "{r_div}");
+
+    // 2. `nao_eh_mandatario`: conversa sob mandato de outro dispositivo devolve
+    // `nova_geracao` e `novo_mandatario_device_id` do mandatário real.
+    let (_cid_rem, uuid_rem) = c.conversa_de(&c.banc, "OutroPC", "dev-outro-pc-42", &[]);
+    {
+        let conn = c.no_a.abrir_banco(&c.banc.caminho);
+        conn.execute(
+            "UPDATE conversas SET mandatario_geracao = 4 WHERE uuid = ?1",
+            [&uuid_rem],
+        )
+        .unwrap();
+    }
+    let req_mand = req_id();
+    let r_mand = c
+        .cli()
+        .chamar(
+            json!({
+                "tipo": "conversa_cmd",
+                "request_uuid": req_mand,
+                "bancada_id": bid,
+                "conversa_uuid": uuid_rem,
+                "geracao_esperada": 4,
+                "acao": { "acao": "parar" }
+            }),
+            "conversa_cmd_resp",
+        )
+        .await;
+    assert_eq!(r_mand["ok"], false, "{r_mand}");
+    assert_eq!(r_mand["codigo"], "nao_eh_mandatario", "{r_mand}");
+    assert_eq!(r_mand["nova_geracao"], 4, "{r_mand}");
+    assert_eq!(r_mand["novo_mandatario_device_id"], "dev-outro-pc-42", "{r_mand}");
+
+    // 3. `ConversaAssinar` + `RecvError::Closed`: quando o ator encerra e fecha o canal,
+    // o servidor envia `op: "atrasou"` em vez de morrer em silêncio.
+    c.cli()
+        .enviar(&json!({
+            "tipo": "conversa_assinar",
+            "bancada_id": bid,
+            "conversa_uuid": uuid_local
+        }))
+        .await;
+    let _foto = c
+        .cli()
+        .esperar(
+            Duration::from_secs(10),
+            |v| {
+                v["tipo"] == "conversa_streaming"
+                    && v["conversa_uuid"] == uuid_local
+                    && v["evento"]["op"] == "tudo"
+            },
+            "foto inicial da conversa antes do encerramento",
+        )
+        .await;
+    conversa::encerrar_viva_para_teste(&c.banc.caminho, cid_local);
+    let atrasou = c
+        .cli()
+        .esperar(
+            Duration::from_secs(10),
+            |v| {
+                v["tipo"] == "conversa_streaming"
+                    && v["conversa_uuid"] == uuid_local
+                    && v["evento"]["op"] == "atrasou"
+            },
+            "quadro atrasou ao fechar canal da assinatura",
+        )
+        .await;
+    assert_eq!(atrasou["mandatario_geracao"], 1, "{atrasou}");
+
+    c.encerrar().await;
+}
+
+#[tokio::test]
+async fn e2e_43_conversa_cmd_enviar_ocupada_enfileira_e_drena_ao_fim_do_turno() {
+    instalar_agente_falso_claude();
+
+    let mut c = montar("e43", true).await;
+    let (cid, uuid) = c.conversa(&c.banc, "FilaDrena", &[]);
+    let caminho = c.banc.caminho.clone();
+    let bid = c.bid.clone();
+
+    // Assina a conversa pelo Companion antes de iniciar o turno ocupado.
+    c.cli()
+        .enviar(&json!({
+            "tipo": "conversa_assinar",
+            "bancada_id": bid,
+            "conversa_uuid": uuid
+        }))
+        .await;
+    let _foto = c
+        .cli()
+        .esperar(
+            Duration::from_secs(10),
+            |v| {
+                v["tipo"] == "conversa_streaming"
+                    && v["conversa_uuid"] == uuid
+                    && v["evento"]["op"] == "tudo"
+            },
+            "foto inicial em e43",
+        )
+        .await;
+
+    // Dispara um turno que demora ~2s no agente falso para ocupar o ator.
+    conversa::enviar_cmd(
+        &caminho,
+        cid,
+        Cmd::Enviar {
+            texto: "{{demora 2}} {{diz primeiro turno ok}}".into(),
+            anexos: vec![],
+            referencias: vec![],
+            oculto: false,
+            da_fila: None,
+            retorno: None,
+        },
+    )
+    .unwrap();
+    c.cli()
+        .esperar(
+            Duration::from_secs(10),
+            |v| {
+                v["tipo"] == "conversa_streaming"
+                    && v["conversa_uuid"] == uuid
+                    && v["evento"]["op"] == "meta"
+                    && v["evento"]["trabalhando"] == true
+            },
+            "conversa entrando em trabalhando=true",
+        )
+        .await;
+
+    // Enquanto ocupada, o Companion envia outra mensagem via `ConversaCmd::Enviar`.
+    let texto_fila = "{{diz drenou da fila ok}}";
+    let req = req_id();
+    c.cli()
+        .enviar(&json!({
+            "tipo": "conversa_cmd",
+            "request_uuid": req,
+            "bancada_id": bid,
+            "conversa_uuid": uuid,
+            "geracao_esperada": 1,
+            "acao": {
+                "acao": "enviar",
+                "texto": texto_fila,
+                "anexos_uuids": [],
+                "referencias": []
+            }
+        }))
+        .await;
+
+    let mut resp_ok = false;
+    let mut viu_na_fila = false;
+    let mut viu_usuario_drenado = false;
+    let mut viu_resposta_drenada = false;
+    let mut viu_fila_vazia_no_fim = false;
+
+    let fim = Instant::now() + Duration::from_secs(15);
+    while !(resp_ok
+        && viu_na_fila
+        && viu_usuario_drenado
+        && viu_resposta_drenada
+        && viu_fila_vazia_no_fim)
+    {
+        let resto = fim.saturating_duration_since(Instant::now());
+        let Some(v) = c.cli().proximo(resto.max(Duration::from_millis(1))).await else {
+            panic!(
+                "timeout aguardando enfileiramento/drenagem: resp_ok={resp_ok} viu_na_fila={viu_na_fila} viu_usuario_drenado={viu_usuario_drenado} viu_resposta_drenada={viu_resposta_drenada} viu_fila_vazia_no_fim={viu_fila_vazia_no_fim}"
+            );
+        };
+        if v["tipo"] == "conversa_cmd_resp" && v["request_uuid"] == req {
+            assert_eq!(v["ok"], true, "{v}");
+            resp_ok = true;
+        }
+        if v["tipo"] == "conversa_streaming" && v["conversa_uuid"] == uuid {
+            let ev = &v["evento"];
+            if ev["op"] == "meta" {
+                if let Some(fila) = ev["fila"].as_array() {
+                    if fila.iter().any(|m| m["texto"] == texto_fila) {
+                        viu_na_fila = true;
+                    }
+                    if viu_na_fila
+                        && viu_usuario_drenado
+                        && fila.is_empty()
+                        && ev["trabalhando"] == false
+                    {
+                        viu_fila_vazia_no_fim = true;
+                    }
+                }
+            } else if ev["op"] == "ev" {
+                if ev["ev"]["tipo"] == "usuario" && ev["ev"]["texto"] == texto_fila {
+                    viu_usuario_drenado = true;
+                }
+                if ev["ev"]["tipo"] == "texto"
+                    && ev["ev"]["texto"]
+                        .as_str()
+                        .is_some_and(|t| t.contains("drenou da fila ok"))
+                {
+                    viu_resposta_drenada = true;
+                }
+            }
+        }
+    }
+
+    conversa::enviar_cmd(&caminho, cid, Cmd::Encerrar).unwrap();
     c.encerrar().await;
 }

@@ -2,6 +2,7 @@ package br.com.atelier.companion.platform.network
 
 import br.com.atelier.companion.model.DesafioIngresso
 import br.com.atelier.companion.platform.security.CofreEstadoTransporte
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -36,7 +37,15 @@ class PonteTransporteUniFfi(
     private val _conectado = MutableStateFlow(false)
 
     /** `true` entre uma conexão aberta e a queda/desconexão. */
-    val conectado: StateFlow<Boolean> = _conectado
+    override val conectado: StateFlow<Boolean> = _conectado
+
+    override fun estaConectado(): Boolean = _conectado.value && nativo.estaConectado()
+
+    override fun sinalizarDesconectado() {
+        runCatching { nativo.desconectar() }
+        _conectado.value = false
+        _conexao.value = null
+    }
 
     private val _conexao = MutableStateFlow<InfoConexao?>(null)
     val conexao: StateFlow<InfoConexao?> = _conexao
@@ -156,16 +165,28 @@ class PonteTransporteUniFfi(
             }
         }
 
-    override suspend fun enviarQuadro(json: String) {
+    override suspend fun enviarQuadro(json: String): Boolean =
         withContext(io) {
             try {
                 nativo.enviarQuadroUrgente(json)
+                true
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: ErroTransporte) {
-                // Quem enviou espera a resposta com prazo e trata a falta dela; nunca derruba o app.
+                // Quem enviou trata a falha imediatamente (sem esperar 15s); nunca derruba o app.
                 registrarFalha(e)
+                false
+            } catch (t: Throwable) {
+                _conectado.value = false
+                _ultimoErro.value =
+                    ErroTransporte(
+                        CodigoErroTransporte.FALHA_LOCAL,
+                        t.message ?: "falha ao enviar quadro",
+                        t,
+                    )
+                false
             }
         }
-    }
 
     override fun quadrosRecebidos(): Flow<String> =
         flow {
@@ -174,11 +195,23 @@ class PonteTransporteUniFfi(
                     val quadro =
                         try {
                             nativo.receberQuadroUrgente(esperaEscutaMs)
+                        } catch (e: CancellationException) {
+                            throw e
                         } catch (e: ErroTransporte) {
                             registrarFalha(e)
                             if (e.codigo != CodigoErroTransporte.DESCONECTADO) {
                                 delay(pausaAposErroMs)
                             }
+                            null
+                        } catch (t: Throwable) {
+                            _conectado.value = false
+                            _ultimoErro.value =
+                                ErroTransporte(
+                                    CodigoErroTransporte.FALHA_LOCAL,
+                                    t.message ?: "falha ao receber quadro",
+                                    t,
+                                )
+                            delay(pausaAposErroMs)
                             null
                         }
                     if (quadro != null) emit(quadro)
@@ -253,7 +286,7 @@ class PonteTransporteUniFfi(
 
     private fun registrarFalha(e: ErroTransporte) {
         _ultimoErro.value = e
-        if (e.codigo == CodigoErroTransporte.DESCONECTADO) {
+        if (e.codigo == CodigoErroTransporte.DESCONECTADO || !nativo.estaConectado()) {
             // Uma queda atrasada de uma conexão antiga não pode derrubar a nova.
             _conectado.value = nativo.estaConectado()
         }

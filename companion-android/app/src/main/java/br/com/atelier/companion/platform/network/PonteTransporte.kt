@@ -1,7 +1,11 @@
 package br.com.atelier.companion.platform.network
 
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.emptyFlow
+
+private val SEMPRE_CONECTADO = MutableStateFlow(true)
 
 /**
  * Ponto de encaixe da bridge Rust (UniFFI). Mantém `reconectar` como único método abstrato para
@@ -12,8 +16,18 @@ fun interface PonteTransporte {
     /** Tenta reconectar pela [rota] indicada; `true` se o transporte voltou. */
     suspend fun reconectar(rota: RotaRede): Boolean
 
-    /** Envia um quadro JSON UTF-8 pelo `canal_urgente` autenticado por mTLS. */
-    suspend fun enviarQuadro(json: String) {}
+    /** Estado vivo da conexão de transporte (`false` quando o canal caiu ou foi fechado). */
+    val conectado: StateFlow<Boolean>
+        get() = SEMPRE_CONECTADO
+
+    /** Confere se o transporte ainda está conectado (incluindo o socket nativo, quando houver). */
+    fun estaConectado(): Boolean = conectado.value
+
+    /** Força o estado desconectado quando uma sonda ou refresh detecta queda silenciosa do canal. */
+    fun sinalizarDesconectado() {}
+
+    /** Envia um quadro JSON UTF-8 pelo `canal_urgente` autenticado por mTLS; `false` se desconectado ou falhar. */
+    suspend fun enviarQuadro(json: String): Boolean = true
 
     /** Fluxo contínuo de quadros JSON UTF-8 recebidos pelo `canal_urgente`. */
     fun quadrosRecebidos(): Flow<String> = emptyFlow()

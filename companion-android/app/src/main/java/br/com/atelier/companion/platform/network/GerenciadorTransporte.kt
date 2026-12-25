@@ -4,9 +4,14 @@ import br.com.atelier.companion.data.wire.RpcCompanionRepository
 import br.com.atelier.companion.model.DesafioIngresso
 import br.com.atelier.companion.platform.security.CofreEstadoTransporte
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /** O que a tela de pareamento mostra enquanto o celular fala com o PC. */
@@ -54,6 +59,8 @@ class GerenciadorTransporte(
         PonteTransporteUniFfi(nativo, cofre, nomeDispositivo)
     },
     private val io: CoroutineDispatcher = Dispatchers.IO,
+    private val escopo: CoroutineScope? = null,
+    private val backoffColdStart: BackoffReconexao = BackoffReconexao(baseMs = 1_000L, tetoMs = 15_000L),
 ) {
     private val _repositorio = MutableStateFlow<RpcCompanionRepository?>(null)
     val repositorio: StateFlow<RpcCompanionRepository?> = _repositorio
@@ -63,6 +70,7 @@ class GerenciadorTransporte(
 
     private var ponte: PonteTransporteUniFfi? = null
     @Volatile private var nativoAtual: TransporteNativo? = null
+    private var jobColdStart: Job? = null
 
     /** Transporte nativo atualmente instanciado (reaproveitado pelo canal dedicado de tela). */
     fun obterNativoAtual(): TransporteNativo? = nativoAtual
@@ -93,10 +101,17 @@ class GerenciadorTransporte(
         }
         return try {
             val repo = instalar(deviceId)
-            conectarRepositorio(repo)
+            val resultado = conectarRepositorio(repo)
+            if (resultado is ResultadoPareamento.Falha && deveRetentarAutomaticamente()) {
+                agendarReconexaoColdStart(repo)
+            }
             true
         } catch (e: ErroTransporte) {
             _estado.value = EstadoPareamento.Erro(mensagemParaUsuario(e))
+            val repo = _repositorio.value
+            if (repo != null && e.codigo != CodigoErroTransporte.ESTADO_INVALIDO) {
+                agendarReconexaoColdStart(repo)
+            }
             false
         }
     }
@@ -193,13 +208,68 @@ class GerenciadorTransporte(
         _repositorio.value?.conectarNoPc(deviceId)
     }
 
-    /** Tenta de novo a conexão com o PC já pareado (botão "Reconectar" da tela de pareamento). */
+    /** Tenta de novo a conexão com o PC já pareado (botão "Reconectar" ou banner). */
     suspend fun reconectar(): ResultadoPareamento {
         val repo = _repositorio.value ?: return falha("Este celular ainda não foi pareado com um PC.")
+        jobColdStart?.cancel()
         return try {
-            conectarRepositorio(repo)
+            val res = conectarRepositorio(repo)
+            if (res is ResultadoPareamento.Falha && repo.conexao.value == null && deveRetentarAutomaticamente()) {
+                agendarReconexaoColdStart(repo)
+            }
+            res
         } catch (e: ErroTransporte) {
             falha(mensagemParaUsuario(e))
+        }
+    }
+
+    /**
+     * Chamado quando o app abre ou volta ao primeiro plano:
+     * - Se desconectado (ou em cold start): cancela o backoff e tenta reconectar imediatamente.
+     * - Se conectado: atualiza bancadas, conversas, conversa ativa, plano e documento.
+     */
+    suspend fun aoEntrarEmPrimeiroPlano() {
+        val repo = _repositorio.value
+        if (repo == null) {
+            if (temPareamentoSalvo) restaurar()
+            return
+        }
+        val p = ponte
+        if (repo.conexao.value == null) {
+            jobColdStart?.cancel()
+            val res = conectarRepositorio(repo)
+            if (res is ResultadoPareamento.Falha && deveRetentarAutomaticamente()) {
+                agendarReconexaoColdStart(repo)
+            }
+            return
+        }
+        if (p == null || !p.conectado.value || !p.estaConectado()) {
+            repo.forcarReconexaoImediata()
+            return
+        }
+        repo.sincronizarAoVoltarAoPrimeiroPlano()
+    }
+
+    /** Reage a trocas de rede (Wi-Fi ↔ dados móveis ↔ VPN/Tailscale). */
+    suspend fun aoMudarRota(rota: RotaRede) {
+        val repo = _repositorio.value ?: return
+        if (rota == RotaRede.NENHUMA) {
+            if (repo.conexao.value != null) repo.marcarReconectando(true)
+            return
+        }
+        if (repo.conexao.value == null) {
+            jobColdStart?.cancel()
+            val res = conectarRepositorio(repo, rota)
+            if (res is ResultadoPareamento.Falha && deveRetentarAutomaticamente()) {
+                agendarReconexaoColdStart(repo, rota)
+            }
+            return
+        }
+        val p = ponte
+        if (p == null || !p.conectado.value || !p.estaConectado() || repo.conexao.value?.reconectando == true) {
+            repo.forcarReconexaoImediata(rota)
+        } else {
+            repo.sincronizarAoVoltarAoPrimeiroPlano()
         }
     }
 
@@ -209,6 +279,29 @@ class GerenciadorTransporte(
         _estado.value = EstadoPareamento.Ocioso
     }
 
+    private fun deveRetentarAutomaticamente(): Boolean =
+        ponte?.ultimoErro?.value?.codigo != CodigoErroTransporte.ESTADO_INVALIDO
+
+    private fun agendarReconexaoColdStart(
+        repo: RpcCompanionRepository,
+        rota: RotaRede = RotaRede.LAN,
+    ) {
+        val alvo = escopo ?: return
+        jobColdStart?.cancel()
+        backoffColdStart.reiniciar()
+        jobColdStart =
+            alvo.launch {
+                while (isActive && _repositorio.value === repo && repo.conexao.value == null) {
+                    delay(backoffColdStart.proximo())
+                    if (_repositorio.value !== repo || repo.conexao.value != null) return@launch
+                    val res = conectarRepositorio(repo, rota)
+                    if (res is ResultadoPareamento.Sucesso || !deveRetentarAutomaticamente()) {
+                        return@launch
+                    }
+                }
+            }
+    }
+
     private suspend fun instalar(deviceId: String): RpcCompanionRepository {
         val nativo = withContext(io) { criarNativo().also { nativoAtual = it } }
         val nova = withContext(io) { criarPonte(nativo) }
@@ -216,9 +309,12 @@ class GerenciadorTransporte(
         return criarRepositorio(nova, deviceId).also { _repositorio.value = it }
     }
 
-    private suspend fun conectarRepositorio(repo: RpcCompanionRepository): ResultadoPareamento {
+    private suspend fun conectarRepositorio(
+        repo: RpcCompanionRepository,
+        rota: RotaRede = RotaRede.LAN,
+    ): ResultadoPareamento {
         _estado.value = EstadoPareamento.Reconectando
-        return if (repo.conectar(RotaRede.LAN)) {
+        return if (repo.conectar(rota)) {
             _estado.value = EstadoPareamento.Ocioso
             ResultadoPareamento.Sucesso
         } else {
@@ -232,6 +328,8 @@ class GerenciadorTransporte(
     }
 
     private suspend fun descartarAtual(apagarCofre: Boolean) {
+        jobColdStart?.cancel()
+        jobColdStart = null
         _repositorio.value?.encerrar()
         _repositorio.value = null
         val atual = ponte

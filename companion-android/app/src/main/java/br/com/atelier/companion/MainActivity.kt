@@ -20,11 +20,11 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        sessao.emPrimeiroPlano = true
+        sessao.aoEntrarEmPrimeiroPlano()
     }
 
     override fun onStop() {
-        sessao.emPrimeiroPlano = false
+        sessao.aoSairDePrimeiroPlano()
         super.onStop()
     }
 

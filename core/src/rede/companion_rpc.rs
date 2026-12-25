@@ -37,7 +37,8 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 
 use super::gerente::{
-    MensagemControleRede, RedeGerente, agora_unix_secs, eh_workspace_somente_local, ler_workspace_id_existente,
+    LeituraWorkspaceId, MensagemControleRede, RedeGerente, agora_unix_secs, eh_workspace_somente_local,
+    ler_workspace_id_com_status,
 };
 use crate::conversa::EstadoVivaResumo;
 use crate::sync::identidade::DeviceLocal;
@@ -615,6 +616,11 @@ impl ErroCompanion {
 
     pub fn texto(&self) -> String {
         format!("{}: {}", self.codigo, self.mensagem)
+    }
+
+    /// `true` para erros transitórios de leitura/banco que não indicam revogação nem perda de autorização.
+    pub fn eh_transitorio(&self) -> bool {
+        self.codigo == "erro_interno"
     }
 }
 
@@ -2132,11 +2138,13 @@ pub fn abrir_leitura(workspace: &Path) -> Option<Connection> {
     if !arq.exists() {
         return None;
     }
-    Connection::open_with_flags(
+    let conn = Connection::open_with_flags(
         &arq,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
-    .ok()
+    .ok()?;
+    let _ = conn.busy_timeout(Duration::from_millis(500));
+    Some(conn)
 }
 
 /// `true` se `conn` tem a coluna/linha (usado só em testes de leitura).
@@ -2447,7 +2455,12 @@ impl RedeGerente {
     ) -> Result<(super::tipos::RegistroDispositivo, Vec<String>), ErroCompanion> {
         let (reg, bancs, bloqueado) = self
             .carregar_contexto_par_rpc_sync(&par_pub)
-            .map_err(|e| ErroCompanion::novo("nao_autorizado", e.to_string()))?;
+            .map_err(|e| match e {
+                super::tipos::ErroRede::Banco(_) | super::tipos::ErroRede::Io(_) => {
+                    ErroCompanion::novo("erro_interno", e.to_string())
+                }
+                _ => ErroCompanion::novo("nao_autorizado", e.to_string()),
+            })?;
         let ctx = ContextoPoliticaRpc {
             papel_autenticado: reg.papel,
             par_pub_tls: par_pub,
@@ -2472,20 +2485,37 @@ impl RedeGerente {
             .collect()
     }
 
-    /// `(id, caminho, nome)` dos Workspaces autorizados que este PC serve; o nome é o `Workspace.nome` da configuração.
-    fn workspaces_visiveis_nomeados(&self, autorizadas: &[String]) -> Vec<(String, String, String)> {
+    /// `(id, caminho, nome)` dos Workspaces autorizados que este PC serve, junto de um sinalizador
+    /// indicando se algum workspace da configuração falhou por erro transitório de SQLite (`Busy`/`Locked`).
+    fn workspaces_visiveis_nomeados_detalhado(
+        &self,
+        autorizadas: &[String],
+    ) -> (Vec<(String, String, String)>, bool) {
         let workspaces_cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner()).workspaces.clone();
         let mut v = Vec::new();
+        let mut teve_erro_transitorio = false;
         for b in workspaces_cfg {
-            let Some(id) = ler_workspace_id_existente(&b.caminho) else { continue };
-            if autorizadas.contains(&id)
-                && self.workspace_habilitado_localmente(&id)
-                && !eh_workspace_somente_local(&b.caminho)
-            {
-                v.push((id, b.caminho, b.nome));
+            match ler_workspace_id_com_status(&b.caminho) {
+                LeituraWorkspaceId::Encontrado(id) => {
+                    if autorizadas.contains(&id)
+                        && self.workspace_habilitado_localmente(&id)
+                        && !eh_workspace_somente_local(&b.caminho)
+                    {
+                        v.push((id, b.caminho, b.nome));
+                    }
+                }
+                LeituraWorkspaceId::Ausente => continue,
+                LeituraWorkspaceId::ErroTransitorio(_) => {
+                    teve_erro_transitorio = true;
+                }
             }
         }
-        v
+        (v, teve_erro_transitorio)
+    }
+
+    /// `(id, caminho, nome)` dos Workspaces autorizados que este PC serve; o nome é o `Workspace.nome` da configuração.
+    fn workspaces_visiveis_nomeados(&self, autorizadas: &[String]) -> Vec<(String, String, String)> {
+        self.workspaces_visiveis_nomeados_detalhado(autorizadas).0
     }
 
     /// Nomes humanos dos Workspaces visíveis (`escopos_detalhe`), na ordem da configuração.
@@ -2502,8 +2532,14 @@ impl RedeGerente {
 
     fn ctx_companion(&self, par_pub: [u8; 32], workspace_id: &str) -> Result<CtxCompanion, ErroCompanion> {
         let (reg, bancs) = self.politica_companion(par_pub, workspace_id)?;
-        let visiveis = self.workspaces_visiveis(&bancs);
-        let Some((_, caminho)) = visiveis.into_iter().find(|(id, _)| id == workspace_id) else {
+        let (visiveis, teve_erro_transitorio) = self.workspaces_visiveis_nomeados_detalhado(&bancs);
+        let Some((_, caminho, _)) = visiveis.into_iter().find(|(id, _, _)| id == workspace_id) else {
+            if teve_erro_transitorio {
+                return Err(ErroCompanion::novo(
+                    "erro_interno",
+                    "leitura temporariamente indisponível no banco do workspace",
+                ));
+            }
             return Err(ErroCompanion::novo(
                 "bancada_nao_encontrada",
                 "bancada indisponível para o companion",
@@ -2663,10 +2699,18 @@ impl RedeGerente {
         Ok(self.workspaces_visiveis(&bancs).into_iter().map(|(id, _)| id).collect())
     }
 
-    /// Monta o `companion_estado_rede` deste celular: bancadas autorizadas, somente leitura, computadores e tema.
-    pub(super) fn montar_estado_rede_companion_sync(&self, par_pub: [u8; 32]) -> Result<MensagemRpc, ErroCompanion> {
+    /// Monta o `companion_estado_rede` deste celular, retornando também a lista autorizada no catálogo
+    /// e se houve erro transitório de SQLite ao inspecionar algum workspace local.
+    pub(super) fn montar_estado_rede_companion_detalhado_sync(
+        &self,
+        par_pub: [u8; 32],
+    ) -> Result<(MensagemRpc, Vec<String>, bool), ErroCompanion> {
         let (reg, bancs) = self.politica_companion(par_pub, "")?;
-        let escopos_detalhe = self.escopos_detalhe(&bancs);
+        let (nomeados, teve_erro_transitorio) = self.workspaces_visiveis_nomeados_detalhado(&bancs);
+        let escopos_detalhe: Vec<EscopoCompanionWire> = nomeados
+            .into_iter()
+            .map(|(id, _, nome)| EscopoCompanionWire { id, nome })
+            .collect();
         let ids_visiveis: Vec<String> = escopos_detalhe.iter().map(|e| e.id.clone()).collect();
         let dev = DeviceLocal::carregar_ou_criar_em(&self.pasta_atelier).map_err(erro_interno)?;
         let pares_rede = self.pares_rede_para_companion_sync(&dev.device_id, &bancs, &ids_visiveis);
@@ -2678,13 +2722,23 @@ impl RedeGerente {
                 (!tema.is_empty()).then(|| tema.to_owned()),
             )
         };
-        Ok(MensagemRpc::CompanionEstadoRede {
-            workspaces_autorizados: ids_visiveis,
-            somente_leitura,
-            pares_rede,
-            tema_ativo,
-            escopos_detalhe,
-        })
+        Ok((
+            MensagemRpc::CompanionEstadoRede {
+                workspaces_autorizados: ids_visiveis,
+                somente_leitura,
+                pares_rede,
+                tema_ativo,
+                escopos_detalhe,
+            },
+            bancs,
+            teve_erro_transitorio,
+        ))
+    }
+
+    /// Monta o `companion_estado_rede` deste celular: bancadas autorizadas, somente leitura, computadores e tema.
+    pub(super) fn montar_estado_rede_companion_sync(&self, par_pub: [u8; 32]) -> Result<MensagemRpc, ErroCompanion> {
+        self.montar_estado_rede_companion_detalhado_sync(par_pub)
+            .map(|(msg, _, _)| msg)
     }
 
     // ----- companion_hello -----
@@ -3850,22 +3904,23 @@ impl RedeGerente {
             let mut vivo = true;
             // snapshot/replay
             let Some(g) = fraco.upgrade() else { return };
-            // Revalida política antes do snapshot
+            // Revalida política antes do snapshot (erro transitório não derruba a assinatura)
             let g_chk = Arc::clone(&g);
             let bid_chk = bid_task.clone();
-            let permitido = tokio::task::spawn_blocking(move || g_chk.ctx_companion(par_pub, &bid_chk).is_ok())
-                .await
-                .unwrap_or(false);
-            if !permitido {
-                let mut m = g
-                    .companion
-                    .assinantes_atencao
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if m.get(&(par_pub, bid_task.clone())).is_some_and(|(id, _)| *id == sub_id) {
-                    m.remove(&(par_pub, bid_task));
+            match tokio::task::spawn_blocking(move || g_chk.ctx_companion(par_pub, &bid_chk)).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(ref e)) if e.eh_transitorio() => {}
+                Ok(Err(_)) | Err(_) => {
+                    let mut m = g
+                        .companion
+                        .assinantes_atencao
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if m.get(&(par_pub, bid_task.clone())).is_some_and(|(id, _)| *id == sub_id) {
+                        m.remove(&(par_pub, bid_task));
+                    }
+                    return;
                 }
-                return;
             }
             // varredura imediata para o snapshot refletir o que está aberto agora
             let g_v = Arc::clone(&g);
@@ -3889,6 +3944,7 @@ impl RedeGerente {
                         }
                     }
                     Ok(Ok(false)) => continue,
+                    Ok(Err(ref e)) if e.eh_transitorio() => continue,
                     Ok(Err(_)) | Err(_) => {
                         vivo = false;
                         break;
@@ -3921,6 +3977,7 @@ impl RedeGerente {
                                 }
                             }
                             Ok(Ok(false)) => continue,
+                            Ok(Err(ref e)) if e.eh_transitorio() => continue,
                             Ok(Err(_)) | Err(_) => break,
                         }
                     }
@@ -3945,6 +4002,7 @@ impl RedeGerente {
                                     }
                                 }
                                 Ok(Ok(false)) => continue,
+                                Ok(Err(ref e)) if e.eh_transitorio() => continue,
                                 Ok(Err(_)) | Err(_) => {
                                     vivo = false;
                                     break;

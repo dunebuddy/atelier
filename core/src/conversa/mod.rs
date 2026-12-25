@@ -546,6 +546,14 @@ pub fn limpar_estado_viva_para_teste(workspace: &str, id: i64) {
     VIVAS_FORCADAS_TESTE.lock().unwrap_or_else(|e| e.into_inner()).remove(&(chave(workspace), id));
 }
 
+/// Só para testes: remove o ator de `VIVAS` e envia `Cmd::Fechar` para fechar o canal de broadcast.
+#[doc(hidden)]
+pub fn encerrar_viva_para_teste(workspace: &str, id: i64) {
+    if let Some(v) = VIVAS.lock().unwrap_or_else(|e| e.into_inner()).remove(&(chave(workspace), id)) {
+        let _ = v.cmd.send(Cmd::Fechar);
+    }
+}
+
 /// O estado, em memória, de cada conversa viva da bancada. Conversa fora de `VIVAS` não aparece: está desligada.
 /// `VIVAS` só fica presa para copiar os `Arc`; cada quadro é travado depois (a ordem de `obter`: mapa, depois quadro).
 pub fn estado_vivas_do_workspace(workspace: &str) -> HashMap<i64, EstadoVivaResumo> {
@@ -2568,7 +2576,15 @@ impl Ator {
                     self.avisar("parado");
                 }
             }
-            Cmd::Parar => self.parar().await,
+            Cmd::Parar => {
+                // Quando não há turno ativo mas o ator estava marcado como ocupado/iniciando,
+                // `fim_do_turno` não será disparado: drena a fila pendente após limpar o estado.
+                let estava_sem_turno = self.turno.is_none() && self.q(|q| q.trabalhando || q.iniciando);
+                self.parar().await;
+                if estava_sem_turno && self.turno.is_none() && !self.q(|q| q.trabalhando || q.iniciando) {
+                    self.proxima_da_fila().await;
+                }
+            }
             Cmd::EntregarEscrito => self.entregar_o_escrito().await,
             Cmd::McpLogin { evento, acao } => self.mcp_acao(evento, &acao).await,
             Cmd::McpConferido { evento, estado } => self.mcp_conferido(evento, estado).await,
@@ -2793,6 +2809,14 @@ impl Ator {
     }
 
     async fn proxima_da_fila(&mut self) {
+        if self.q(|q| q.fila.is_empty()) {
+            return;
+        }
+        // Confere o Bastão ANTES de remover o item da fila, evitando perda silenciosa da mensagem.
+        if let Err(msg) = self.verificar_mandatario_local() {
+            self.aviso(&msg, "aviso");
+            return;
+        }
         let proxima = self.q(|q| tirar_a_proxima(&mut q.fila));
         if let Some(m) = proxima {
             self.q(|q| q.fila_passou = q.fila_passou.max(m["id"].as_u64().unwrap_or(0)));
@@ -3043,6 +3067,7 @@ impl Ator {
                 q.trabalhando = false;
                 q.iniciando = false;
             });
+            self.marcar_turno_bastao(false, None);
             self.meta();
             if !self.equipe_ativa() {
                 self.avisar("parado");
@@ -3056,8 +3081,13 @@ impl Ator {
             return;
         }
         // trocar no meio do trabalho: para o atual de vez
-        if self.turno.take().is_some() {
-            self.q(|q| q.trabalhando = false);
+        let estava_ocupado = self.turno.take().is_some() || self.q(|q| q.trabalhando || q.iniciando);
+        if estava_ocupado {
+            self.q(|q| {
+                q.trabalhando = false;
+                q.iniciando = false;
+            });
+            self.marcar_turno_bastao(false, None);
         }
         self.q(|q| q.sugestao = None);
         self.encerrar_agente();
@@ -3076,6 +3106,10 @@ impl Ator {
         self.novo_evento(json!({ "tipo": "troca", "de": de, "para": agente }));
         self.precisa_historico = true;
         self.gravar();
+        if estava_ocupado {
+            self.meta();
+            self.proxima_da_fila().await;
+        }
     }
 
     async fn opcao(&mut self, config: &str, valor: Value) -> Result<(), String> {
@@ -5960,6 +5994,43 @@ mod testes_issue_135 {
         assert!(
             !ator.q(|q| q.eventos[evs_antes..].iter().any(|e| e["tipo"] == "usuario")),
             "não pode gravar evento de usuário quando o Bastão pertence a outro dispositivo"
+        );
+    }
+
+    #[tokio::test]
+    async fn proxima_da_fila_nao_descarta_item_sem_mandatario_local() {
+        let (mut ator, id) = ator_de_teste(json!({}));
+
+        // Enfileira uma mensagem enquanto ainda é mandatário local.
+        ator.por_na_fila("mensagem preciosa na fila".into(), vec![], vec![], false, None, None);
+        assert_eq!(ator.q(|q| q.fila.len()), 1);
+        let id_enfileirado = ator.q(|q| q.fila[0]["id"].as_u64().unwrap());
+
+        // Transfere o Bastão para outro dispositivo no SQLite e sincroniza no ator.
+        banco::assumir_arvore_bastao(&ator.conn, id, "dev-outro-pc", 3, "windows", false).unwrap();
+        ator.aplicar_sync_remoto();
+
+        // Ao tentar drenar a fila sem deter o Bastão, o item NÃO pode ser removido nem descartado.
+        let evs_antes = ator.q(|q| q.eventos.len());
+        ator.proxima_da_fila().await;
+
+        assert_eq!(
+            ator.q(|q| q.fila.len()),
+            1,
+            "item da fila não pode ser perdido quando verificar_mandatario_local falha"
+        );
+        assert_eq!(ator.q(|q| q.fila[0]["id"].as_u64()), Some(id_enfileirado));
+        assert_eq!(
+            ator.q(|q| q.fila[0]["texto"].as_str().map(String::from)),
+            Some("mensagem preciosa na fila".into())
+        );
+        assert_eq!(ator.q(|q| q.fila_passou), 0, "fila_passou não deve avançar sem consumir o item");
+        assert!(ator.cliente.is_none());
+        assert!(
+            ator.q(|q| q.eventos[evs_antes..]
+                .iter()
+                .any(|e| e["tipo"] == "aviso" && e["texto"].as_str().unwrap_or("").contains("bastão"))),
+            "deve emitir aviso explicando que o Bastão pertence a outro dispositivo"
         );
     }
 

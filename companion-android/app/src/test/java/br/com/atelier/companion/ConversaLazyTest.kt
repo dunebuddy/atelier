@@ -125,7 +125,7 @@ class ConversaLazyTest {
 
         override suspend fun reconectar(rota: RotaRede) = true
 
-        override suspend fun enviarQuadro(json: String) {
+        override suspend fun enviarQuadro(json: String): Boolean {
             val q = CodecQuadrosRpc.desserializar(json)
             enviadas.add(q)
             val resposta: QuadroRpc =
@@ -142,10 +142,11 @@ class ConversaLazyTest {
                     is QuadroRpc.ConversaListarReq -> QuadroRpc.ConversaListarResp(q.requestUuid, true, emptyList())
                     is QuadroRpc.ConversaPlanoReq -> QuadroRpc.ConversaPlanoResp(q.requestUuid, true)
                     is QuadroRpc.ConversaHistoricoReq -> paginaAnterior(q)
-                    else -> return
+                    else -> return true
                 }
             recebidas.subscriptionCount.first { it > 0 }
             recebidas.emit(CodecQuadrosRpc.serializar(resposta))
+            return true
         }
 
         override fun quadrosRecebidos(): Flow<String> = recebidas

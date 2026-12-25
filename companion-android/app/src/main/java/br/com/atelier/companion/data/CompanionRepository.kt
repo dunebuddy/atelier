@@ -16,6 +16,7 @@ private val SEM_PEDIDOS = MutableStateFlow<Map<String, String>>(emptyMap())
 private val SEM_CAPACIDADES = MutableStateFlow<List<String>?>(null)
 private val SEM_TERMINAIS = MutableStateFlow<List<TerminalResumo>>(emptyList())
 private val SEM_SAIDA = MutableStateFlow("")
+private val SEM_CONTADOR = MutableStateFlow(0L)
 
 interface CompanionRepository {
     val tema: StateFlow<Tema>
@@ -110,6 +111,14 @@ interface CompanionRepository {
     val terminalEncerrado: StateFlow<Boolean>
         get() = SEM_CARGA
 
+    /** Mensagem curta do último erro RPC/transporte para aviso na UI (`null` se nenhum). */
+    val erroRecente: StateFlow<String?>
+        get() = SEM_ATIVO
+
+    /** Incrementa ao voltar ao primeiro plano para recarregar o documento aberto em cache. */
+    val gatilhoRefreshDocumento: StateFlow<Long>
+        get() = SEM_CONTADOR
+
     /**
      * Troca o Workspace ativo: limpa fio, fila e plano do anterior e carrega conversas e Swarm do novo.
      * Ignora ids que o PC não liberou a este celular.
@@ -141,6 +150,18 @@ interface CompanionRepository {
 
     /** Tira a mensagem [id] da fila de [conversa] (Cancelar / Editar). */
     suspend fun tirarDaFila(conversa: String, id: Long) {}
+
+    /** Reenvia um item da fila que falhou anteriormente (`falhou == true`). */
+    suspend fun reenviarItemFalho(conversa: String, id: Long) {}
+
+    /** Dispensa o banner de erro recente exibido na tela. */
+    fun dispensarErroRecente() {}
+
+    /** Sincroniza bancadas, conversas, conversa ativa, plano e documento ao voltar ao primeiro plano. */
+    suspend fun sincronizarAoVoltarAoPrimeiroPlano() {}
+
+    /** Polling silencioso em primeiro plano (sem indicador bloqueante de carregamento). */
+    suspend fun atualizarListasEmSegundoPlano() {}
 
     suspend fun listarPasta(caminho: String): List<EntradaPastaTrabalho>
 

@@ -44,6 +44,7 @@ private fun NavegacaoCompanion(sessao: Sessao, estado: EstadoConexao, workspace:
     val conversas by repo.conversas.collectAsState()
     val somenteLeitura by repo.somenteLeitura.collectAsState()
     val capacidades by repo.capacidades.collectAsState()
+    val erroRecente by repo.erroRecente.collectAsState()
     val gaveta = rememberDrawerState(DrawerValue.Closed)
     val escopo = rememberCoroutineScope()
     val estados = rememberSaveableStateHolder()
@@ -177,6 +178,14 @@ private fun NavegacaoCompanion(sessao: Sessao, estado: EstadoConexao, workspace:
             val seta = leitor || canal.isNotEmpty()
             AtelierTopBar(titulo, nome, pc.nome, !estado.reconectando, pendencias.size, seta,
                 { if (seta) voltar() else escopo.launch { gaveta.open() } }, { atencao = true }, acoes)
+            if (estado.reconectando || erroRecente != null) {
+                BannerStatusConexao(
+                    reconectando = estado.reconectando,
+                    erro = erroRecente,
+                    aoReconectar = { sessao.reconectarReal() },
+                    aoDispensar = { repo.dispensarErroRecente() },
+                )
+            }
             if (destino == Destino.BANCADA && mesa != null) {
                 FaixaAbas(mesa, aba, { selecoes = selecoes + (mesa.chave to it.identidade) }) { adicionar = true }
             }
@@ -268,6 +277,59 @@ private fun NavegacaoCompanion(sessao: Sessao, estado: EstadoConexao, workspace:
         navegar(Destino.CONVERSAS)
         abrirChat(conversa)
     }
+}
+
+@Composable
+private fun BannerStatusConexao(
+    reconectando: Boolean,
+    erro: String?,
+    aoReconectar: () -> Unit,
+    aoDispensar: () -> Unit,
+) {
+    val fundo = if (reconectando) cores.atencao.copy(alpha = 0.14f) else cores.erro.copy(alpha = 0.14f)
+    val destaque = if (reconectando) cores.sobreAtencao else cores.sobreErro
+    Row(
+        Modifier.fillMaxWidth()
+            .background(fundo)
+            .padding(horizontal = margem, vertical = 6.dp)
+            .testTag(if (reconectando) "banner_reconectando" else "banner_erro_rpc"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        if (reconectando) {
+            CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp, color = destaque)
+        } else {
+            Icon(Icons.Outlined.ErrorOutline, null, Modifier.size(16.dp), tint = destaque)
+        }
+        Text(
+            if (reconectando) "Reconectando ao PC…" else erro.orEmpty(),
+            Modifier.weight(1f),
+            style = tipos.labelMedium,
+            color = cores.textPrimary,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
+        TextButton(
+            onClick = aoReconectar,
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+            modifier = Modifier.testTag("btn_banner_reconectar"),
+        ) {
+            Text(
+                if (reconectando) "Tentar agora" else "Reconectar",
+                style = tipos.labelMedium,
+                color = cores.link,
+            )
+        }
+        if (!reconectando) {
+            IconButton(
+                onClick = aoDispensar,
+                modifier = Modifier.size(28.dp).testTag("btn_banner_dispensar"),
+            ) {
+                Icon(Icons.Outlined.Close, "Dispensar aviso", Modifier.size(16.dp), tint = cores.textSecondary)
+            }
+        }
+    }
+    HorizontalDivider(color = cores.outline)
 }
 
 @Composable

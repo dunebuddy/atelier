@@ -229,7 +229,7 @@ class ConversaStreamingRealTest {
             return true
         }
 
-        override suspend fun enviarQuadro(json: String) {
+        override suspend fun enviarQuadro(json: String): Boolean {
             val q = CodecQuadrosRpc.desserializar(json)
             enviadas.add(q)
             val resposta: QuadroRpc =
@@ -245,17 +245,18 @@ class ConversaStreamingRealTest {
                         )
                     is QuadroRpc.ConversaCmd -> {
                         aoComando?.invoke(q)
-                        return
+                        return true
                     }
                     is QuadroRpc.ConversaListarReq -> QuadroRpc.ConversaListarResp(q.requestUuid, true, emptyList())
                     is QuadroRpc.SwarmCanaisListarReq -> QuadroRpc.SwarmCanaisListarResp(q.requestUuid, true)
                     is QuadroRpc.ConversaPlanoReq ->
                         respostaPlano?.invoke(q)
                             ?: QuadroRpc.ConversaPlanoResp(q.requestUuid, true)
-                    else -> return
+                    else -> return true
                 }
             recebidas.subscriptionCount.first { it > 0 }
             recebidas.emit(CodecQuadrosRpc.serializar(resposta))
+            return true
         }
 
         override fun quadrosRecebidos(): Flow<String> = recebidas
@@ -497,11 +498,15 @@ class ConversaStreamingRealTest {
     }
 
     @Test
-    fun `enviar recusado com agente respondendo remove o otimista e mantem em resposta`() = comRepo { repo, ponte ->
+    fun `enviar recusado com agente respondendo marca o item como falho e mantem em resposta`() = comRepo { repo, ponte ->
         repo.emResposta.value = conv
         ponte.aoComando = { q -> ponte.recebidas.emit(cmdResp(q.requestUuid, false)) }
         repo.enviarMensagem(conv, "segue")
-        assertTrue(repo.fila.value.isEmpty())
+        val falho = repo.fila.value.single()
+        assertEquals("segue", falho.texto)
+        assertFalse(falho.pendente)
+        assertTrue(falho.falhou)
+        assertEquals("recusado", falho.erro)
         assertEquals(conv, repo.emResposta.value)
     }
 

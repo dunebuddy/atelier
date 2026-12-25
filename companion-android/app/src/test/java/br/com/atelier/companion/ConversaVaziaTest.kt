@@ -57,7 +57,7 @@ class ConversaVaziaTest {
 
         override suspend fun reconectar(rota: RotaRede) = true
 
-        override suspend fun enviarQuadro(json: String) {
+        override suspend fun enviarQuadro(json: String): Boolean {
             val q = CodecQuadrosRpc.desserializar(json)
             enviadas.add(q)
             val resposta: QuadroRpc =
@@ -91,10 +91,11 @@ class ConversaVaziaTest {
                             true,
                             listOf(PlanoItemWire("Etapa de ${q.conversaUuid}", concluido = true)),
                         )
-                    else -> return
+                    else -> return true
                 }
             recebidas.subscriptionCount.first { it > 0 }
             recebidas.emit(CodecQuadrosRpc.serializar(resposta))
+            return true
         }
 
         override fun quadrosRecebidos(): Flow<String> = recebidas
@@ -190,7 +191,7 @@ class ConversaVaziaTest {
         }
 
     @Test
-    fun `conversa ativa que some da lista cai na primeira`() = runBlocking {
+    fun `conversa aberta permanece ativa mesmo quando nao consta na lista de sessoes vivas`() = runBlocking {
         val escopo = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val ponte = Ponte()
         ponte.conversasDoPc = listOf("a", "b")
@@ -200,10 +201,10 @@ class ConversaVaziaTest {
             repo.abrirConversa("b")
             ponte.conversasDoPc = listOf("c")
             repo.recarregarConversas()
-            assertEquals("c", repo.conversaAtiva.value)
+            assertEquals("b", repo.conversaAtiva.value)
             ponte.conversasDoPc = emptyList()
             repo.recarregarConversas()
-            assertNull(repo.conversaAtiva.value)
+            assertEquals("b", repo.conversaAtiva.value)
         } finally {
             repo.encerrar()
             escopo.cancel()

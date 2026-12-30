@@ -4,7 +4,10 @@ import android.Manifest
 import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
@@ -13,6 +16,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
@@ -22,7 +26,7 @@ import br.com.atelier.companion.platform.network.TipoEndereco
 import br.com.atelier.companion.theme.*
 
 /**
- * Leitor do QR de pareamento. Usa a câmera (CameraX + ZXing, sem Play Services) e, sem câmera
+ * Leitor do QR de pareamento. Usa a câmera com o modelo de QR local e, sem câmera
  * ou sem permissão, aceita colar o JSON do QR. Em debug, "Explorar prévia" segue sem câmera.
  */
 @Composable
@@ -54,15 +58,19 @@ fun LeitorQrDialog(
             if (!it) colar = true
         }
 
-    fun processar(bruto: String) {
-        if (lido != null) return
-        when (val r = QrPareamentoV1.interpretar(bruto)) {
+    fun processar(bruto: String): Boolean {
+        if (lido != null) return true
+        return when (val r = QrPareamentoV1.interpretar(bruto)) {
             is ResultadoQr.Valido -> {
                 lido = r.qr
                 lidoBruto = bruto
                 erro = null
+                true
             }
-            is ResultadoQr.Invalido -> erro = r.motivo
+            is ResultadoQr.Invalido -> {
+                erro = r.motivo
+                false
+            }
         }
     }
 
@@ -71,23 +79,33 @@ fun LeitorQrDialog(
         containerColor = cores.surfaceRaised,
         title = { Text("Ler QR Code", style = tipos.headlineSmall) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
                 val qr = lido
                 if (qr != null) {
                     ResumoQr(qr)
                 } else {
                     Text(
-                        "No Atelier do PC, abra Rede → adicionar dispositivo e aponte para o QR.",
+                        "No Atelier do PC, abra Rede → adicionar dispositivo.",
                         style = tipos.bodyMedium,
                     )
                     if (!colar && temCamera && camera && !falhaCamera) {
-                        CameraQr(
-                            Modifier.fillMaxWidth().height(260.dp).clip(formas.medium),
-                            ::processar,
+                        Box(
+                            Modifier.fillMaxWidth().aspectRatio(1f).clip(formas.medium),
+                            contentAlignment = Alignment.Center,
                         ) {
-                            falhaCamera = true
-                            colar = true
+                            CameraQr(Modifier.matchParentSize(), ::processar) {
+                                falhaCamera = true
+                                colar = true
+                            }
+                            Box(
+                                Modifier.fillMaxWidth(0.66f).aspectRatio(1f)
+                                    .border(2.dp, Color.White.copy(alpha = 0.75f), formas.medium)
+                            )
                         }
+                        Text("Aponte para o QR na tela · toque para focar", style = tipos.bodySmall)
                     } else if (!colar && temCamera && !camera) {
                         Button({ pedirCamera.launch(Manifest.permission.CAMERA) }) {
                             Icon(Icons.Outlined.PhotoCamera, null)

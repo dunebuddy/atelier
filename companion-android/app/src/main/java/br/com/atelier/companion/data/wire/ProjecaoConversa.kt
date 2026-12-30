@@ -4,6 +4,7 @@ import br.com.atelier.companion.model.CartaoPergunta
 import br.com.atelier.companion.model.CartaoPermissao
 import br.com.atelier.companion.platform.security.AssinaturaPermissaoV2
 import br.com.atelier.companion.model.EventoConversa
+import br.com.atelier.companion.model.AnexoMensagem
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.SortedMap
@@ -18,10 +19,9 @@ import java.util.SortedMap
  *
  * Regras de leitura no celular:
  * - `usuario` e `texto` viram balões; `pensamento` fica de fora (milhares de tokens de raciocínio).
- * - `usuario` é o balão do Paulo; TODO o resto que o agente emite até a próxima mensagem do Paulo
- *   (`texto`, `ferramenta`, `aviso`, `pergunta`, `permissao`, `troca`) vira UM único item (um card):
- *   os textos em ordem, as ferramentas em `acoes` (“Leu x”, “Executou y”, “Editou z”) e os arquivos
- *   editados em `arquivos`, com o `agente` real (`antigravity`, `claude-code`…) do turno.
+ * - Os eventos do agente ficam no mesmo cartão até a próxima mensagem do Paulo, pergunta destacada
+ *   ou marca `novo_bloco`. Os textos ficam em ordem, as ferramentas em `acoes` e os arquivos editados
+ *   em `arquivos`, com o `agente` real (`antigravity`, `claude-code`…) do bloco.
  * - o `evento` de cada item é o `seq` do primeiro evento dele (único por conversa). O celular só
  *   guarda uma janela do fio (última página + o que foi paginado para cima), então o `seq` é esparso.
  */
@@ -32,7 +32,7 @@ internal object ProjecaoConversa {
     fun compactar(ev: JSONObject): JSONObject {
         if (ev.optString("tipo") != "ferramenta") return ev
         val enxuto = JSONObject()
-        for (k in listOf("tipo", "id", "titulo", "kind", "nome", "status", "oculta", "pai", "agente")) {
+        for (k in listOf("tipo", "id", "titulo", "kind", "nome", "status", "oculta", "pai", "agente", "novo_bloco")) {
             if (ev.has(k) && !ev.isNull(k)) enxuto.put(k, ev.get(k))
         }
         ev.optJSONArray("locais")?.let { enxuto.put("locais", it) }
@@ -65,7 +65,7 @@ internal object ProjecaoConversa {
         ocultarPermissaoEm: Int? = null,
     ): List<EventoConversa> {
         val saida = ArrayList<EventoConversa>(brutos.size / 2 + 1)
-        // O turno do agente: tudo o que ele emite entre duas mensagens do Paulo vira UM item.
+        // Agrupa os eventos do agente até a próxima fronteira de bloco.
         val textos = ArrayList<String>()
         val acoes = ArrayList<String>()
         val arquivos = ArrayList<String>()
@@ -111,12 +111,14 @@ internal object ProjecaoConversa {
             if (tipo != "pensamento" && tipo != "ferramenta") {
                 logoAposPergunta = tipo == "pergunta" || tipo == "formulario"
             }
+            if (ev.optBoolean("novo_bloco")) descarregar()
             when (tipo) {
                 "usuario" -> {
-                    val texto = textoDoUsuario(ev)
-                    if (texto.isNotEmpty()) {
+                    val texto = ev.optString("texto", "").trim()
+                    val anexos = anexosDoUsuario(ev)
+                    if (texto.isNotEmpty() || anexos.isNotEmpty()) {
                         descarregar()
-                        saida += EventoConversa(i.toLong(), conversa, texto, dePaulo = true)
+                        saida += EventoConversa(i.toLong(), conversa, texto, dePaulo = true, anexos = anexos)
                     }
                 }
                 "texto" -> {
@@ -137,7 +139,10 @@ internal object ProjecaoConversa {
                     }
                 }
                 "pergunta" -> {
-                    if (i == ocultarPerguntaEm) return@forEach
+                    if (i == ocultarPerguntaEm) {
+                        descarregar()
+                        return@forEach
+                    }
                     val dispensada = ev.optBoolean("dispensada", false)
                     val ignorada = ev.optBoolean("ignorada", false)
                     val resposta = ev.opt("resposta").takeUnless { ev.isNull("resposta") }
@@ -316,22 +321,18 @@ internal object ProjecaoConversa {
             else -> r.toString()
         }
 
-    private fun textoDoUsuario(ev: JSONObject): String {
-        val texto = ev.optString("texto", "").trim()
-        val anexos = ev.optJSONArray("anexos")
-        val nomes =
-            buildList {
-                if (anexos != null) {
-                    for (k in 0 until anexos.length()) {
-                        val a = anexos.optJSONObject(k) ?: continue
-                        val nome = a.optString("nome", "").ifEmpty { a.optString("caminho", "").substringAfterLast('/') }
-                        add(nome.ifEmpty { "anexo" })
-                    }
+    internal fun anexosDoUsuario(ev: JSONObject): List<AnexoMensagem> {
+        val anexos = ev.optJSONArray("anexos") ?: return emptyList()
+        return buildList {
+            for (i in 0 until anexos.length()) {
+                val anexo = anexos.optJSONObject(i) ?: continue
+                val nome = anexo.optString("nome", "").ifBlank {
+                    anexo.optString("caminho", "").substringAfterLast('/').ifBlank { "Anexo" }
                 }
+                val tamanho = anexo.optLong("tamanho", anexo.optLong("tamanho_bytes", -1L))
+                add(AnexoMensagem(nome, anexo.optString("tipo", "arquivo"), tamanho.takeIf { it >= 0L }))
             }
-        if (nomes.isEmpty()) return texto
-        val anexo = "📎 " + nomes.joinToString(", ")
-        return if (texto.isEmpty()) anexo else "$texto\n$anexo"
+        }
     }
 
     private fun linhaDaFerramenta(ev: JSONObject): String? {

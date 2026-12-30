@@ -113,10 +113,9 @@ class ConversaStreamingRealTest {
     // ---- projeção ----
 
     @Test
-    fun `projecao junta todo o turno do agente em um unico card com o agente real`() {
+    fun `projecao agrupa as acoes e separa os blocos antes e depois da pergunta`() {
         val msgs = ProjecaoConversa.projetar(conv, brutos(snapshot), ocultarPerguntaEm = 9)
-        // usuario(0) + UM card do agente (textos 2, 7, aviso 8 e todas as ferramentas, inclusive a do fim)
-        assertEquals(listOf(0L, 2L), msgs.map { it.evento })
+        assertEquals(listOf(0L, 2L, 10L), msgs.map { it.evento })
         assertTrue(msgs[0].dePaulo)
         assertEquals("Corrige o Companion", msgs[0].texto)
         assertEquals(null, msgs[0].agente)
@@ -125,11 +124,12 @@ class ConversaStreamingRealTest {
         assertEquals("claude", card.agente)
         assertEquals("Vou ler os arquivos.\n\nPronto, ajustei.\n\nServidor lento", card.texto)
         assertEquals(
-            listOf("Leu Quadros.kt", "Executou gradlew test", "Editou Quadros.kt", "Executou git status"),
+            listOf("Leu Quadros.kt", "Executou gradlew test", "Editou Quadros.kt"),
             card.acoes,
         )
         assertEquals("/src/Quadros.kt", card.arquivo)
         assertEquals(listOf("/src/Quadros.kt"), card.arquivos)
+        assertEquals(listOf("Executou git status"), msgs[2].acoes)
     }
 
     @Test
@@ -169,13 +169,40 @@ class ConversaStreamingRealTest {
     }
 
     @Test
+    fun `dois turnos depois de pergunta aberta aparecem abaixo do cartao`() {
+        val brutos = sortedMapOf(
+            10 to JSONObject("""{"tipo":"texto","texto":"Antes da pergunta"}"""),
+            11 to JSONObject("""{"tipo":"pergunta","spec":{"pergunta":"Posso seguir?"}}"""),
+            15 to JSONObject("""{"tipo":"texto","texto":"Primeiro turno depois da pergunta"}"""),
+            20 to JSONObject("""{"tipo":"texto","texto":"Segundo turno depois da pergunta","novo_bloco":true}"""),
+        )
+        val pergunta = ProjecaoConversa.perguntaAberta(conv, brutos)!!
+        val mensagens = ProjecaoConversa.projetar(conv, brutos, ocultarPerguntaEm = pergunta.first)
+        val (antes, depois) = mensagens.partition { it.evento < pergunta.second.evento }
+
+        assertEquals(11L, pergunta.second.evento)
+        assertEquals(listOf("Antes da pergunta"), antes.map { it.texto })
+        assertEquals(listOf(15L, 20L), depois.map { it.evento })
+        assertEquals(listOf("Primeiro turno depois da pergunta", "Segundo turno depois da pergunta"),
+            depois.map { it.texto })
+    }
+
+    @Test
     fun `usuario so com anexo mostra o nome e texto vazio some`() {
         val j =
-            """{"eventos":[{"tipo":"usuario","texto":"","anexos":[{"nome":"foto.png","tipo":"image"}]},
+            """{"eventos":[{"tipo":"usuario","texto":"","anexos":[{"nome":"foto.png","tipo":"imagem","tamanho":3072},
+                {"nome":"relatorio.pdf","tipo":"arquivo","tamanho_bytes":8192}]},
             {"tipo":"texto","texto":"   "},{"tipo":"usuario","texto":""}]}"""
         val msgs = ProjecaoConversa.projetar(conv, brutos(j))
         assertEquals(1, msgs.size)
-        assertEquals("📎 foto.png", msgs[0].texto)
+        assertEquals("", msgs.single().texto)
+        assertEquals(
+            listOf(
+                br.com.atelier.companion.model.AnexoMensagem("foto.png", "imagem", 3072L),
+                br.com.atelier.companion.model.AnexoMensagem("relatorio.pdf", "arquivo", 8192L),
+            ),
+            msgs.single().anexos,
+        )
     }
 
     @Test
@@ -318,10 +345,10 @@ class ConversaStreamingRealTest {
     @Test
     fun `snapshot real preenche mensagens, em resposta e cartao de pergunta`() = comRepo { repo, ponte ->
         ponte.recebidas.emit(quadro(snapshot))
-        aguardar { repo.eventos.value.isNotEmpty() }
+        aguardar { repo.emResposta.value == conv && repo.pergunta.value.evento == 9L }
         val msgs = repo.eventos.value.filter { it.conversa == conv }
-        // a pergunta aberta vira cartão: sai do histórico
-        assertEquals(listOf(0L, 2L), msgs.map { it.evento })
+        // A pergunta aberta vira um cartão entre os blocos dos eventos 2 e 10.
+        assertEquals(listOf(0L, 2L, 10L), msgs.map { it.evento })
         assertEquals(conv, repo.emResposta.value)
         assertEquals(9L, repo.pergunta.value.evento)
         assertEquals(conv, repo.pergunta.value.conversa)

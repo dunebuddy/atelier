@@ -20,7 +20,7 @@ use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
-use qrcode::{Color, QrCode};
+use qrcode::{Color, EcLevel, QrCode};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
@@ -515,12 +515,17 @@ pub fn normalizar_codigo_curto(entrada: &str) -> ResRede<String> {
     Ok(limpo)
 }
 
+/// Largura da margem branca exigida pela especificação do QR Code.
+const MARGEM_QR_MODULOS: usize = 4;
+
 /// Renderiza um QR Code em SVG limpo usando `qrcode::QrCode` (sem depender de features extras).
+///
+/// O nível de correção `L` permite usar menos módulos, ampliando cada módulo na tela.
 pub fn gerar_svg_qr(conteudo: &str) -> ResRede<String> {
-    let code = QrCode::new(conteudo.as_bytes())
+    let code = QrCode::with_error_correction_level(conteudo.as_bytes(), EcLevel::L)
         .map_err(|e| ErroRede::FormatoInvalido(format!("falha ao codificar QR Code: {e}")))?;
     let largura = code.width();
-    let margem = 4usize;
+    let margem = MARGEM_QR_MODULOS;
     let tamanho_total = largura + 2 * margem;
 
     let mut path_dados = String::with_capacity(largura * largura * 6);
@@ -1742,6 +1747,51 @@ mod testes {
         assert_eq!(cod.len(), TAMANHO_CODIGO_CURTO + 2);
         let norm = normalizar_codigo_curto(&cod.to_lowercase()).unwrap();
         assert_eq!(norm.len(), TAMANHO_CODIGO_CURTO);
+    }
+
+    #[test]
+    fn qr_usa_correcao_l_margem_de_quatro_modulos_e_fundo_branco_puro() {
+        // JSON de pareamento realista (fingerprint 32 bytes, 2 endereços, token).
+        let payload = PayloadQrPareamento {
+            v: 1,
+            fp_sha256: "ab".repeat(32),
+            token: "11".repeat(32),
+            enderecos: vec!["192.168.1.5:7478".into(), "100.64.0.2:7478".into()],
+        }
+        .to_json()
+        .unwrap();
+        let svg = gerar_svg_qr(&payload).unwrap();
+
+        let em_l = QrCode::with_error_correction_level(payload.as_bytes(), EcLevel::L).unwrap();
+        let em_m = QrCode::with_error_correction_level(payload.as_bytes(), EcLevel::M).unwrap();
+        assert!(
+            em_l.width() < em_m.width(),
+            "EcLevel::L deve gerar menos módulos que M ({} vs {})",
+            em_l.width(),
+            em_m.width()
+        );
+        let lado = em_l.width() + 8;
+        assert!(svg.contains(&format!(r#"viewBox="0 0 {lado} {lado}""#)));
+        assert!(svg.contains(r##"<rect width="100%" height="100%" fill="#ffffff"/>"##));
+        let (_, caminho) = svg.split_once(r#"<path d=""#).unwrap();
+        let (caminho, _) = caminho.split_once(r##"" fill="#000000"/>"##).unwrap();
+        let desenhados: Vec<(usize, usize)> = caminho
+            .split_terminator("h1v1h-1z")
+            .map(|modulo| {
+                let (x, y) = modulo.strip_prefix('M').unwrap().split_once(',').unwrap();
+                (x.parse().unwrap(), y.parse().unwrap())
+            })
+            .collect();
+
+        let mut esperados = Vec::new();
+        for y in 0..em_l.width() {
+            for x in 0..em_l.width() {
+                if em_l[(x, y)] == Color::Dark {
+                    esperados.push((x + 4, y + 4));
+                }
+            }
+        }
+        assert_eq!(desenhados, esperados);
     }
 
     #[test]

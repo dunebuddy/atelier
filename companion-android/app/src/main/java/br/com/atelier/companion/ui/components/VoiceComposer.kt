@@ -34,6 +34,9 @@ fun VoiceComposer(
     rascunhoExterno: String? = null,
     aoConsumirRascunho: () -> Unit = {},
     ferramentas: @Composable () -> Unit = {},
+    anexar: @Composable () -> Unit = {},
+    temAnexos: Boolean = false,
+    envioBloqueado: Boolean = false,
     // por último: SwarmScreen segue passando o envio como lambda final
     enviar: (String) -> Unit,
 ) {
@@ -110,6 +113,7 @@ fun VoiceComposer(
                 .joinToString(" ")
         // Enviar em 1 toque: se estiver ditando, fecha a escuta sem passar por aoTerminar.
         fun enviarAgora() {
+            if (envioBloqueado) return
             val finalTexto =
                 if (!ouvindo) texto.trim()
                 else if (simular) {
@@ -120,11 +124,11 @@ fun VoiceComposer(
                     listOf(texto.trim(), ouvido.trim()).filter { it.isNotEmpty() }.joinToString(" ")
                 }
             texto = ""
-            if (finalTexto.isNotEmpty()) enviar(finalTexto)
+            if (finalTexto.isNotEmpty() || temAnexos) enviar(finalTexto)
         }
         // Sempre Enviar (como no desktop): com o agente respondendo a mensagem entra na fila.
         // Parar vive no card "pensando…" do fim do fio, nunca aqui.
-        val podeEnviar = (if (ouvindo) textoAoVivo else texto).isNotBlank()
+        val podeEnviar = !envioBloqueado && (temAnexos || (if (ouvindo) textoAoVivo else texto).isNotBlank())
         val botaoEnviar: @Composable () -> Unit = {
             FilledIconButton(
                 { enviarAgora() },
@@ -211,6 +215,7 @@ fun VoiceComposer(
         } else
             Row(moldura.padding(5.dp), verticalAlignment = Alignment.CenterVertically) {
                 ferramentas()
+                anexar()
                 BasicTextField(
                     texto,
                     { texto = it },

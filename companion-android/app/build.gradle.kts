@@ -47,7 +47,7 @@ dependencies {
     implementation(libs.androidx.camera.camera2)
     implementation(libs.androidx.camera.lifecycle)
     implementation(libs.androidx.camera.view)
-    implementation(libs.zxing.core)
+    implementation(libs.mlkit.barcode)
     // JNA em AAR (traz libjnidispatch.so por ABI); o binding UniFFI 0.31 exige JNA >= 5.13.
     implementation(variantOf(libs.jna) { artifactType("aar") })
     testImplementation(libs.junit)

@@ -14,6 +14,9 @@ import br.com.atelier.companion.platform.network.ParEstado
 import br.com.atelier.companion.platform.network.QrNativo
 import br.com.atelier.companion.platform.network.RotaConexao
 import br.com.atelier.companion.platform.network.TransporteNativo
+import br.com.atelier.companion.platform.network.UploadChunkAckTransporte
+import br.com.atelier.companion.platform.network.UploadFinalizadoTransporte
+import br.com.atelier.companion.platform.network.UploadIniciadoTransporte
 import br.com.atelier.companion.platform.security.ArmazemBlobs
 import br.com.atelier.companion.platform.security.CifraTransporte
 import java.security.GeneralSecurityException
@@ -236,6 +239,41 @@ class NativoFalso : TransporteNativo {
     override fun baixarTransferenciaP0(descritorJson: String): ByteArray {
         descritoresP0 += descritorJson
         return arquivoP0
+    }
+
+    val operacoesUpload = CopyOnWriteArrayList<String>()
+    var erroUpload: ErroTransporte? = null
+
+    override fun iniciarUploadAnexo(
+        bancadaId: String,
+        conversaUuid: String,
+        geracaoEsperada: Long,
+        nome: String,
+        mime: String?,
+        tamanhoBytes: Long,
+        sha256: String,
+    ): UploadIniciadoTransporte {
+        erroUpload?.let { throw it }
+        operacoesUpload += "iniciar:$nome"
+        val total = (tamanhoBytes + 512 * 1024 - 1) / (512 * 1024)
+        return UploadIniciadoTransporte("a".repeat(32), 512L * 1024, total, 0, 1_900_000_000)
+    }
+
+    override fun enviarChunkUploadAnexo(uploadId: String, indice: Long, dados: ByteArray): UploadChunkAckTransporte {
+        erroUpload?.let { throw it }
+        operacoesUpload += "chunk:$indice:${dados.size}"
+        return UploadChunkAckTransporte(uploadId, indice, indice + 1, indice + 1)
+    }
+
+    override fun finalizarUploadAnexo(uploadId: String, geracaoEsperada: Long): UploadFinalizadoTransporte {
+        erroUpload?.let { throw it }
+        operacoesUpload += "finalizar:$uploadId"
+        return UploadFinalizadoTransporte(uploadId, "foto.png", "imagem", "image/png", 1, "0".repeat(64), 1_900_000_000)
+    }
+
+    override fun cancelarUploadAnexo(uploadId: String) {
+        erroUpload?.let { throw it }
+        operacoesUpload += "cancelar:$uploadId"
     }
 
     override fun desconectar() {

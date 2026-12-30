@@ -534,6 +534,101 @@ pub enum MensagemRpc {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         codigo: Option<String>,
     },
+    /// Companion → PC: abre (ou retoma) o envio de uma foto/arquivo para a conversa (`conversa_upload_anexo`).
+    /// O `upload_id` é sempre gerado pelo servidor; `mime` é só uma dica (o servidor detecta pelos bytes).
+    ConversaUploadIniciar {
+        request_uuid: String,
+        #[serde(rename = "bancada_id")]
+        workspace_id: String,
+        conversa_uuid: String,
+        geracao_esperada: u64,
+        nome: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mime: Option<String>,
+        tamanho_bytes: u64,
+        sha256: String,
+        tamanho_chunk: u64,
+    },
+    ConversaUploadIniciarResp {
+        request_uuid: String,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        upload_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tamanho_chunk: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total_chunks: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proximo_indice: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expira_em: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        erro: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        codigo: Option<String>,
+    },
+    ConversaUploadChunk {
+        request_uuid: String,
+        upload_id: String,
+        indice: u64,
+        sha256_chunk: String,
+        dados_b64: String,
+    },
+    ConversaUploadChunkResp {
+        request_uuid: String,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        upload_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        indice: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proximo_indice: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total_chunks: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        erro: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        codigo: Option<String>,
+    },
+    ConversaUploadFinalizar {
+        request_uuid: String,
+        upload_id: String,
+        geracao_esperada: u64,
+    },
+    ConversaUploadFinalizarResp {
+        request_uuid: String,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        upload_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        nome: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        anexo_tipo: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mime: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tamanho_bytes: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sha256: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expira_em: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        erro: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        codigo: Option<String>,
+    },
+    ConversaUploadCancelar {
+        request_uuid: String,
+        upload_id: String,
+    },
+    ConversaUploadCancelarResp {
+        request_uuid: String,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        erro: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        codigo: Option<String>,
+    },
     ConversaPlanoReq {
         request_uuid: String,
         #[serde(rename = "bancada_id")]

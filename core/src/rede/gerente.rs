@@ -134,6 +134,8 @@ const CANAIS_PADRAO: [&str; 2] = [CANAL_GERAL_UUID, CANAL_DIRETORIO_ID];
 
 const ARQUIVO_CATALOGO: &str = "catalogo_dono.db";
 const ARQUIVO_CONFIG: &str = "config.toml";
+/// Cada quanto a faxina dos envios de anexo do Companion roda (expirados e parciais órfãos).
+const INTERVALO_FAXINA_UPLOADS: Duration = Duration::from_secs(60);
 const TIMEOUT_CONEXAO_PAREAMENTO: Duration = Duration::from_secs(10);
 /// TTL do diagnóstico do chaveiro quando o último resultado foi **OK**.
 const TTL_CACHE_DIAGNOSTICO_OK: Duration = Duration::from_secs(60);
@@ -3804,6 +3806,8 @@ impl RedeGerente {
         // e refaz o hello. Só adição não derruba nada: cada RPC reavalia o log e o hello já lista a nova.
         if !removidas.is_empty() {
             self.derrubar_conexoes_de(&[reg.device_pub]);
+            // a conexão caiu antes do push: os envios de anexo dos Workspaces removidos somem aqui mesmo
+            self.companion.descartar_uploads_se(&reg.device_pub, &|wid: &str| removidas.contains(wid));
         }
         self.notificar_catalogo_broadcast(None);
         self.invalidar_cache_estado();
@@ -4823,6 +4827,8 @@ impl RedeGerente {
         for (pk, _) in self.conexoes_urgentes_companions() {
             self.cancelar_recursos_companion_se(&pk, |wid| wid == workspace_id);
         }
+        // envios de anexo de celulares desconectados também caem (não dependem de conexão ativa)
+        self.companion.descartar_uploads_do_workspace(workspace_id);
         self.estado_rede_notify.notify_one();
         self.sincronizar_workspaces_watcher();
         {
@@ -7083,6 +7089,7 @@ impl RedeGerente {
             let g_init = Arc::clone(&gerente_carga);
             let _ = tokio::task::spawn_blocking(move || g_init.enfileirar_p2_pendentes_todos_workspaces()).await;
             gerente_carga.bombear_fila_carga().await;
+            let mut ultima_faxina_uploads = std::time::Instant::now();
 
             loop {
                 tokio::select! {
@@ -7102,6 +7109,12 @@ impl RedeGerente {
                             .expirar_chunks_em_voo(TIMEOUT_CHUNK_EM_VOO);
                         if exp > 0 || gerente_carga.fila_carga.lock().unwrap_or_else(|e| e.into_inner()).tem_pendentes() {
                             gerente_carga.bombear_fila_carga().await;
+                        }
+                        // faxina periódica dos envios de anexo do Companion (expirados e parciais órfãos)
+                        if ultima_faxina_uploads.elapsed() >= INTERVALO_FAXINA_UPLOADS {
+                            ultima_faxina_uploads = std::time::Instant::now();
+                            let g_fax = Arc::clone(&gerente_carga);
+                            let _ = tokio::task::spawn_blocking(move || g_fax.companion.faxinar_uploads()).await;
                         }
                     }
                 }
@@ -7396,6 +7409,7 @@ impl RedeGerente {
     fn derrubar_dispositivos_revogados(&self, pubs: &[[u8; 32]]) {
         for pk in pubs {
             self.portal_tela.desconectar_por_device(pk, "dispositivo_revogado");
+            self.companion.descartar_uploads_se(pk, &|_: &str| true);
         }
         self.derrubar_conexoes_de(pubs);
     }
@@ -7406,6 +7420,31 @@ impl RedeGerente {
         for pk in self.portal_tela.dispositivos_envolvidos() {
             if self.carregar_contexto_par_rpc_sync(&pk).is_err() {
                 self.portal_tela.desconectar_por_device(&pk, "dispositivo_revogado");
+            }
+        }
+        self.descartar_uploads_de_revogados();
+    }
+
+    /// Reconfere no log os dispositivos com envio de anexo pendente (conectados ou não): revogado/suspenso perde
+    /// todos; quem perdeu um Workspace perde os daquele Workspace.
+    fn descartar_uploads_de_revogados(&self) {
+        for pk in self.companion.dispositivos_com_uploads() {
+            match self.carregar_contexto_par_rpc_sync(&pk) {
+                Err(ErroRede::DispositivoRevogado(_)) | Err(ErroRede::NaoAutorizado(_)) => {
+                    self.companion.descartar_uploads_se(&pk, &|_: &str| true);
+                }
+                Err(_) => {}
+                Ok((_, autorizados, _)) => {
+                    let fora: Vec<String> = self
+                        .companion
+                        .workspaces_com_uploads(&pk)
+                        .into_iter()
+                        .filter(|w| !autorizados.contains(w))
+                        .collect();
+                    if !fora.is_empty() {
+                        self.companion.descartar_uploads_se(&pk, &|w: &str| fora.iter().any(|f| f == w));
+                    }
+                }
             }
         }
     }
@@ -13587,6 +13626,9 @@ impl RedeGerente {
                         caminho: String,
                         conversa_id: i64,
                         papel: PapelDispositivo,
+                        /// Anexos montados pelo servidor a partir de `anexos_uuids` (uploads do Companion).
+                        anexos: Vec<Value>,
+                        ids_anexos: Vec<String>,
                     },
                 }
 
@@ -13775,6 +13817,32 @@ impl RedeGerente {
                         );
                     }
 
+                    // Enviar: nunca vazio. Antes de reservar só as regras puras (texto/anexos vazios, formato e
+                    // quantidade dos `anexos_uuids`, conversa aposentada); os uploads em si só são consultados e
+                    // consumidos DEPOIS de `reservar_rpc_request` devolver `Reservado` (um retry com o mesmo
+                    // `request_uuid` devolve a resposta persistida, mesmo após reiniciar o PC ou expirar o upload).
+                    let mut ids_anexos: Vec<String> = Vec::new();
+                    if let AcaoConversaRemota::Enviar { texto, anexos_uuids, referencias } = &acao_val {
+                        if texto.trim().is_empty() && anexos_uuids.is_empty() && referencias.is_empty() {
+                            return resp_erro(
+                                "mensagem_vazia",
+                                "a mensagem está vazia: escreva um texto ou anexe algo".into(),
+                            );
+                        }
+                        if !anexos_uuids.is_empty() {
+                            if let Err(e) = companion_rpc::uploads::validar_ids_anexos(anexos_uuids) {
+                                return resp_erro(e.codigo, e.mensagem);
+                            }
+                            if linha.aposentada_em.is_some() {
+                                return resp_erro(
+                                    "conversa_aposentada",
+                                    "esta conversa está aposentada: restaure-a no PC antes de enviar anexos".into(),
+                                );
+                            }
+                            ids_anexos = anexos_uuids.clone();
+                        }
+                    }
+
                     match reservar_rpc_request(
                         &conn,
                         &req_u,
@@ -13784,6 +13852,35 @@ impl RedeGerente {
                         acao_val.nome_acao(),
                     ) {
                         Ok(ReservaRpcRequest::Reservado) => {
+                            // uma única seção crítica valida e consome TODOS os uploads; dois `enviar` concorrentes
+                            // com o mesmo `upload_id` (request_uuid diferentes) nunca levam o mesmo anexo
+                            let mut anexos_resolvidos: Vec<Value> = Vec::new();
+                            if !ids_anexos.is_empty() {
+                                match g.companion.reservar_e_consumir_anexos(
+                                    &par_pub,
+                                    &bid,
+                                    &cu,
+                                    linha.mandatario_geracao,
+                                    &ids_anexos,
+                                    &req_u,
+                                ) {
+                                    Ok(v) => anexos_resolvidos = v,
+                                    Err(e) => {
+                                        let resp = MensagemRpc::ConversaCmdResp {
+                                            request_uuid: req_u.clone(),
+                                            ok: false,
+                                            erro: Some(e.mensagem),
+                                            codigo: Some(e.codigo.into()),
+                                            duplicata: false,
+                                            nova_geracao: None,
+                                            novo_mandatario_device_id: None,
+                                        };
+                                        let resp_json = serde_json::to_string(&resp).ok();
+                                        let _ = concluir_rpc_request(&conn, &req_u, false, resp_json.as_deref());
+                                        return DecisaoCmdRpc::ResponderImediato(resp);
+                                    }
+                                }
+                            }
                             // G2: fixa a chave P-256 EXCLUSIVAMENTE em Permissao de Companion,
                             // DEPOIS de verificar_assinatura_permissao_v2 (em validar_politica_rpc)
                             // e DEPOIS de reservar_rpc_request retornar Reservado.
@@ -13826,6 +13923,8 @@ impl RedeGerente {
                                 caminho,
                                 conversa_id: conv_id,
                                 papel: reg.papel,
+                                anexos: anexos_resolvidos,
+                                ids_anexos,
                             }
                         }
                         Ok(ReservaRpcRequest::Existente {
@@ -13890,6 +13989,8 @@ impl RedeGerente {
                         caminho,
                         conversa_id,
                         papel,
+                        anexos: anexos_desp,
+                        ids_anexos,
                     }) => {
                         let res_exec: Result<(), (Option<&'static str>, String)> = match acao {
                             AcaoConversaRemota::Responder { evento, valor } => {
@@ -13990,7 +14091,7 @@ impl RedeGerente {
                                         conversa_id,
                                         crate::conversa::Cmd::Enviar {
                                             texto,
-                                            anexos: vec![],
+                                            anexos: anexos_desp,
                                             referencias: refs,
                                             oculto: false,
                                             da_fila: None,
@@ -14061,9 +14162,13 @@ impl RedeGerente {
                             },
                         };
 
+                        let ok_fim = matches!(&resp, MensagemRpc::ConversaCmdResp { ok: true, .. });
+                        // o despacho falhou: os anexos voltam a ficar livres para um novo pedido
+                        if !ok_fim && !ids_anexos.is_empty() {
+                            self.companion.devolver_uploads(&par_pub, &ids_anexos, &request_uuid);
+                        }
                         let g_fim = Arc::clone(self);
                         let req_fim = request_uuid.clone();
-                        let ok_fim = matches!(&resp, MensagemRpc::ConversaCmdResp { ok: true, .. });
                         let resp_json = serde_json::to_string(&resp).ok();
                         let _ = tokio::task::spawn_blocking(move || {
                             if let Ok(dev) = DeviceLocal::carregar_ou_criar_em(&g_fim.pasta_atelier)
@@ -14817,6 +14922,10 @@ impl RedeGerente {
             | MensagemRpc::ConversaExplorarReq { .. }
             | MensagemRpc::ConversaArquivoAbrirReq { .. }
             | MensagemRpc::ConversaArquivoChunkPedido { .. }
+            | MensagemRpc::ConversaUploadIniciar { .. }
+            | MensagemRpc::ConversaUploadChunk { .. }
+            | MensagemRpc::ConversaUploadFinalizar { .. }
+            | MensagemRpc::ConversaUploadCancelar { .. }
             | MensagemRpc::ConversaPlanoReq { .. }
             | MensagemRpc::SwarmCanaisListarReq { .. }
             | MensagemRpc::SwarmCanalLerReq { .. }
@@ -14840,6 +14949,10 @@ impl RedeGerente {
             | MensagemRpc::ConversaExplorarResp { .. }
             | MensagemRpc::ConversaArquivoAbrirResp { .. }
             | MensagemRpc::ConversaArquivoChunkResp { .. }
+            | MensagemRpc::ConversaUploadIniciarResp { .. }
+            | MensagemRpc::ConversaUploadChunkResp { .. }
+            | MensagemRpc::ConversaUploadFinalizarResp { .. }
+            | MensagemRpc::ConversaUploadCancelarResp { .. }
             | MensagemRpc::ConversaPlanoResp { .. }
             | MensagemRpc::SwarmCanaisListarResp { .. }
             | MensagemRpc::SwarmCanalLerResp { .. }
@@ -15935,6 +16048,10 @@ impl RedeGerente {
             if mudou {
                 workspace::salvar_em(&self.caminho_config(), &cfg).map_err(|e| ErroRede::Io(e.to_string()))?;
             }
+        }
+        // somente leitura não envia anexos: os envios pendentes desse celular caem já, conectado ou não
+        if somente_leitura {
+            self.companion.descartar_uploads_se(&reg.device_pub, &|_: &str| true);
         }
         // cada RPC relê `cfg.local` a cada pedido: vale já na próxima ação do celular, sem derrubar a conexão
         self.invalidar_cache_estado();

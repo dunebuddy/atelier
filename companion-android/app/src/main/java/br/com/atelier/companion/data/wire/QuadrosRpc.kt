@@ -115,6 +115,8 @@ data class AssinaturaPermissaoV2Wire(
     }
 }
 
+internal const val CAPACIDADE_UPLOAD_ANEXO = "conversa_upload_anexo"
+
 /**
  * Ações remotas aceitas em `conversa_cmd` (`core/src/rede/rpc.rs::AcaoConversaRemota`).
  * Allowlist estrita: `yolo`, `cwd`, `segredo ler` e `allow_always` não existem no protocolo.
@@ -131,6 +133,7 @@ sealed interface AcaoConversaWire {
         override val nomeAcao: String = "parar"
     }
 
+    /** Contrato v1 congelado. Texto vazio é válido com anexos_uuids. */
     data class Enviar(
         val texto: String,
         val anexosUuids: List<String> = emptyList(),

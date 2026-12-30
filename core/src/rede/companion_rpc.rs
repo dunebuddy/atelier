@@ -54,7 +54,7 @@ use super::rpc::{
 pub const VERSAO_PROTOCOLO_COMPANION: u32 = 1;
 
 /// Capacidades que este servidor anuncia em `companion_hello_resp`.
-pub const CAPACIDADES_SERVIDOR: [&str; 11] = [
+pub const CAPACIDADES_SERVIDOR: [&str; 12] = [
     "conversa_listar",
     "conversa_explorar",
     "conversa_arquivo_p0",
@@ -66,6 +66,7 @@ pub const CAPACIDADES_SERVIDOR: [&str; 11] = [
     "mesas_v2",
     "documento_listar",
     "conversa_historico",
+    "conversa_upload_anexo",
 ];
 
 pub use super::{MAX_BYTES_ARQUIVO_COMPANION, TAMANHO_CHUNK_COMPANION};
@@ -1149,12 +1150,14 @@ pub struct EstadoCompanion {
     requisicoes_vistas: Mutex<DedupeSwarmResponder>,
     /// Último `companion_estado_rede` enviado (ou entregue no hello) a cada celular: evita repetir o push.
     ultimo_estado_rede: Mutex<HashMap<[u8; 32], Vec<u8>>>,
+    /// Fotos e arquivos que o celular está mandando para uma conversa (`conversa_upload_*`).
+    pub(crate) uploads: uploads::EstadoUploads,
 }
 
 impl EstadoCompanion {
     pub fn novo(pasta_atelier: &Path) -> Self {
         let (atencao_tx, _) = broadcast::channel(256);
-        Self {
+        let est = Self {
             pasta_atelier: pasta_atelier.to_path_buf(),
             pins_p256: Mutex::new(()),
             entradas: Mutex::new((0, HashMap::new())),
@@ -1166,7 +1169,11 @@ impl EstadoCompanion {
             prox_assinante: std::sync::atomic::AtomicU64::new(1),
             requisicoes_vistas: Mutex::new(DedupeSwarmResponder::default()),
             ultimo_estado_rede: Mutex::new(HashMap::new()),
-        }
+            uploads: uploads::EstadoUploads::default(),
+        };
+        // o estado dos uploads é só de memória: um parcial no disco a esta altura é de uma execução anterior
+        est.faxinar_uploads();
+        est
     }
 
     /// Guarda o estado enviado; `false` quando é idêntico ao último (nada a empurrar).
@@ -1426,6 +1433,7 @@ impl EstadoCompanion {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|_, t| &t.sessao.device_pub != par_pub || !revogado(&t.sessao.workspace_id));
+        self.descartar_uploads_se(par_pub, revogado);
     }
 
     pub fn cancelar_todas_transferencias(&self) -> usize {
@@ -2592,6 +2600,7 @@ fn erro_interno(e: impl std::fmt::Display) -> ErroCompanion {
 }
 
 mod mesas;
+pub mod uploads;
 
 impl RedeGerente {
     /// Política anti-RCE (papel, kill-switch, bancada autorizada) para um RPC do Companion.
@@ -3608,6 +3617,10 @@ impl RedeGerente {
                 | MensagemRpc::CompanionTerminalEscreverReq { .. }
                 | MensagemRpc::CompanionTerminalRedimensionar { .. }
                 | MensagemRpc::CompanionTerminalFecharReq { .. }) => return self.responder_mesas_sync(par_pub, m),
+            m @ (MensagemRpc::ConversaUploadIniciar { .. }
+                | MensagemRpc::ConversaUploadChunk { .. }
+                | MensagemRpc::ConversaUploadFinalizar { .. }
+                | MensagemRpc::ConversaUploadCancelar { .. }) => return self.responder_upload_sync(par_pub, m),
             MensagemRpc::CompanionHello { protocolo_versao, .. } => {
                 self.hello_sync(par_pub, protocolo_versao).unwrap_or_else(|e| {
                     MensagemRpc::CompanionHelloResp {
@@ -4252,13 +4265,14 @@ impl RedeGerente {
     }
 
     /// Kill-switch ligado: derruba na hora as assinaturas de streaming (`conversa_assinar`/`sinal_atencao_assinar`)
-    /// e as transferências de arquivo em andamento das sessões `Companion`.
+    /// e as transferências de arquivo e envios de anexo (`conversa_upload_*`) em andamento das sessões `Companion`.
     pub(super) fn encerrar_sessoes_companion(&self) {
         for pk in self.pares_companion_conectados() {
             self.cancelar_assinaturas_rpc_do_par(&pk);
         }
         self.companion.cancelar_assinantes_atencao(None);
         self.companion.cancelar_todas_transferencias();
+        self.companion.descartar_todos_uploads();
     }
 }
 
@@ -4888,7 +4902,7 @@ mod testes {
         assert_eq!(fio["abas"][0], json!({"tipo": "visao", "titulo": "V", "ref_id": "1", "ativa": true}));
 
         // as capacidades novas estão anunciadas
-        for c in ["escopos_detalhe", "mesas_v2", "documento_listar", "conversa_historico"] {
+        for c in ["escopos_detalhe", "mesas_v2", "documento_listar", "conversa_historico", "conversa_upload_anexo"] {
             assert!(CAPACIDADES_SERVIDOR.contains(&c), "{c}");
         }
     }

@@ -66,6 +66,8 @@ fn home_global() -> &'static Path {
             std::env::set_var("ATELIER_HOME", &p);
             std::env::set_var("ATELIER_ACP", p.join("acp"));
             std::env::set_var("PATH", caminhos);
+            // o agente falso anota aqui o texto de cada prompt (`e2e_44` confere o "[Anexo enviado]")
+            std::env::set_var("FALSO_LOG", p.join("falso-log"));
         }
         p
     });
@@ -529,6 +531,7 @@ async fn e2e_1_hello_negocia_e_p1_de_dados_e_chunk_generico_bloqueados() {
         [
             "conversa_listar", "conversa_explorar", "conversa_arquivo_p0", "conversa_plano", "swarm_leitura", "sinal_atencao",
             "permissao_p256_v2", "escopos_detalhe", "mesas_v2", "documento_listar", "conversa_historico",
+            "conversa_upload_anexo",
         ]
     );
     // `escopos_detalhe`: o nome humano de cada Workspace visível; `bancadas_autorizadas` segue só com os ids
@@ -4691,4 +4694,484 @@ async fn e2e_43_conversa_cmd_enviar_ocupada_enfileira_e_drena_ao_fim_do_turno() 
 
     conversa::enviar_cmd(&caminho, cid, Cmd::Encerrar).unwrap();
     c.encerrar().await;
+}
+
+// ============================================================================================================
+// 44/45. `conversa_upload_*`: fotos e arquivos do celular para a conversa (`conversa_upload_anexo`)
+// ============================================================================================================
+
+const CHUNK: usize = 512 * 1024;
+
+fn bytes_pseudo(prefixo: &[u8], n: usize, semente: u64) -> Vec<u8> {
+    let mut v = prefixo.to_vec();
+    let mut s = semente | 1;
+    while v.len() < n {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        v.push((s >> 24) as u8);
+    }
+    v.truncate(n);
+    v
+}
+
+fn req_iniciar(bid: &str, uuid: &str, geracao: u64, nome: &str, mime: &str, dados: &[u8]) -> Value {
+    json!({ "tipo": "conversa_upload_iniciar", "request_uuid": req_id(), "bancada_id": bid, "conversa_uuid": uuid,
+            "geracao_esperada": geracao, "nome": nome, "mime": mime, "tamanho_bytes": dados.len(),
+            "sha256": sha256_hex(dados), "tamanho_chunk": CHUNK })
+}
+
+fn req_chunk(upload_id: &str, indice: u64, dados: &[u8]) -> Value {
+    json!({ "tipo": "conversa_upload_chunk", "request_uuid": req_id(), "upload_id": upload_id, "indice": indice,
+            "sha256_chunk": sha256_hex(dados), "dados_b64": B64.encode(dados) })
+}
+
+fn req_finalizar(upload_id: &str, geracao: u64) -> Value {
+    json!({ "tipo": "conversa_upload_finalizar", "request_uuid": req_id(), "upload_id": upload_id,
+            "geracao_esperada": geracao })
+}
+
+fn req_cancelar(upload_id: &str) -> Value {
+    json!({ "tipo": "conversa_upload_cancelar", "request_uuid": req_id(), "upload_id": upload_id })
+}
+
+async fn iniciar_upload(cli: &mut Cli, bid: &str, uuid: &str, nome: &str, mime: &str, dados: &[u8]) -> Value {
+    cli.chamar(req_iniciar(bid, uuid, 1, nome, mime, dados), "conversa_upload_iniciar_resp").await
+}
+
+/// iniciar → todos os chunks → finalizar; devolve a resposta do `finalizar`.
+async fn upload_completo(cli: &mut Cli, bid: &str, uuid: &str, nome: &str, mime: &str, dados: &[u8]) -> Value {
+    let r = iniciar_upload(cli, bid, uuid, nome, mime, dados).await;
+    assert_eq!(r["ok"], json!(true), "{r}");
+    let id = r["upload_id"].as_str().unwrap().to_string();
+    for (i, pedaco) in dados.chunks(CHUNK).enumerate() {
+        let ch = cli.chamar(req_chunk(&id, i as u64, pedaco), "conversa_upload_chunk_resp").await;
+        assert_eq!(ch["ok"], json!(true), "{ch}");
+    }
+    cli.chamar(req_finalizar(&id, 1), "conversa_upload_finalizar_resp").await
+}
+
+async fn cmd_enviar(cli: &mut Cli, bid: &str, uuid: &str, texto: &str, anexos: Vec<String>) -> Value {
+    cli.chamar(
+        json!({ "tipo": "conversa_cmd", "request_uuid": req_id(), "bancada_id": bid, "conversa_uuid": uuid,
+                "geracao_esperada": 1,
+                "acao": { "acao": "enviar", "texto": texto, "anexos_uuids": anexos, "referencias": [] } }),
+        "conversa_cmd_resp",
+    )
+    .await
+}
+
+fn parciais(no: &NoTeste) -> usize {
+    std::fs::read_dir(no.tmp.path().join("uploads-companion")).map(|d| d.count()).unwrap_or(0)
+}
+
+fn pasta_anexos(banc: &Workspace, uuid: &str) -> PathBuf {
+    Path::new(&banc.caminho).join("conversas").join(uuid).join("anexos")
+}
+
+/// Procura `agulha` nos prompts que o agente falso anotou (`FALSO_LOG`).
+fn falso_log_contem(agulha: &str) -> bool {
+    fn varrer(d: &Path, agulha: &str) -> bool {
+        let Ok(rd) = std::fs::read_dir(d) else { return false };
+        rd.flatten().any(|e| {
+            let p = e.path();
+            if p.is_dir() {
+                varrer(&p, agulha)
+            } else {
+                std::fs::read_to_string(&p).is_ok_and(|t| t.contains(agulha))
+            }
+        })
+    }
+    varrer(&home_global().join("falso-log"), agulha)
+}
+
+#[tokio::test]
+async fn e2e_44_upload_foto_jpeg_pdf_retomada_idempotencia_sha_e_envio_ao_agente() {
+    instalar_agente_falso_claude();
+    let mut c = montar("e44", true).await;
+    let (cid, uuid) = c.conversa(&c.banc.clone(), "Fotos", &[]);
+    let bid = c.bid.clone();
+
+    // a capacidade é anunciada no hello
+    let h = c
+        .cli()
+        .chamar(json!({ "tipo": "companion_hello", "request_uuid": req_id(), "protocolo_versao": 1, "app_versao": "0.9.2",
+                        "device_id": "d", "bancadas_solicitadas": [] }), "companion_hello_resp")
+        .await;
+    assert!(h["capacidades"].as_array().unwrap().contains(&json!("conversa_upload_anexo")), "{h}");
+
+    // ---- foto PNG de 3 chunks, com retomada, chunk repetido, fora de ordem e SHA de chunk errado ----
+    let png = bytes_pseudo(b"\x89PNG\r\n\x1a\n", 2 * CHUNK + 1234, 7);
+    let r = iniciar_upload(c.cli(), &bid, &uuid, "../../segredo/foto.png", "image/png", &png).await;
+    assert_eq!(r["ok"], json!(true), "{r}");
+    let id = r["upload_id"].as_str().unwrap().to_string();
+    assert!(id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()), "{id}");
+    assert_eq!(r["tamanho_chunk"], json!(CHUNK));
+    assert_eq!(r["total_chunks"], json!(3));
+    assert_eq!(r["proximo_indice"], json!(0));
+    assert!(r["expira_em"].as_i64().unwrap() > agora_unix());
+    assert_eq!(parciais(&c.no_a), 1, "o parcial mora fora do workspace");
+    assert!(!pasta_anexos(&c.banc, &uuid).exists(), "nada aparece no workspace antes de finalizar");
+
+    let pedacos: Vec<&[u8]> = png.chunks(CHUNK).collect();
+    let ch = c.cli().chamar(req_chunk(&id, 0, pedacos[0]), "conversa_upload_chunk_resp").await;
+    assert_eq!((ch["ok"].clone(), ch["proximo_indice"].clone(), ch["total_chunks"].clone()), (json!(true), json!(1), json!(3)), "{ch}");
+    // a resposta se perdeu e o app repete o mesmo chunk: idempotente
+    let ch = c.cli().chamar(req_chunk(&id, 0, pedacos[0]), "conversa_upload_chunk_resp").await;
+    assert_eq!((ch["ok"].clone(), ch["proximo_indice"].clone()), (json!(true), json!(1)), "{ch}");
+    // retomada: o mesmo arquivo de novo devolve o mesmo upload no ponto em que parou
+    let r = iniciar_upload(c.cli(), &bid, &uuid, "foto.png", "image/png", &png).await;
+    assert_eq!((r["upload_id"].clone(), r["proximo_indice"].clone()), (json!(id), json!(1)), "{r}");
+    // fora de ordem: recusado, com o próximo índice para ressincronizar
+    let ch = c.cli().chamar(req_chunk(&id, 2, pedacos[2]), "conversa_upload_chunk_resp").await;
+    assert_eq!((ch["ok"].clone(), ch["codigo"].clone(), ch["proximo_indice"].clone()), (json!(false), json!("indice_invalido"), json!(1)), "{ch}");
+    // SHA do chunk que não confere: nada é gravado
+    let mut ruim = req_chunk(&id, 1, pedacos[1]);
+    ruim["sha256_chunk"] = json!("0".repeat(64));
+    let ch = c.cli().chamar(ruim, "conversa_upload_chunk_resp").await;
+    assert_eq!(ch["codigo"], json!("sha_chunk_divergente"), "{ch}");
+    // finalizar antes da hora
+    let f = c.cli().chamar(req_finalizar(&id, 1), "conversa_upload_finalizar_resp").await;
+    assert_eq!(f["codigo"], json!("upload_incompleto"), "{f}");
+    for i in 1..3u64 {
+        let ch = c.cli().chamar(req_chunk(&id, i, pedacos[i as usize]), "conversa_upload_chunk_resp").await;
+        assert_eq!(ch["ok"], json!(true), "{ch}");
+    }
+    // geração errada no finalizar
+    let f = c.cli().chamar(req_finalizar(&id, 7), "conversa_upload_finalizar_resp").await;
+    assert_eq!(f["codigo"], json!("geracao_divergente"), "{f}");
+    let f = c.cli().chamar(req_finalizar(&id, 1), "conversa_upload_finalizar_resp").await;
+    assert_eq!(f["ok"], json!(true), "{f}");
+    assert_eq!(f["upload_id"], json!(id));
+    assert_eq!(f["nome"], json!("foto.png"), "só o último segmento do nome");
+    assert_eq!(f["anexo_tipo"], json!("imagem"));
+    assert_eq!(f["mime"], json!("image/png"));
+    assert_eq!(f["tamanho_bytes"], json!(png.len()));
+    assert_eq!(f["sha256"], json!(sha256_hex(&png)));
+    let destino = pasta_anexos(&c.banc, &uuid).join("foto.png");
+    assert_eq!(std::fs::read(&destino).unwrap(), png);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&destino).unwrap().permissions().mode() & 0o111, 0, "sem bit de execução");
+    }
+    assert_eq!(parciais(&c.no_a), 0, "o parcial saiu da pasta de uploads");
+
+    // ---- JPEG com nome reservado do Windows; PDF e "png" falso com mime mentiroso ----
+    let jpeg = bytes_pseudo(b"\xff\xd8\xff\xe0", 3000, 9);
+    let f = upload_completo(c.cli(), &bid, &uuid, "CON.jpg", "image/jpeg", &jpeg).await;
+    assert_eq!((f["ok"].clone(), f["anexo_tipo"].clone(), f["mime"].clone()), (json!(true), json!("imagem"), json!("image/jpeg")), "{f}");
+    assert_eq!(f["nome"], json!("_CON.jpg"), "{f}");
+    let pdf = bytes_pseudo(b"%PDF-1.7\n", 40_000, 11);
+    let f = upload_completo(c.cli(), &bid, &uuid, "relatorio.pdf", "image/png", &pdf).await;
+    assert_eq!((f["anexo_tipo"].clone(), f["mime"].clone()), (json!("arquivo"), json!("application/pdf")), "{f}");
+    let id_pdf = f["upload_id"].as_str().unwrap().to_string();
+    let falsa = b"isto nao e uma imagem".to_vec();
+    let f = upload_completo(c.cli(), &bid, &uuid, ".falsa.png", "image/png", &falsa).await;
+    assert_eq!((f["nome"].clone(), f["anexo_tipo"].clone()), (json!("falsa.png"), json!("arquivo")), "{f}");
+    assert_eq!(f["mime"], json!("application/octet-stream"), "{f}");
+    // colisão de nome: " (2)"
+    let png2 = bytes_pseudo(b"\x89PNG\r\n\x1a\n", 900, 13);
+    let f = upload_completo(c.cli(), &bid, &uuid, "foto.png", "image/png", &png2).await;
+    assert_eq!(f["nome"], json!("foto (2).png"), "{f}");
+    assert_eq!(std::fs::read(&destino).unwrap(), png, "o primeiro não foi sobrescrito");
+
+    // ---- SHA total divergente: o parcial é apagado ----
+    let dados = bytes_pseudo(b"x", 5000, 15);
+    let mut ini = req_iniciar(&bid, &uuid, 1, "x.bin", "application/octet-stream", &dados);
+    ini["sha256"] = json!(sha256_hex(b"outra coisa"));
+    let r = c.cli().chamar(ini, "conversa_upload_iniciar_resp").await;
+    let id_ruim = r["upload_id"].as_str().unwrap().to_string();
+    let ch = c.cli().chamar(req_chunk(&id_ruim, 0, &dados), "conversa_upload_chunk_resp").await;
+    assert_eq!(ch["ok"], json!(true), "{ch}");
+    let f = c.cli().chamar(req_finalizar(&id_ruim, 1), "conversa_upload_finalizar_resp").await;
+    assert_eq!(f["codigo"], json!("sha_divergente"), "{f}");
+    assert_eq!(parciais(&c.no_a), 0);
+    let f = c.cli().chamar(req_finalizar(&id_ruim, 1), "conversa_upload_finalizar_resp").await;
+    assert_eq!(f["codigo"], json!("upload_invalido"), "{f}");
+
+    // ---- limites do iniciar ----
+    for (tam, chunk, cod) in [(0u64, CHUNK, "arquivo_vazio"), (64 * 1024 * 1024 + 1, CHUNK, "arquivo_grande"), (10, 1024, "tamanho_chunk_invalido")] {
+        let mut ini = req_iniciar(&bid, &uuid, 1, "a", "", b"a");
+        ini["tamanho_bytes"] = json!(tam);
+        ini["tamanho_chunk"] = json!(chunk);
+        let r = c.cli().chamar(ini, "conversa_upload_iniciar_resp").await;
+        assert_eq!(r["codigo"], json!(cod), "{r}");
+    }
+
+    // ---- conversa_cmd: validação dos anexos antes de reservar ----
+    let r = cmd_enviar(c.cli(), &bid, &uuid, "   ", vec![]).await;
+    assert_eq!(r["codigo"], json!("mensagem_vazia"), "{r}");
+    let muitos: Vec<String> = (0..11).map(|_| Uuid::new_v4().simple().to_string()).collect();
+    let r = cmd_enviar(c.cli(), &bid, &uuid, "x", muitos).await;
+    assert_eq!(r["codigo"], json!("anexos_demais"), "{r}");
+    let r = cmd_enviar(c.cli(), &bid, &uuid, "x", vec!["../../etc/passwd".into()]).await;
+    assert_eq!(r["codigo"], json!("anexo_id_invalido"), "{r}");
+    let r = cmd_enviar(c.cli(), &bid, &uuid, "x", vec![id.clone(), id.clone()]).await;
+    assert_eq!(r["codigo"], json!("anexo_id_invalido"), "duplicado: {r}");
+    let r = cmd_enviar(c.cli(), &bid, &uuid, "x", vec![Uuid::new_v4().simple().to_string()]).await;
+    assert_eq!(r["codigo"], json!("upload_invalido"), "{r}");
+
+    // ---- só a foto, sem legenda: chega ao agente com o texto neutro e como anexo de imagem ----
+    let r = cmd_enviar(c.cli(), &bid, &uuid, "", vec![id.clone()]).await;
+    assert_eq!(r["ok"], json!(true), "{r}");
+    let caminho = c.banc.caminho.clone();
+    let inicio = Instant::now();
+    let usuario = loop {
+        let (_, eventos) = conversa::resumo_para_rpc(&caminho, cid).unwrap();
+        if let Some(u) = eventos.iter().find(|e| e["tipo"] == "usuario") {
+            break u.clone();
+        }
+        assert!(inicio.elapsed() < Duration::from_secs(10), "a mensagem não chegou à conversa");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(usuario["texto"], json!(""));
+    let anexos = usuario["anexos"].as_array().unwrap();
+    assert_eq!(anexos.len(), 1, "{usuario}");
+    assert_eq!(anexos[0]["tipo"], json!("imagem"));
+    assert_eq!(anexos[0]["nome"], json!("foto.png"));
+    assert_eq!(anexos[0]["caminho"], json!(destino.canonicalize().unwrap().to_string_lossy()));
+    assert_eq!(anexos[0]["tamanho"], json!(png.len()));
+    let inicio = Instant::now();
+    while !falso_log_contem("[Anexo enviado]") {
+        assert!(inicio.elapsed() < Duration::from_secs(15), "o agente não recebeu o texto neutro");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // o mesmo upload não vai em outra mensagem; o PDF ainda pode ir
+    let r = cmd_enviar(c.cli(), &bid, &uuid, "de novo", vec![id.clone()]).await;
+    assert_eq!(r["codigo"], json!("anexo_ja_enviado"), "{r}");
+    // cancelar o que já foi enviado não apaga o arquivo da conversa
+    let r = c.cli().chamar(req_cancelar(&id), "conversa_upload_cancelar_resp").await;
+    assert_eq!(r["ok"], json!(false), "{r}");
+    assert!(destino.exists());
+    // cancelar um finalizado não enviado apaga o arquivo
+    let caminho_pdf = pasta_anexos(&c.banc, &uuid).join("relatorio.pdf");
+    assert!(caminho_pdf.exists());
+    let r = c.cli().chamar(req_cancelar(&id_pdf), "conversa_upload_cancelar_resp").await;
+    assert_eq!(r["ok"], json!(true), "{r}");
+    assert!(!caminho_pdf.exists());
+
+    conversa::enviar_cmd(&caminho, cid, Cmd::Encerrar).unwrap();
+    c.encerrar().await;
+}
+
+#[tokio::test]
+async fn e2e_45_upload_sem_oraculo_somente_leitura_geracao_aposentada_kill_switch_e_revogacao() {
+    let mut c = montar("e45", true).await;
+    let (cid, uuid) = c.conversa(&c.banc.clone(), "Envio", &[]);
+    let bid = c.bid.clone();
+    let dados = bytes_pseudo(b"\x89PNG\r\n\x1a\n", CHUNK + 10, 21);
+    let r = iniciar_upload(c.cli(), &bid, &uuid, "a.png", "image/png", &dados).await;
+    let id = r["upload_id"].as_str().unwrap().to_string();
+
+    // OUTRO dispositivo: o id existente e um inventado dão exatamente a mesma resposta
+    let mut c2 = NoTeste::novo("e45-c2");
+    parear_companion(&mut c.no_a, &c2, vec![c.bid.clone()], "Segundo Android").await;
+    let mut cli2 = Cli::abrir(&c2, c.no_a.addr(), CanalTransporte::Urgente).await;
+    let inventado = Uuid::new_v4().simple().to_string();
+    for alvo in [id.as_str(), inventado.as_str(), "../../x"] {
+        let ch = cli2.chamar(req_chunk(alvo, 0, &dados[..CHUNK]), "conversa_upload_chunk_resp").await;
+        assert_eq!((ch["ok"].clone(), ch["codigo"].clone()), (json!(false), json!("upload_invalido")), "{ch}");
+        assert!(ch["proximo_indice"].is_null() && ch["upload_id"].is_null(), "sem oráculo: {ch}");
+        let f = cli2.chamar(req_finalizar(alvo, 1), "conversa_upload_finalizar_resp").await;
+        assert_eq!(f["codigo"], json!("upload_invalido"), "{f}");
+        let x = cli2.chamar(req_cancelar(alvo), "conversa_upload_cancelar_resp").await;
+        assert_eq!(x["codigo"], json!("upload_invalido"), "{x}");
+    }
+    // o upload do primeiro não foi afetado nem pode ir numa mensagem do segundo
+    let r = cmd_enviar(&mut cli2, &bid, &uuid, "", vec![id.clone()]).await;
+    assert_eq!(r["codigo"], json!("upload_invalido"), "{r}");
+    drop(cli2);
+    let _ = &mut c2;
+    c.cli = Some(Cli::abrir(&c.no_c, c.no_a.addr(), CanalTransporte::Urgente).await);
+    let r = iniciar_upload(c.cli(), &bid, &uuid, "a.png", "image/png", &dados).await;
+    assert_eq!((r["upload_id"].clone(), r["proximo_indice"].clone()), (json!(id), json!(0)), "{r}");
+
+    // somente leitura bloqueia novos envios e invalida os IDs descartados
+    let dev_c = c.no_c.device().device_id;
+    assert!(c.no_a.gerente.definir_companion_somente_leitura(&dev_c, true).await.unwrap());
+    let r = iniciar_upload(c.cli(), &bid, &uuid, "b.png", "image/png", b"\x89PNG\r\n\x1a\nzz").await;
+    assert_eq!(r["codigo"], json!("companion_sem_opt_in"), "{r}");
+    let ch = c.cli().chamar(req_chunk(&id, 0, &dados[..CHUNK]), "conversa_upload_chunk_resp").await;
+    assert_eq!(ch["codigo"], json!("upload_invalido"), "{ch}");
+    let f = c.cli().chamar(req_finalizar(&id, 1), "conversa_upload_finalizar_resp").await;
+    assert_eq!(f["codigo"], json!("upload_invalido"), "{f}");
+    let x = c.cli().chamar(req_cancelar(&id), "conversa_upload_cancelar_resp").await;
+    assert_eq!(x["codigo"], json!("upload_invalido"), "{x}");
+    assert!(!c.no_a.gerente.definir_companion_somente_leitura(&dev_c, false).await.unwrap());
+
+    assert_eq!(parciais(&c.no_a), 0, "somente leitura descarta os uploads pendentes");
+    let ch = c.cli().chamar(req_chunk(&id, 0, &dados[..CHUNK]), "conversa_upload_chunk_resp").await;
+    assert_eq!(ch["codigo"], json!("upload_invalido"), "{ch}");
+
+    // mudança de geração do Bastão: o novo upload aberto cai (e o parcial some)
+    let r = iniciar_upload(c.cli(), &bid, &uuid, "a.png", "image/png", &dados).await;
+    assert_eq!(r["ok"], json!(true), "{r}");
+    let id = r["upload_id"].as_str().unwrap().to_string();
+    let ch = c.cli().chamar(req_chunk(&id, 0, &dados[..CHUNK]), "conversa_upload_chunk_resp").await;
+    assert_eq!(ch["ok"], json!(true), "{ch}");
+    assert_eq!(parciais(&c.no_a), 1);
+    {
+        let conn = c.no_a.abrir_banco(&c.banc.caminho);
+        conv_banco::assumir_arvore_bastao(&conn, cid, &c.dev_a.device_id, 2, &c.dev_a.os, false).unwrap();
+    }
+    let ch = c.cli().chamar(req_chunk(&id, 1, &dados[CHUNK..]), "conversa_upload_chunk_resp").await;
+    assert_eq!(ch["codigo"], json!("geracao_divergente"), "{ch}");
+    assert_eq!(parciais(&c.no_a), 0, "o parcial da geração antiga foi apagado");
+    let ch = c.cli().chamar(req_chunk(&id, 1, &dados[CHUNK..]), "conversa_upload_chunk_resp").await;
+    assert_eq!(ch["codigo"], json!("upload_invalido"), "{ch}");
+    let r = iniciar_upload(c.cli(), &bid, &uuid, "a.png", "image/png", &dados).await;
+    assert_eq!(r["codigo"], json!("geracao_divergente"), "iniciar com a geração velha: {r}");
+
+    // finalizado na geração 2 e a geração muda antes do enviar: o envio recusa e o arquivo some
+    let pequeno = bytes_pseudo(b"\x89PNG\r\n\x1a\n", 100, 23);
+    let r = c.cli().chamar(req_iniciar(&bid, &uuid, 2, "g2.png", "image/png", &pequeno), "conversa_upload_iniciar_resp").await;
+    let id_g2 = r["upload_id"].as_str().unwrap().to_string();
+    c.cli().chamar(req_chunk(&id_g2, 0, &pequeno), "conversa_upload_chunk_resp").await;
+    let f = c.cli().chamar(req_finalizar(&id_g2, 2), "conversa_upload_finalizar_resp").await;
+    assert_eq!(f["ok"], json!(true), "{f}");
+    let arq_g2 = pasta_anexos(&c.banc, &uuid).join("g2.png");
+    assert!(arq_g2.exists());
+    {
+        let conn = c.no_a.abrir_banco(&c.banc.caminho);
+        conv_banco::assumir_arvore_bastao(&conn, cid, &c.dev_a.device_id, 3, &c.dev_a.os, false).unwrap();
+    }
+    let r = c
+        .cli()
+        .chamar(
+            json!({ "tipo": "conversa_cmd", "request_uuid": req_id(), "bancada_id": bid, "conversa_uuid": uuid,
+                    "geracao_esperada": 3,
+                    "acao": { "acao": "enviar", "texto": "", "anexos_uuids": [id_g2], "referencias": [] } }),
+            "conversa_cmd_resp",
+        )
+        .await;
+    assert_eq!(r["codigo"], json!("geracao_divergente"), "{r}");
+    assert!(!arq_g2.exists(), "o finalizado da geração antiga foi apagado");
+
+    // kill-switch: apaga parcial aberto e finalizado não enviado
+    let r = c.cli().chamar(req_iniciar(&bid, &uuid, 3, "k.png", "image/png", &pequeno), "conversa_upload_iniciar_resp").await;
+    let id_k = r["upload_id"].as_str().unwrap().to_string();
+    c.cli().chamar(req_chunk(&id_k, 0, &pequeno), "conversa_upload_chunk_resp").await;
+    let f = c.cli().chamar(req_finalizar(&id_k, 3), "conversa_upload_finalizar_resp").await;
+    assert_eq!(f["ok"], json!(true), "{f}");
+    let outro = bytes_pseudo(b"y", 100, 25);
+    let r = c.cli().chamar(req_iniciar(&bid, &uuid, 3, "aberto.bin", "", &outro), "conversa_upload_iniciar_resp").await;
+    assert_eq!(r["ok"], json!(true), "{r}");
+    assert_eq!(parciais(&c.no_a), 1);
+    let arq_k = pasta_anexos(&c.banc, &uuid).join("k.png");
+    assert!(arq_k.exists());
+    c.no_a
+        .gerente
+        .atualizar_config(AtualizarConfigRede { controle_remoto_bloqueado: Some(true), ..Default::default() })
+        .await
+        .unwrap();
+    assert_eq!(parciais(&c.no_a), 0, "kill-switch apaga o parcial");
+    assert!(!arq_k.exists(), "kill-switch apaga o finalizado não enviado");
+    let r = c.cli().chamar(req_iniciar(&bid, &uuid, 3, "z.bin", "", &outro), "conversa_upload_iniciar_resp").await;
+    assert_eq!(r["ok"], json!(false), "{r}");
+    c.no_a
+        .gerente
+        .atualizar_config(AtualizarConfigRede { controle_remoto_bloqueado: Some(false), ..Default::default() })
+        .await
+        .unwrap();
+
+    // revogação do workspace: apaga o finalizado não enviado daquele workspace
+    let f = upload_completo_g(c.cli(), &bid, &uuid, 3, "r.png", &pequeno).await;
+    assert_eq!(f["ok"], json!(true), "{f}");
+    let arq_r = pasta_anexos(&c.banc, &uuid).join("r.png");
+    assert!(arq_r.exists());
+    c.no_a.gerente.atualizar_workspaces_companion(&dev_c, vec![c.bid_oculta.clone()]).await.unwrap();
+    let inicio = Instant::now();
+    while arq_r.exists() {
+        assert!(inicio.elapsed() < Duration::from_secs(5), "a revogação não apagou o finalizado");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    c.no_a.gerente.atualizar_workspaces_companion(&dev_c, vec![c.bid.clone()]).await.unwrap();
+    // a remoção derrubou a conexão do celular: ele reconecta
+    c.cli = Some(Cli::abrir(&c.no_c, c.no_a.addr(), CanalTransporte::Urgente).await);
+
+    // conversa aposentada: recusa iniciar
+    {
+        let conn = c.no_a.abrir_banco(&c.banc.caminho);
+        conn.execute("UPDATE conversas SET aposentada_em = ?1 WHERE id = ?2", rusqlite::params![db::agora(), cid]).unwrap();
+    }
+    let r = c.cli().chamar(req_iniciar(&bid, &uuid, 3, "ap.png", "image/png", &pequeno), "conversa_upload_iniciar_resp").await;
+    assert_eq!(r["codigo"], json!("conversa_aposentada"), "{r}");
+    c.encerrar().await;
+}
+
+#[tokio::test]
+async fn e2e_46_enviar_concorrente_consome_upload_uma_vez_e_retry_idempotente_sem_estado_em_memoria() {
+    instalar_agente_falso_claude();
+    let mut c = montar("e46", true).await;
+    let (cid, uuid) = c.conversa(&c.banc.clone(), "Concorrência", &[]);
+    let bid = c.bid.clone();
+    let png = bytes_pseudo(b"\x89PNG\r\n\x1a\n", 2000, 31);
+    let f = upload_completo(c.cli(), &bid, &uuid, "c.png", "image/png", &png).await;
+    assert_eq!(f["ok"], json!(true), "{f}");
+    let id = f["upload_id"].as_str().unwrap().to_string();
+
+    // dois `enviar` com o mesmo upload, request_uuid diferentes, disparados sem esperar resposta
+    let pedido = |req: &str| {
+        json!({ "tipo": "conversa_cmd", "request_uuid": req, "bancada_id": bid, "conversa_uuid": uuid,
+                "geracao_esperada": 1,
+                "acao": { "acao": "enviar", "texto": "concorrente", "anexos_uuids": [id], "referencias": [] } })
+    };
+    let (ra, rb) = (req_id(), req_id());
+    c.cli().enviar(&pedido(&ra)).await;
+    c.cli().enviar(&pedido(&rb)).await;
+    let mut resps: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
+    while resps.len() < 2 {
+        let v = c.cli().esperar(Duration::from_secs(10), |v| v["tipo"] == "conversa_cmd_resp", "conversa_cmd_resp").await;
+        resps.insert(v["request_uuid"].as_str().unwrap().to_string(), v);
+    }
+    let oks: Vec<&String> = resps.iter().filter(|(_, v)| v["ok"] == json!(true)).map(|(k, _)| k).collect();
+    assert_eq!(oks.len(), 1, "só um leva o anexo: {resps:?}");
+    let vencedor = oks[0].clone();
+    let perdedor = if vencedor == ra { rb.clone() } else { ra.clone() };
+    let r = &resps[&perdedor];
+    assert_eq!(r["codigo"], json!("anexo_ja_enviado"), "{r}");
+    // o código vai no campo próprio: a mensagem não repete o prefixo "<codigo>: "
+    let erro = r["erro"].as_str().unwrap();
+    assert!(!erro.starts_with("anexo_ja_enviado"), "prefixo duplicado: {erro}");
+
+    // reinício do PC: o estado dos uploads em memória some, mas o retry do mesmo pedido continua idempotente
+    c.no_a.gerente.esquecer_estado_uploads_para_teste();
+    let r = c.cli().chamar(pedido(&vencedor), "conversa_cmd_resp").await;
+    assert_eq!((r["ok"].clone(), r["duplicata"].clone()), (json!(true), json!(true)), "{r}");
+    let r = c.cli().chamar(pedido(&perdedor), "conversa_cmd_resp").await;
+    assert_eq!((r["ok"].clone(), r["duplicata"].clone(), r["codigo"].clone()), (json!(false), json!(true), json!("anexo_ja_enviado")), "{r}");
+    // um pedido novo com o mesmo upload, sem estado: recusado (e sem prefixo duplicado)
+    let r = cmd_enviar(c.cli(), &bid, &uuid, "x", vec![id.clone()]).await;
+    assert_eq!(r["codigo"], json!("upload_invalido"), "{r}");
+    assert_eq!(r["erro"], json!("upload desconhecido"), "{r}");
+    let x = c.cli().chamar(req_cancelar(&id), "conversa_upload_cancelar_resp").await;
+    assert_eq!((x["codigo"].clone(), x["erro"].clone()), (json!("upload_invalido"), json!("upload desconhecido")), "{x}");
+
+    // a mensagem vencedora chegou à conversa uma única vez
+    let caminho = c.banc.caminho.clone();
+    let inicio = Instant::now();
+    loop {
+        let (_, eventos) = conversa::resumo_para_rpc(&caminho, cid).unwrap();
+        let n = eventos.iter().filter(|e| e["tipo"] == "usuario").count();
+        if n >= 1 {
+            assert_eq!(n, 1, "a mensagem entrou uma vez só");
+            break;
+        }
+        assert!(inicio.elapsed() < Duration::from_secs(10), "a mensagem não chegou à conversa");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    conversa::enviar_cmd(&caminho, cid, Cmd::Encerrar).unwrap();
+    c.encerrar().await;
+}
+
+async fn upload_completo_g(cli: &mut Cli, bid: &str, uuid: &str, geracao: u64, nome: &str, dados: &[u8]) -> Value {
+    let r = cli.chamar(req_iniciar(bid, uuid, geracao, nome, "", dados), "conversa_upload_iniciar_resp").await;
+    assert_eq!(r["ok"], json!(true), "{r}");
+    let id = r["upload_id"].as_str().unwrap().to_string();
+    for (i, pedaco) in dados.chunks(CHUNK).enumerate() {
+        cli.chamar(req_chunk(&id, i as u64, pedaco), "conversa_upload_chunk_resp").await;
+    }
+    cli.chamar(req_finalizar(&id, geracao), "conversa_upload_finalizar_resp").await
 }

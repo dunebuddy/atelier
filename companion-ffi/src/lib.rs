@@ -5,6 +5,7 @@ mod enderecos;
 mod parear;
 mod tela;
 mod transferencia;
+mod upload;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -84,6 +85,39 @@ pub struct InfoConexaoFfi {
     pub vigencia_ate: i64,
 }
 
+/// Upload de anexo aberto no PC (`conversa_upload_iniciar_resp`), já validado.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct UploadAnexoIniciado {
+    pub upload_id: String,
+    pub tamanho_chunk: u64,
+    pub total_chunks: u64,
+    /// Primeiro chunk que o PC ainda espera (retomada: chunks anteriores já foram recebidos).
+    pub proximo_indice: u64,
+    pub expira_em: i64,
+}
+
+/// Confirmação de um chunk (`conversa_upload_chunk_resp`).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct UploadAnexoChunkAck {
+    pub upload_id: String,
+    pub indice: u64,
+    pub proximo_indice: u64,
+    pub total_chunks: u64,
+}
+
+/// Anexo montado e conferido no PC (`conversa_upload_finalizar_resp`).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct UploadAnexoFinalizado {
+    pub upload_id: String,
+    pub nome: String,
+    /// `"imagem"` ou `"arquivo"`.
+    pub anexo_tipo: String,
+    pub mime: Option<String>,
+    pub tamanho_bytes: u64,
+    pub sha256: String,
+    pub expira_em: i64,
+}
+
 #[derive(Debug, PartialEq, Eq, thiserror::Error, uniffi::Error)]
 #[uniffi(flat_error)]
 pub enum ErroCompanionFfi {
@@ -121,6 +155,12 @@ pub enum ErroCompanionFfi {
     IngressoInexistente,
     #[error("{0}")]
     TelaRecusada(String),
+    #[error("Os dados do upload do anexo são inválidos (tamanho, hash, nome ou identificador).")]
+    UploadInvalido,
+    /// O PC respondeu `ok: false`. O texto é `"<codigo>: <erro>"`, com o `codigo` estável do
+    /// servidor antes do primeiro `": "` e a mensagem legível depois.
+    #[error("{0}")]
+    UploadRecusado(String),
 }
 
 struct ConexaoAtiva {
@@ -371,6 +411,61 @@ impl SessaoTransporteFfi {
         let transferencia = TransferenciaP0::interpretar(&transferencia_json)?;
         let canal = self.canal()?;
         self.runtime.block_on(transferencia.baixar(&canal))
+    }
+
+    /// Abre um upload de anexo no PC (`conversa_upload_iniciar`). `sha256` é o hash hex do arquivo
+    /// inteiro. Se o PC já tem parte do arquivo, `proximo_indice` indica de onde retomar.
+    #[allow(clippy::too_many_arguments)]
+    pub fn iniciar_upload_anexo(
+        &self,
+        bancada_id: String,
+        conversa_uuid: String,
+        geracao_esperada: u64,
+        nome: String,
+        mime: Option<String>,
+        tamanho_bytes: u64,
+        sha256: String,
+    ) -> Result<UploadAnexoIniciado, ErroCompanionFfi> {
+        let canal = self.canal()?;
+        self.runtime.block_on(upload::iniciar(
+            &canal,
+            &bancada_id,
+            &conversa_uuid,
+            geracao_esperada,
+            &nome,
+            mime.as_deref(),
+            tamanho_bytes,
+            &sha256,
+        ))
+    }
+
+    /// Envia um chunk (até 512 KiB) e devolve a confirmação do PC.
+    pub fn enviar_chunk_upload_anexo(
+        &self,
+        upload_id: String,
+        indice: u64,
+        dados: Vec<u8>,
+    ) -> Result<UploadAnexoChunkAck, ErroCompanionFfi> {
+        let canal = self.canal()?;
+        self.runtime
+            .block_on(upload::enviar_chunk(&canal, &upload_id, indice, &dados))
+    }
+
+    /// Fecha o upload: o PC confere o SHA-256 do arquivo inteiro e devolve o anexo montado.
+    pub fn finalizar_upload_anexo(
+        &self,
+        upload_id: String,
+        geracao_esperada: u64,
+    ) -> Result<UploadAnexoFinalizado, ErroCompanionFfi> {
+        let canal = self.canal()?;
+        self.runtime
+            .block_on(upload::finalizar(&canal, &upload_id, geracao_esperada))
+    }
+
+    /// Descarta um upload em andamento no PC.
+    pub fn cancelar_upload_anexo(&self, upload_id: String) -> Result<(), ErroCompanionFfi> {
+        let canal = self.canal()?;
+        self.runtime.block_on(upload::cancelar(&canal, &upload_id))
     }
 
     pub fn desconectar(&self) {

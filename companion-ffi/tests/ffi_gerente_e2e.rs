@@ -1349,3 +1349,199 @@ fn portal_tela_e2e_abertura_quadros_ack_recusa_sem_p256_elevacao_e_entrada() {
     ffi.desconectar();
     desktop.block_on(gerente.pausar_rede()).unwrap();
 }
+
+// ---------------------------------------------------------------------------------------------
+// Upload chunked de anexos (`conversa_upload_*`) pelo FFI contra o desktop real
+// ---------------------------------------------------------------------------------------------
+
+/// PNG falso (assinatura + bytes pseudoaleatórios determinísticos): o servidor detecta o tipo pelos bytes.
+fn png_de_teste(tamanho: usize) -> Vec<u8> {
+    let mut dados = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+    let mut s: u64 = 0x9e37_79b9_7f4a_7c15;
+    while dados.len() < tamanho {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        dados.push((s >> 24) as u8);
+    }
+    dados
+}
+
+fn sha256_hex(dados: &[u8]) -> String {
+    hex_minusculo(&Sha256::digest(dados))
+}
+
+/// Mensagem de erro de uma recusa do PC: `"<codigo>: <erro>"`.
+fn recusa(erro: Result<impl std::fmt::Debug, ErroCompanionFfi>) -> String {
+    match erro {
+        Err(ErroCompanionFfi::UploadRecusado(texto)) => texto,
+        outro => panic!("esperava UploadRecusado, veio {outro:?}"),
+    }
+}
+
+#[test]
+fn upload_anexo_ffi_multi_chunk_finaliza_envia_na_conversa_e_recusa_com_codigo() {
+    const CHUNK: usize = 512 * 1024;
+    let _trava = TRAVA_AMBIENTE.lock().unwrap_or_else(|e| e.into_inner());
+    let desktop = construir_desktop();
+    let mut pc = NoDesktop::novo();
+    // SAFETY: `TRAVA_AMBIENTE` serializa os testes deste binário.
+    unsafe { std::env::set_var("ATELIER_HOME", &pc.pasta) };
+    let workspace_id = pc.criar_workspace("principal");
+    let caminho_ws = pc.cfg.read().unwrap().workspaces[0].caminho.clone();
+    desktop
+        .block_on(pc.gerente.criar_rede_pessoal("upload-e2e".into(), vec!["127.0.0.1".into()], 0))
+        .unwrap();
+
+    // conversa sob mandato deste PC (Bastão local, geração 1), gravada direto no banco
+    let banco = db::abrir_com_device(workspace::banco_da(&caminho_ws), &pc.dev).unwrap();
+    let conversa_id =
+        conversas::criar(&banco, None, "claude", Some(&caminho_ws), "Conversa com anexo", &json!({})).unwrap();
+    conversas::assumir_arvore_bastao(&banco, conversa_id, &pc.dev.device_id, 1, &pc.dev.os, false).unwrap();
+    let conversa_uuid = conversas::uuid_da_conversa(&banco, conversa_id).unwrap();
+    atelier_core::conversa::forcar_estado_viva_para_teste(
+        &caminho_ws,
+        conversa_id,
+        atelier_core::conversa::EstadoVivaResumo { sessao_ligada: true, trabalhando: false, pendencias: 0 },
+    );
+
+    // pareia o celular (com o Workspace liberado) e conecta
+    let qr = desktop
+        .block_on(pc.gerente.iniciar_pareamento(PapelDispositivo::Companion, vec![workspace_id.clone()]))
+        .unwrap();
+    let ffi = SessaoTransporteFfi::nova().unwrap();
+    let identidade = ffi.gerar_identidade_json("Pixel upload".into()).unwrap();
+    let pareado = std::thread::scope(|threads| {
+        let pareia = threads.spawn(|| ffi.parear_com_qr(identidade, qr.qr_payload, "Pixel upload".into()));
+        let ev = pc.esperar_pop_up(&desktop);
+        pc.decidir(ev["sessao_id"].as_str().unwrap(), true);
+        pareia.join().unwrap().unwrap()
+    });
+    let info = ffi.conectar(pareado.estado_json, Vec::new()).unwrap();
+
+    // 1) o hello anuncia a capacidade
+    let hello = hello_ffi(&ffi, &info.device_id);
+    assert_eq!(hello["ok"], true, "{hello}");
+    assert!(
+        hello["capacidades"].as_array().unwrap().contains(&json!("conversa_upload_anexo")),
+        "{hello}"
+    );
+
+    // 2) iniciar -> chunks (2: 512 KiB + resto) -> finalizar
+    let png = png_de_teste(CHUNK + 150_000);
+    let sha = sha256_hex(&png);
+    let iniciado = ffi
+        .iniciar_upload_anexo(
+            workspace_id.clone(),
+            conversa_uuid.clone(),
+            1,
+            "foto.png".into(),
+            Some("image/png".into()),
+            png.len() as u64,
+            sha.clone(),
+        )
+        .unwrap();
+    assert_eq!(iniciado.total_chunks, 2);
+    assert_eq!(iniciado.tamanho_chunk, CHUNK as u64);
+    assert_eq!(iniciado.proximo_indice, 0);
+    assert_eq!(iniciado.upload_id.len(), 32);
+    for (i, pedaco) in png.chunks(CHUNK).enumerate() {
+        let ack = ffi
+            .enviar_chunk_upload_anexo(iniciado.upload_id.clone(), i as u64, pedaco.to_vec())
+            .unwrap();
+        assert_eq!((ack.indice, ack.proximo_indice, ack.total_chunks), (i as u64, i as u64 + 1, 2));
+        assert_eq!(ack.upload_id, iniciado.upload_id);
+    }
+    // enquanto falta finalizar, a geração errada é recusada com código estável
+    let ruim = recusa(ffi.finalizar_upload_anexo(iniciado.upload_id.clone(), 7));
+    assert!(ruim.starts_with("geracao_divergente: "), "{ruim}");
+    let finalizado = ffi.finalizar_upload_anexo(iniciado.upload_id.clone(), 1).unwrap();
+    assert_eq!(finalizado.upload_id, iniciado.upload_id);
+    assert_eq!(finalizado.anexo_tipo, "imagem");
+    assert_eq!(finalizado.nome, "foto.png");
+    assert_eq!(finalizado.tamanho_bytes, png.len() as u64);
+    assert_eq!(finalizado.sha256, sha);
+
+    // o arquivo montado já está na pasta da conversa, byte a byte
+    let destino = Path::new(&caminho_ws).join("conversas").join(&conversa_uuid).join("anexos").join("foto.png");
+    assert_eq!(std::fs::read(&destino).unwrap(), png);
+
+    // 3) conversa_cmd enviar só com a foto (texto vazio) é aceito e vira evento da conversa
+    let pedido = Uuid::new_v4().to_string();
+    ffi.enviar_quadro_urgente(
+        json!({
+            "tipo": "conversa_cmd", "request_uuid": pedido, "bancada_id": workspace_id,
+            "conversa_uuid": conversa_uuid, "geracao_esperada": 1,
+            "acao": { "acao": "enviar", "texto": "", "anexos_uuids": [iniciado.upload_id], "referencias": [] },
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let resp = proximo_rpc(&ffi, "conversa_cmd_resp", Some(&pedido));
+    assert_eq!(resp["ok"], true, "{resp}");
+    let fim = Instant::now() + Duration::from_secs(10);
+    let usuario = loop {
+        let (_, eventos) = atelier_core::conversa::resumo_para_rpc(&caminho_ws, conversa_id).unwrap();
+        if let Some(u) = eventos.iter().find(|e| e["tipo"] == "usuario") {
+            break u.clone();
+        }
+        assert!(Instant::now() < fim, "a mensagem com anexo não chegou à conversa");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(usuario["texto"], "");
+    let anexos = usuario["anexos"].as_array().unwrap();
+    assert_eq!(anexos.len(), 1, "{usuario}");
+    assert_eq!(anexos[0]["tipo"], "imagem");
+    assert_eq!(anexos[0]["nome"], "foto.png");
+    assert_eq!(anexos[0]["tamanho"], png.len());
+    assert_eq!(anexos[0]["caminho"], destino.canonicalize().unwrap().to_string_lossy().as_ref());
+
+    // 4) negativos: hash do arquivo diferente do declarado, upload cancelado e dados locais inválidos
+    let pequeno = png_de_teste(4_096);
+    let outro_sha = sha256_hex(b"nao e este arquivo");
+    let falso = ffi
+        .iniciar_upload_anexo(
+            workspace_id.clone(),
+            conversa_uuid.clone(),
+            1,
+            "enganoso.png".into(),
+            Some("image/png".into()),
+            pequeno.len() as u64,
+            outro_sha,
+        )
+        .unwrap();
+    ffi.enviar_chunk_upload_anexo(falso.upload_id.clone(), 0, pequeno.clone()).unwrap();
+    let ruim = recusa(ffi.finalizar_upload_anexo(falso.upload_id.clone(), 1));
+    assert!(ruim.starts_with("sha_divergente: "), "{ruim}");
+    assert!(!Path::new(&caminho_ws).join("conversas").join(&conversa_uuid).join("anexos").join("enganoso.png").exists());
+
+    let a_cancelar = ffi
+        .iniciar_upload_anexo(
+            workspace_id.clone(),
+            conversa_uuid.clone(),
+            1,
+            "cancelado.png".into(),
+            Some("image/png".into()),
+            pequeno.len() as u64,
+            sha256_hex(&pequeno),
+        )
+        .unwrap();
+    ffi.cancelar_upload_anexo(a_cancelar.upload_id.clone()).unwrap();
+    let ruim = recusa(ffi.enviar_chunk_upload_anexo(a_cancelar.upload_id, 0, pequeno.clone()));
+    assert!(ruim.starts_with("upload_invalido: "), "{ruim}");
+    // cancelar o que já foi enviado numa mensagem é recusado e não apaga o arquivo da conversa
+    recusa(ffi.cancelar_upload_anexo(iniciado.upload_id.clone()));
+    assert!(destino.exists());
+
+    assert_eq!(
+        ffi.iniciar_upload_anexo(workspace_id, conversa_uuid, 1, "vazio.png".into(), None, 0, sha),
+        Err(ErroCompanionFfi::UploadInvalido)
+    );
+    assert_eq!(
+        ffi.enviar_chunk_upload_anexo("curto".into(), 0, vec![1]),
+        Err(ErroCompanionFfi::UploadInvalido)
+    );
+
+    ffi.desconectar();
+    desktop.block_on(pc.gerente.pausar_rede()).unwrap();
+}

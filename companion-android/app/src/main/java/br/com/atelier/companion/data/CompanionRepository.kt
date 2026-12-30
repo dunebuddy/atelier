@@ -144,7 +144,16 @@ interface CompanionRepository {
 
     suspend fun recusarPermissao(cartao: CartaoPermissao)
 
-    suspend fun enviarMensagem(conversa: String, texto: String)
+    val suportaUploadAnexo: StateFlow<Boolean>
+    val progressoUploadAnexo: StateFlow<ProgressoUploadAnexo?>
+
+    fun cancelarUploadAnexos(conversa: String) {}
+
+    suspend fun enviarMensagem(
+        conversa: String,
+        texto: String,
+        anexos: List<AnexoRascunho> = emptyList(),
+    )
 
     suspend fun pararTurno(conversa: String)
 

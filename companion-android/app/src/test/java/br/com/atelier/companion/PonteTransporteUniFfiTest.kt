@@ -4,6 +4,7 @@ import br.com.atelier.companion.platform.network.CodigoErroTransporte
 import br.com.atelier.companion.platform.network.ErroTransporte
 import br.com.atelier.companion.platform.network.PonteTransporteUniFfi
 import br.com.atelier.companion.platform.network.RotaRede
+import br.com.atelier.companion.platform.network.TransporteNativoUniFfi
 import br.com.atelier.companion.platform.security.CofreEstadoTransporte
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
@@ -218,5 +219,60 @@ class PonteTransporteUniFfiTest {
     fun `decodificar QR delega ao nativo`() {
         assertEquals(1, ponte().decodificarQrNativo("""{"v":1}""").versao)
         assertNotNull(runCatching { ponte().decodificarQrNativo("lixo") }.exceptionOrNull())
+    }
+
+    @Test
+    fun `valores negativos do upload sao recusados antes da conversao`() {
+        with(TransporteNativoUniFfi) {
+            assertEquals(0UL, 0L.paraU64())
+            val erro = runCatching { (-1L).paraU64() }.exceptionOrNull() as ErroTransporte
+            assertEquals(CodigoErroTransporte.UPLOAD_INVALIDO, erro.codigo)
+        }
+    }
+
+    @Test
+    fun `upload de anexo roda no nativo e devolve os tipos do transporte`() = runBlocking {
+        val p = ponte()
+        p.parearComQr("""{"v":1}""")
+        val iniciado = p.iniciarUploadAnexo("ws", "conv", 1, "foto.png", "image/png", 700_000, "0".repeat(64))
+        assertEquals(2L, iniciado.totalChunks)
+        val ack = p.enviarChunkUploadAnexo(iniciado.uploadId, 0, ByteArray(3))
+        assertEquals(1L, ack.proximoIndice)
+        assertEquals("imagem", p.finalizarUploadAnexo(iniciado.uploadId, 1).anexoTipo)
+        p.cancelarUploadAnexo(iniciado.uploadId)
+        assertEquals(
+            listOf("iniciar:foto.png", "chunk:0:3", "finalizar:${iniciado.uploadId}", "cancelar:${iniciado.uploadId}"),
+            nativo.operacoesUpload.toList(),
+        )
+    }
+
+    @Test
+    fun `recusa do PC no upload volta ao chamador sem derrubar a conexao`() = runBlocking {
+        val p = ponte()
+        p.parearComQr("""{"v":1}""")
+        nativo.erroUpload =
+            ErroTransporte(
+                CodigoErroTransporte.UPLOAD_RECUSADO,
+                "o arquivo não confere",
+                codigoServidor = "sha_divergente",
+            )
+        try {
+            p.finalizarUploadAnexo("a".repeat(32), 1)
+            fail("devia lançar")
+        } catch (e: ErroTransporte) {
+            assertEquals(CodigoErroTransporte.UPLOAD_RECUSADO, e.codigo)
+            assertEquals("sha_divergente", e.codigoServidor)
+        }
+        assertTrue(p.conectado.value)
+    }
+
+    @Test
+    fun `texto de UploadRecusado separa o codigo estavel da mensagem legivel`() {
+        assertEquals(
+            "sha_divergente" to "o arquivo não confere: 2 != 3",
+            TransporteNativoUniFfi.separarRecusaUpload("sha_divergente: o arquivo não confere: 2 != 3"),
+        )
+        assertEquals(null to "sem codigo aqui", TransporteNativoUniFfi.separarRecusaUpload("sem codigo aqui"))
+        assertEquals(null to "O PC recusou o upload.", TransporteNativoUniFfi.separarRecusaUpload(null))
     }
 }

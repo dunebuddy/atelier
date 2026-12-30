@@ -34,6 +34,52 @@ class PonteTransporteUniFfi(
     /** Destino do arquivo baixado por P0 (o app grava no cache privado). */
     private val salvarArquivo: suspend (caminho: String, dados: ByteArray) -> Unit = { _, _ -> },
 ) : PonteTransporte {
+    override suspend fun iniciarUploadAnexo(
+        bancadaId: String,
+        conversaUuid: String,
+        geracaoEsperada: Long,
+        nome: String,
+        mime: String?,
+        tamanhoBytes: Long,
+        sha256: String,
+    ): UploadIniciadoTransporte =
+        comUpload {
+            nativo.iniciarUploadAnexo(
+                bancadaId, conversaUuid, geracaoEsperada, nome, mime, tamanhoBytes, sha256,
+            )
+        }
+
+    override suspend fun enviarChunkUploadAnexo(
+        uploadId: String,
+        indice: Long,
+        dados: ByteArray,
+    ): UploadChunkAckTransporte = comUpload { nativo.enviarChunkUploadAnexo(uploadId, indice, dados) }
+
+    override suspend fun finalizarUploadAnexo(
+        uploadId: String,
+        geracaoEsperada: Long,
+    ): UploadFinalizadoTransporte = comUpload { nativo.finalizarUploadAnexo(uploadId, geracaoEsperada) }
+
+    override suspend fun cancelarUploadAnexo(uploadId: String): Unit =
+        comUpload { nativo.cancelarUploadAnexo(uploadId) }
+
+    /**
+     * Roda a chamada nativa bloqueante em [io]. A falha volta ao chamador (que decide entre retomar
+     * e desistir); só queda de conexão atualiza o estado do transporte. Recusas do PC
+     * (`UPLOAD_RECUSADO`/`UPLOAD_INVALIDO`) não mexem na conexão.
+     */
+    private suspend fun <T> comUpload(bloco: () -> T): T =
+        withContext(io) {
+            try {
+                bloco()
+            } catch (e: ErroTransporte) {
+                if (e.codigo != CodigoErroTransporte.UPLOAD_RECUSADO && e.codigo != CodigoErroTransporte.UPLOAD_INVALIDO) {
+                    registrarFalha(e)
+                }
+                throw e
+            }
+        }
+
     private val _conectado = MutableStateFlow(false)
 
     /** `true` entre uma conexão aberta e a queda/desconexão. */

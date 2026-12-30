@@ -5,7 +5,7 @@ composeBom = "2024.12.01"
 activityCompose = "1.10.0"
 junit = "4.13.2"
 camerax = "1.4.1"
-zxing = "3.5.3"
+mlkitBarcode = "17.3.0"
 orgJson = "20240303"
 androidxTestExtJunit = "1.2.1"
 androidxTestRunner = "1.6.2"
@@ -29,6 +29,6 @@ androidx-camera-core = { module = "androidx.camera:camera-core", version.ref = "
 androidx-camera-camera2 = { module = "androidx.camera:camera-camera2", version.ref = "camerax" }
 androidx-camera-lifecycle = { module = "androidx.camera:camera-lifecycle", version.ref = "camerax" }
 androidx-camera-view = { module = "androidx.camera:camera-view", version.ref = "camerax" }
-zxing-core = { module = "com.google.zxing:core", version.ref = "zxing" }
+mlkit-barcode = { module = "com.google.mlkit:barcode-scanning", version.ref = "mlkitBarcode" }
 json = { module = "org.json:json", version.ref = "orgJson" }
 jna = { module = "net.java.dev.jna:jna", version.ref = "jna" }

@@ -49,6 +49,17 @@ fun ConversaTab(
     val turno by repo.emResposta.collectAsState()
     val plano by repo.plano.collectAsState()
     val fila by repo.fila.collectAsState()
+    val suportaAnexos by repo.suportaUploadAnexo.collectAsState()
+    val progressoUpload by repo.progressoUploadAnexo.collectAsState()
+    val workspace by repo.workspaceAtivo.collectAsState()
+    val rascunhos by sessao.rascunhosAnexos.collectAsState()
+    val chaveAnexos = workspace to conversa.id
+    val rascunhoAnexos = rascunhos[chaveAnexos] ?: RascunhoAnexosConversa()
+    val progressoConversa = progressoUpload?.takeIf { it.conversa == conversa.id }
+    val podeAnexar = suportaAnexos && capacidades.enviar
+    val vagasAnexos = MAX_ANEXOS_MENSAGEM - rascunhoAnexos.anexos.size
+    val envioBloqueado = rascunhoAnexos.preparando || rascunhoAnexos.enviando ||
+        (rascunhoAnexos.anexos.isNotEmpty() && !podeAnexar) || progressoConversa != null
     var rascunhoEditar by remember(conversa.id) { mutableStateOf<String?>(null) }
     val pensando = turno == conversa.id
     val temMais by repo.temMaisAnteriores.collectAsState()
@@ -277,7 +288,8 @@ fun ConversaTab(
         if (fila.isNotEmpty()) {
             FaixaFila(
                 fila,
-                habilitada = !leitura,
+                habilitada = !leitura && progressoConversa == null,
+                podeReenviarAnexos = suportaAnexos,
                 reenviar = { item -> sessao.executar { reenviarItemFalho(conversa.id, item.id) } },
                 editar = { item ->
                     rascunhoEditar = item.texto
@@ -286,15 +298,32 @@ fun ConversaTab(
                 cancelar = { item -> sessao.executar { tirarDaFila(conversa.id, item.id) } },
             )
         }
+        BandejaAnexos(
+            rascunhoAnexos,
+            suportaAnexos,
+            progressoConversa,
+            remover = { sessao.removerAnexo(chaveAnexos, it) },
+            cancelar = { repo.cancelarUploadAnexos(conversa.id) },
+        )
         VoiceComposer(
             capacidades,
             ferramentas = { BotaoFerramentas(sessao, conversa, atencao, abrir) },
+            anexar = {
+                key(chaveAnexos) {
+                    MenuAnexos(sessao, chaveAnexos, podeAnexar, !envioBloqueado, vagasAnexos)
+                }
+            },
+            temAnexos = rascunhoAnexos.anexos.isNotEmpty() && podeAnexar,
+            envioBloqueado = envioBloqueado,
             enviar = {
                 seguirFim = true
-                sessao.executar { enviarMensagem(conversa.id, it) }
+                sessao.enviarMensagemCompositor(chaveAnexos, it)
             },
-            rascunhoExterno = rascunhoEditar,
-            aoConsumirRascunho = { rascunhoEditar = null },
+            rascunhoExterno = rascunhoEditar ?: rascunhoAnexos.legendaCancelada,
+            aoConsumirRascunho = {
+                if (rascunhoEditar != null) rascunhoEditar = null
+                else sessao.consumirLegendaCancelada(chaveAnexos)
+            },
         )
     }
 }
@@ -304,6 +333,7 @@ fun ConversaTab(
 private fun FaixaFila(
     fila: List<ItemFila>,
     habilitada: Boolean,
+    podeReenviarAnexos: Boolean,
     reenviar: (ItemFila) -> Unit,
     editar: (ItemFila) -> Unit,
     cancelar: (ItemFila) -> Unit,
@@ -353,7 +383,7 @@ private fun FaixaFila(
             ) {
                 Column(Modifier.weight(1f)) {
                     Text(
-                        item.texto,
+                        item.texto.ifBlank { item.anexosResumo.joinToString(", ") { it.nome } },
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                         style = tipos.bodyMedium,
@@ -380,7 +410,7 @@ private fun FaixaFila(
                     IconButton(
                         { reenviar(item) },
                         Modifier.size(36.dp).testTag("fila_reenviar_${item.id}"),
-                        enabled = habilitada,
+                        enabled = habilitada && (item.anexos.isEmpty() || podeReenviarAnexos),
                     ) {
                         Icon(
                             Icons.Outlined.Refresh,
@@ -390,12 +420,14 @@ private fun FaixaFila(
                         )
                     }
                 }
-                IconButton(
-                    { editar(item) },
-                    Modifier.size(36.dp).testTag("fila_editar_${item.id}"),
-                    enabled = habilitada && !item.pendente,
-                ) {
-                    Icon(Icons.Outlined.Edit, "Editar mensagem da fila", Modifier.size(18.dp))
+                if (item.anexosResumo.isEmpty()) {
+                    IconButton(
+                        { editar(item) },
+                        Modifier.size(36.dp).testTag("fila_editar_${item.id}"),
+                        enabled = habilitada && !item.pendente,
+                    ) {
+                        Icon(Icons.Outlined.Edit, "Editar mensagem da fila", Modifier.size(18.dp))
+                    }
                 }
                 IconButton(
                     { cancelar(item) },

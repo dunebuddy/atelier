@@ -1,6 +1,13 @@
 package br.com.atelier.companion
 
 import android.app.Application
+import android.net.Uri
+import br.com.atelier.companion.model.AnexoRascunho
+import br.com.atelier.companion.model.EnvioAnexosCancelado
+import br.com.atelier.companion.model.MAX_ANEXOS_MENSAGEM
+import br.com.atelier.companion.model.RascunhoAnexosConversa
+import br.com.atelier.companion.model.validarQuantidadeAnexos
+import br.com.atelier.companion.platform.anexos.PreparadorAnexos
 import android.content.SharedPreferences
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -88,6 +95,10 @@ class Sessao(private val app: Application) : AndroidViewModel(app) {
     val repo: CompanionRepository
         get() = _repositorio.value
 
+    private val preparadorAnexos = PreparadorAnexos(app)
+    private val _rascunhosAnexos = MutableStateFlow<Map<Pair<String?, String>, RascunhoAnexosConversa>>(emptyMap())
+    val rascunhosAnexos: StateFlow<Map<Pair<String?, String>, RascunhoAnexosConversa>> = _rascunhosAnexos
+
     private val _modo = MutableStateFlow(Modo.PREVIA)
     val modo: StateFlow<Modo> = _modo
 
@@ -155,6 +166,7 @@ class Sessao(private val app: Application) : AndroidViewModel(app) {
         )
 
     init {
+        escopoSessao.launch(Dispatchers.IO) { preparadorAnexos.limparSobras() }
         app.getSharedPreferences(PreferenciasPlataforma.ARQUIVO, 0)
             .registerOnSharedPreferenceChangeListener(ouvinteAlertas)
         notificacoes.criarCanais()
@@ -323,6 +335,110 @@ class Sessao(private val app: Application) : AndroidViewModel(app) {
     // Transferências e respostas continuam ao trocar de aba ou girar o aparelho.
     fun executar(acao: suspend CompanionRepository.() -> Unit) {
         escopoSessao.launch { repo.acao() }
+    }
+
+    internal fun criarCapturaAnexo(): File = preparadorAnexos.criarCaptura()
+
+    internal fun registrarErroAnexo(chave: Pair<String?, String>, mensagem: String) {
+        atualizarRascunhoAnexos(chave) { it.copy(erro = mensagem) }
+    }
+
+    internal fun consumirLegendaCancelada(chave: Pair<String?, String>) {
+        atualizarRascunhoAnexos(chave) { it.copy(legendaCancelada = null) }
+    }
+
+    internal fun prepararAnexos(chave: Pair<String?, String>, uris: List<Uri>, galeria: Boolean) {
+        if (uris.isEmpty()) return
+        prepararAnexos(chave, uris.map { uri -> suspend { preparadorAnexos.prepararUri(uri, galeria) } })
+    }
+
+    internal fun concluirCaptura(chave: Pair<String?, String>, captura: File, fotografou: Boolean) {
+        if (!fotografou || !prepararAnexos(chave, listOf(suspend { preparadorAnexos.prepararCaptura(captura) }))) {
+            escopoSessao.launch(Dispatchers.IO) { captura.delete() }
+        }
+    }
+
+    private fun prepararAnexos(
+        chave: Pair<String?, String>,
+        preparos: List<suspend () -> AnexoRascunho>,
+    ): Boolean {
+        val atual = _rascunhosAnexos.value[chave] ?: RascunhoAnexosConversa()
+        if (atual.preparando || atual.enviando) return false
+        val vagas = MAX_ANEXOS_MENSAGEM - atual.anexos.size
+        val avisoLimite = runCatching { validarQuantidadeAnexos(atual.anexos.size + preparos.size) }
+            .exceptionOrNull()?.message
+        if (vagas <= 0) {
+            avisoLimite?.let { registrarErroAnexo(chave, it) }
+            return false
+        }
+        atualizarRascunhoAnexos(chave) { it.copy(preparando = true, erro = avisoLimite) }
+        escopoSessao.launch {
+            try {
+                for (preparar in preparos.take(vagas)) {
+                    try {
+                        val anexo = withContext(Dispatchers.IO) { preparar() }
+                        atualizarRascunhoAnexos(chave) { it.copy(anexos = it.anexos + anexo) }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        val mensagem = e.message ?: "Não foi possível preparar o anexo."
+                        registrarErroAnexo(chave, listOfNotNull(avisoLimite, mensagem).distinct().joinToString(" "))
+                    }
+                }
+            } finally {
+                atualizarRascunhoAnexos(chave) { it.copy(preparando = false) }
+            }
+        }
+        return true
+    }
+
+    internal fun removerAnexo(chave: Pair<String?, String>, id: String) {
+        val atual = _rascunhosAnexos.value[chave] ?: return
+        if (atual.enviando) return
+        val anexo = atual.anexos.firstOrNull { it.idLocal == id } ?: return
+        atualizarRascunhoAnexos(chave) { it.copy(anexos = it.anexos - anexo, erro = null) }
+        escopoSessao.launch(Dispatchers.IO) { anexo.limparArquivos() }
+    }
+
+    internal fun enviarMensagemCompositor(chave: Pair<String?, String>, texto: String) {
+        val destino = repo
+        val conversa = chave.second
+        val atual = _rascunhosAnexos.value[chave] ?: RascunhoAnexosConversa()
+        if (atual.enviando || atual.preparando) return
+        if (atual.anexos.isEmpty()) {
+            escopoSessao.launch { destino.enviarMensagem(conversa, texto) }
+            return
+        }
+        atualizarRascunhoAnexos(chave) { it.copy(enviando = true, erro = null) }
+        escopoSessao.launch {
+            try {
+                destino.enviarMensagem(conversa, texto, atual.anexos)
+                atualizarRascunhoAnexos(chave) { it.copy(anexos = emptyList()) }
+            } catch (_: EnvioAnexosCancelado) {
+                atualizarRascunhoAnexos(chave) { it.copy(legendaCancelada = texto.takeIf(String::isNotBlank)) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                atualizarRascunhoAnexos(chave) {
+                    it.copy(
+                        legendaCancelada = texto.takeIf(String::isNotBlank),
+                        erro = e.message ?: "Não foi possível enviar os anexos.",
+                    )
+                }
+            } finally {
+                atualizarRascunhoAnexos(chave) { it.copy(enviando = false) }
+            }
+        }
+    }
+
+    private fun atualizarRascunhoAnexos(
+        chave: Pair<String?, String>,
+        mudar: (RascunhoAnexosConversa) -> RascunhoAnexosConversa,
+    ) {
+        val rascunhos = _rascunhosAnexos.value
+        val novo = mudar(rascunhos[chave] ?: RascunhoAnexosConversa())
+        _rascunhosAnexos.value = if (novo == RascunhoAnexosConversa()) rascunhos - chave
+            else rascunhos + (chave to novo)
     }
 
     fun escolherTema(tema: Tema) {

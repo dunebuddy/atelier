@@ -20,11 +20,21 @@ enum class CodigoErroTransporte {
     INGRESSO_CANCELADO,
     INGRESSO_INEXISTENTE,
     TELA_RECUSADA,
+    UPLOAD_INVALIDO,
+    UPLOAD_RECUSADO,
 }
 
-/** Erro do transporte nativo; [message] já vem em português, pronta para a tela. */
-class ErroTransporte(val codigo: CodigoErroTransporte, mensagem: String, causa: Throwable? = null) :
-    Exception(mensagem, causa)
+/**
+ * Erro do transporte nativo; [message] já vem em português, pronta para a tela. Em
+ * [CodigoErroTransporte.UPLOAD_RECUSADO], [codigoServidor] traz o código estável do PC
+ * (ex.: `sha_divergente`) e [message] só a parte legível.
+ */
+class ErroTransporte(
+    val codigo: CodigoErroTransporte,
+    mensagem: String,
+    causa: Throwable? = null,
+    val codigoServidor: String? = null,
+) : Exception(mensagem, causa)
 
 data class QrNativo(
     val versao: Int,
@@ -118,6 +128,29 @@ interface TransporteNativo {
     @Throws(ErroTransporte::class) fun receberQuadroUrgente(timeoutMs: Int): String?
 
     @Throws(ErroTransporte::class) fun baixarTransferenciaP0(descritorJson: String): ByteArray
+
+    /** Abre um upload de anexo no PC (`conversa_upload_iniciar`); [sha256] é o hash hex do arquivo inteiro. */
+    @Throws(ErroTransporte::class)
+    fun iniciarUploadAnexo(
+        bancadaId: String,
+        conversaUuid: String,
+        geracaoEsperada: Long,
+        nome: String,
+        mime: String?,
+        tamanhoBytes: Long,
+        sha256: String,
+    ): UploadIniciadoTransporte
+
+    /** Envia um chunk (até 512 KiB) do upload e devolve a confirmação do PC. */
+    @Throws(ErroTransporte::class)
+    fun enviarChunkUploadAnexo(uploadId: String, indice: Long, dados: ByteArray): UploadChunkAckTransporte
+
+    /** Fecha o upload: o PC confere o SHA-256 do arquivo inteiro e devolve o anexo montado. */
+    @Throws(ErroTransporte::class)
+    fun finalizarUploadAnexo(uploadId: String, geracaoEsperada: Long): UploadFinalizadoTransporte
+
+    /** Descarta um upload em andamento no PC. */
+    @Throws(ErroTransporte::class) fun cancelarUploadAnexo(uploadId: String)
 
     fun desconectar()
 

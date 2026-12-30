@@ -16,4 +16,5 @@ data class EventoConversa(
     val agente: String? = null,
     /** Todos os arquivos editados no turno (o primeiro é [arquivo]). */
     val arquivos: List<String> = emptyList(),
+    val anexos: List<AnexoMensagem> = emptyList(),
 )

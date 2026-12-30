@@ -387,6 +387,70 @@ const LIMITE_EVENTOS_HTTP_PADRAO: usize = 100;
 const LIMITE_EVENTOS_HTTP_MAX: usize = 500;
 /// Orçamento máximo (em bytes) por página em `GET /api/conversas/{id}/eventos`.
 const MAX_BYTES_EVENTOS_HTTP: usize = 2_000_000;
+/// Imagem anexada por caminho (sem `base64`) até este tamanho vai inteira ao agente como bloco `image`.
+pub const MAX_BYTES_IMAGEM_INLINE: u64 = 5 * 1024 * 1024;
+/// Texto do bloco textual quando a mensagem é só anexo (sem legenda).
+pub const TEXTO_ANEXO_SEM_LEGENDA: &str = "[Anexo enviado]";
+
+/// MIME de PNG, JPEG, GIF ou WebP pelos primeiros bytes (os únicos formatos mandados ao agente como imagem).
+pub fn mime_imagem_por_magica(b: &[u8]) -> Option<&'static str> {
+    if b.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if b.starts_with(b"\xff\xd8\xff") {
+        Some("image/jpeg")
+    } else if b.starts_with(b"GIF87a") || b.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if b.len() >= 12 && &b[..4] == b"RIFF" && &b[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+/// Bloco `image` de uma imagem anexada só pelo caminho: lida agora, até [`MAX_BYTES_IMAGEM_INLINE`] (a leitura para
+/// em `MAX + 1` byte: nada maior entra na memória, mesmo que o arquivo cresça entre o `stat` e a leitura), com o MIME
+/// **só pelos bytes** (PNG/JPEG/GIF/WebP). `None` (vira `resource_link`): grande demais, ilegível ou outro formato,
+/// diga o que disser o `mime` do anexo ou a extensão.
+fn bloco_imagem_de_caminho(caminho: &str) -> Option<Value> {
+    use base64::Engine;
+    use std::io::Read;
+    let f = std::fs::File::open(caminho).ok()?;
+    if !f.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    f.take(MAX_BYTES_IMAGEM_INLINE + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > MAX_BYTES_IMAGEM_INLINE {
+        return None;
+    }
+    let mime = mime_imagem_por_magica(&bytes)?;
+    let dados = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Some(json!({ "type": "image", "data": dados, "mimeType": mime }))
+}
+
+/// Blocos ACP dos anexos de uma mensagem: imagem colada (`base64`) ou imagem por caminho (até 5 MiB, se o agente
+/// aceita imagem) viram `image`; o resto com caminho vira `resource_link`.
+pub fn blocos_de_anexos(anexos: &[Value], aceita_imagem: bool) -> Vec<Value> {
+    let mut blocos = Vec::new();
+    for a in anexos {
+        match a["tipo"].as_str() {
+            Some("imagem") if a["base64"].is_string() => {
+                blocos.push(json!({ "type": "image", "data": a["base64"], "mimeType": a["mime"].as_str().unwrap_or("image/png") }))
+            }
+            _ if a["caminho"].is_string() => {
+                let c = a["caminho"].as_str().unwrap_or("");
+                if a["tipo"] == "imagem" && aceita_imagem && let Some(b) = bloco_imagem_de_caminho(c) {
+                    blocos.push(b);
+                    continue;
+                }
+                let uri = if cfg!(windows) { format!("file:///{}", c.replace('\\', "/")) } else { format!("file://{c}") };
+                blocos.push(json!({ "type": "resource_link", "uri": uri, "name": a["nome"].as_str().unwrap_or(c) }));
+            }
+            _ => {}
+        }
+    }
+    blocos
+}
 
 impl Quadro {
     fn resumo(&self) -> Value {
@@ -3545,6 +3609,8 @@ impl Ator {
         let ja_enviados: HashSet<String> = anexos.iter().filter_map(|a| a["caminho"].as_str().map(String::from)).collect();
         let (blocos_ref, imagens_anexadas) = referencias::blocos_de_imagens(&referencias, self.aceita_imagem, &ja_enviados);
         let mensagem = referencias::formatar_prompt(&texto, &referencias, &imagens_anexadas);
+        // só uma foto, sem legenda: o bloco de texto nunca vai vazio (há agente ACP que recusa)
+        let mensagem = if mensagem.trim().is_empty() && !anexos.is_empty() { TEXTO_ANEXO_SEM_LEGENDA.to_string() } else { mensagem };
         let mut corpo = mensagem.clone();
         // compactar uma sessão vazia não diz nada ao agente: a história espera a próxima mensagem
         let compactar = oculto && texto == "/compact";
@@ -3613,21 +3679,12 @@ impl Ator {
         if let Some(n) = i_usuario.filter(|_| !cru && !compactar).and_then(|i| self.q(|q| pendencias::nota_de_perguntas_abertas(&q.eventos, i))) {
             corpo = format!("{n}\n\n{corpo}");
         }
+        if corpo.trim().is_empty() && !anexos.is_empty() {
+            corpo = TEXTO_ANEXO_SEM_LEGENDA.to_string();
+        }
         let mut blocos = vec![json!({ "type": "text", "text": corpo })];
         blocos.extend(blocos_ref);
-        for a in &anexos {
-            match a["tipo"].as_str() {
-                Some("imagem") if a["base64"].is_string() => {
-                    blocos.push(json!({ "type": "image", "data": a["base64"], "mimeType": a["mime"].as_str().unwrap_or("image/png") }))
-                }
-                _ if a["caminho"].is_string() => {
-                    let c = a["caminho"].as_str().unwrap_or("");
-                    let uri = if cfg!(windows) { format!("file:///{}", c.replace('\\', "/")) } else { format!("file://{c}") };
-                    blocos.push(json!({ "type": "resource_link", "uri": uri, "name": a["nome"].as_str().unwrap_or(c) }));
-                }
-                _ => {}
-            }
-        }
+        blocos.extend(blocos_de_anexos(&anexos, self.aceita_imagem));
         // o lembrete do Orquestrar entra só aqui, no fim do turno, depois de a mensagem estar no fio e no banco: não vai ao
         // balão do Paulo, à fila nem ao sync, e como é o último bloco o prefixo do cache de prompt não muda
         let reforco = self.direta.ultimo_turno_direto_sem_despacho;
@@ -8061,5 +8118,78 @@ mod testes_orquestrar_lembrete {
         ator.somar_nota("[atelier] antiga".into());
         ator.somar_nota("[atelier] nova".into());
         assert_eq!(ator.nota.as_deref(), Some("[atelier] antiga\n\n[atelier] nova"));
+    }
+}
+
+#[cfg(test)]
+mod testes_blocos_de_anexos {
+    use super::*;
+    use base64::Engine;
+
+    fn png_minimo() -> Vec<u8> {
+        let mut v = b"\x89PNG\r\n\x1a\n".to_vec();
+        v.extend_from_slice(&[0u8; 32]);
+        v
+    }
+
+    #[test]
+    fn imagem_por_caminho_vira_bloco_image_ate_5_mib() {
+        let dir = std::env::temp_dir().join(format!("atelier-blocos-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let foto = dir.join("foto.jpg");
+        // bytes de PNG com extensão .jpg e mime errado: vale o que os bytes dizem
+        std::fs::write(&foto, png_minimo()).unwrap();
+        let a = json!({ "tipo": "imagem", "nome": "foto.jpg", "caminho": foto.to_string_lossy(), "mime": "image/jpeg" });
+        let b = blocos_de_anexos(std::slice::from_ref(&a), true);
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0]["type"], "image");
+        assert_eq!(b[0]["mimeType"], "image/png");
+        let volta = base64::engine::general_purpose::STANDARD.decode(b[0]["data"].as_str().unwrap()).unwrap();
+        assert_eq!(volta, png_minimo());
+
+        // agente sem imagem: resource_link
+        let b = blocos_de_anexos(std::slice::from_ref(&a), false);
+        assert_eq!(b[0]["type"], "resource_link");
+
+        // acima de 5 MiB: resource_link
+        let grande = dir.join("grande.png");
+        let mut g = png_minimo();
+        g.resize((MAX_BYTES_IMAGEM_INLINE + 1) as usize, 0);
+        std::fs::write(&grande, &g).unwrap();
+        let ag = json!({ "tipo": "imagem", "nome": "grande.png", "caminho": grande.to_string_lossy() });
+        assert_eq!(blocos_de_anexos(&[ag], true)[0]["type"], "resource_link");
+
+        // "imagem" que não é PNG/JPEG/GIF/WebP (ex.: SVG): resource_link
+        let svg = dir.join("x.svg");
+        std::fs::write(&svg, b"<svg xmlns='http://www.w3.org/2000/svg'/>").unwrap();
+        let asvg = json!({ "tipo": "imagem", "nome": "x.svg", "caminho": svg.to_string_lossy(), "mime": "image/svg+xml" });
+        assert_eq!(blocos_de_anexos(&[asvg], true)[0]["type"], "resource_link");
+
+        // mime e extensão de imagem, mas os bytes não são: resource_link (só os bytes decidem)
+        let falsa = dir.join("falsa.png");
+        std::fs::write(&falsa, b"nao sou imagem nenhuma").unwrap();
+        let afalsa = json!({ "tipo": "imagem", "nome": "falsa.png", "caminho": falsa.to_string_lossy(), "mime": "image/png" });
+        assert_eq!(blocos_de_anexos(&[afalsa], true)[0]["type"], "resource_link");
+
+        // arquivo comum: resource_link; imagem colada (base64): image como antes
+        let pdf = dir.join("doc.pdf");
+        std::fs::write(&pdf, b"%PDF-1.7").unwrap();
+        let apdf = json!({ "tipo": "arquivo", "nome": "doc.pdf", "caminho": pdf.to_string_lossy() });
+        let colada = json!({ "tipo": "imagem", "base64": "AAAA", "mime": "image/gif" });
+        let b = blocos_de_anexos(&[apdf, colada], true);
+        assert_eq!(b[0]["type"], "resource_link");
+        assert_eq!(b[0]["name"], "doc.pdf");
+        assert_eq!(b[1], json!({ "type": "image", "data": "AAAA", "mimeType": "image/gif" }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn magica_das_imagens() {
+        assert_eq!(mime_imagem_por_magica(b"\xff\xd8\xff\xdb"), Some("image/jpeg"));
+        assert_eq!(mime_imagem_por_magica(b"GIF87a"), Some("image/gif"));
+        assert_eq!(mime_imagem_por_magica(b"RIFF1234WEBPVP8 "), Some("image/webp"));
+        assert_eq!(mime_imagem_por_magica(b"RIFF1234WAVE"), None);
+        assert_eq!(mime_imagem_por_magica(b"<svg"), None);
+        assert_eq!(TEXTO_ANEXO_SEM_LEGENDA, "[Anexo enviado]");
     }
 }

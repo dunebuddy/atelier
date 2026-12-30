@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex as MutexSync, MutexGuard};
 use std::time::Duration;
 
@@ -17,6 +17,17 @@ const CAPACIDADE_CANAL_REDE: usize = 256;
 const CAPACIDADE_FILA_QUADROS: usize = 512;
 const MAX_ATRASOS_PENDENTES: usize = 64;
 const PRAZO_ENVIO: Duration = Duration::from_secs(5);
+/// Prazo da resposta de um RPC de upload (rede móvel/Tailscale; o PC calcula SHA-256 do chunk e,
+/// no `finalizar`, do arquivo inteiro). Vale depois de o quadro já ter entrado na fila de envio.
+const PRAZO_RESPOSTA_UPLOAD: Duration = Duration::from_secs(15);
+/// Tipos de resposta do upload chunked. Têm roteamento próprio por `request_uuid` e nunca entram
+/// na fila genérica de eventos (uma resposta tardia, depois de timeout/cancelamento, é descartada).
+const TIPOS_RESPOSTA_UPLOAD: [&str; 4] = [
+    "conversa_upload_iniciar_resp",
+    "conversa_upload_chunk_resp",
+    "conversa_upload_finalizar_resp",
+    "conversa_upload_cancelar_resp",
+];
 const PRAZO_VAGA_CRITICA: Duration = Duration::from_secs(2);
 const PRAZO_DRENAGEM_ENCERRAMENTO: Duration = Duration::from_millis(100);
 
@@ -402,12 +413,25 @@ impl Drop for FecharAoSair {
 }
 
 type RespostaP0 = Arc<MutexSync<Option<(String, oneshot::Sender<String>)>>>;
+/// Respostas de upload pendentes, por `request_uuid`. Vários RPCs podem esperar ao mesmo tempo.
+type RespostasUpload = Arc<MutexSync<HashMap<String, oneshot::Sender<String>>>>;
+
+/// Ao cair (fim normal, erro de transporte ou `abort` da tarefa), descarta todos os `Sender`
+/// pendentes: cada RPC de upload à espera acorda na hora com `Desconectado`.
+struct AcordarUploadsAoSair(RespostasUpload);
+
+impl Drop for AcordarUploadsAoSair {
+    fn drop(&mut self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
 
 pub(crate) struct CanalUrgente {
     tx: mpsc::Sender<Vec<u8>>,
     fila: Arc<FilaQuadros>,
     vida: watch::Receiver<()>,
     resposta_p0: RespostaP0,
+    respostas_upload: RespostasUpload,
     pub transferencia: Mutex<()>,
 }
 
@@ -420,11 +444,13 @@ impl CanalUrgente {
         let fila = FilaQuadros::nova();
         let (vida_tx, vida) = watch::channel(());
         let resposta_p0 = RespostaP0::default();
+        let respostas_upload = RespostasUpload::default();
         let canal = Arc::new(Self {
             tx,
             fila: Arc::clone(&fila),
             vida,
             resposta_p0: Arc::clone(&resposta_p0),
+            respostas_upload: Arc::clone(&respostas_upload),
             transferencia: Mutex::new(()),
         });
         let limite = conexao.limite_frame;
@@ -433,7 +459,8 @@ impl CanalUrgente {
             // já seja `false` no instante em que `fechar()` acordar consumidores em `receber()`.
             let _fechar = FecharAoSair(Arc::clone(&fila));
             let _vida = vida_tx;
-            let mut dist = std::pin::pin!(distribuir_quadros(rx, fila, resposta_p0));
+            let _uploads = AcordarUploadsAoSair(Arc::clone(&respostas_upload));
+            let mut dist = std::pin::pin!(distribuir_quadros(rx, fila, resposta_p0, respostas_upload));
             let mut hb = std::pin::pin!(executar_loop_heartbeat(
                 conexao.into_inner(),
                 limite,
@@ -522,6 +549,58 @@ impl CanalUrgente {
     }
 }
 
+impl CanalUrgente {
+    /// RPC de upload: registra a espera por `request_uuid`, enfileira o quadro e aguarda a
+    /// resposta roteada pelo despachante. Não serializa com outros RPCs. A entrada pendente sai
+    /// do mapa em qualquer desfecho (resposta, timeout, erro de envio, desconexão ou cancelamento
+    /// do futuro).
+    pub(crate) async fn pedir_upload(
+        &self,
+        id: String,
+        json: String,
+    ) -> Result<String, ErroCompanionFfi> {
+        self.pedir_upload_com_prazo(id, json, PRAZO_RESPOSTA_UPLOAD)
+            .await
+    }
+
+    async fn pedir_upload_com_prazo(
+        &self,
+        id: String,
+        json: String,
+        prazo_resposta: Duration,
+    ) -> Result<String, ErroCompanionFfi> {
+        struct LimparRespostaUpload<'a>(&'a RespostasUpload, String);
+        impl Drop for LimparRespostaUpload<'_> {
+            fn drop(&mut self) {
+                self.0.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.1);
+            }
+        }
+
+        if !self.conectado() {
+            return Err(ErroCompanionFfi::Desconectado);
+        }
+        let (tx, rx) = oneshot::channel();
+        self.respostas_upload
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.clone(), tx);
+        let _limpar = LimparRespostaUpload(&self.respostas_upload, id);
+        // Se a conexão caiu entre a checagem e o registro, o mapa já foi esvaziado: sem este
+        // segundo teste a espera só terminaria no prazo.
+        if !self.conectado() {
+            return Err(ErroCompanionFfi::Desconectado);
+        }
+        self.enviar(json).await?;
+        let mut vida = self.vida.clone();
+        tokio::select! {
+            biased;
+            quadro = rx => quadro.map_err(|_| ErroCompanionFfi::Desconectado),
+            _ = vida.changed() => Err(ErroCompanionFfi::Desconectado),
+            _ = tokio::time::sleep(prazo_resposta) => Err(ErroCompanionFfi::PrazoEsgotado),
+        }
+    }
+}
+
 fn quadro_valido(json: &str) -> bool {
     serde_json::from_str::<Cabecalho>(json).is_ok_and(|q| !q.tipo.is_empty())
 }
@@ -530,6 +609,7 @@ async fn distribuir_quadros(
     mut rx: mpsc::Receiver<Vec<u8>>,
     fila: Arc<FilaQuadros>,
     resposta_p0: RespostaP0,
+    respostas_upload: RespostasUpload,
 ) {
     while let Some(bytes) = rx.recv().await {
         let Ok(json) = String::from_utf8(bytes) else {
@@ -552,6 +632,20 @@ async fn distribuir_quadros(
                 continue;
             }
         }
+        if TIPOS_RESPOSTA_UPLOAD.contains(&cabecalho.tipo.as_str()) {
+            // Slot próprio: entrega a quem espera esse `request_uuid`; sem dono (timeout,
+            // cancelamento ou resposta desconhecida) o quadro é descartado, nunca vai à fila.
+            let dono = cabecalho.request_uuid.as_deref().and_then(|id| {
+                respostas_upload
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(id)
+            });
+            if let Some(responder) = dono {
+                let _ = responder.send(json);
+            }
+            continue;
+        }
         let entrada = EntradaFila::nova(&cabecalho.tipo, json);
         if !fila.enfileirar(entrada).await {
             return;
@@ -559,16 +653,19 @@ async fn distribuir_quadros(
     }
 }
 
+/// Apoio compartilhado pelos testes do canal e do upload: um `CanalUrgente` real sobre TCP local.
 #[cfg(test)]
-mod tests {
+pub(crate) mod apoio_teste {
     use super::*;
-    use atelier_rede_protocolo::rede::transporte::{QuadroTransporte, escrever_frame};
+    use atelier_rede_protocolo::rede::transporte::{
+        QuadroTransporte, escrever_frame, ler_frame,
+    };
     use atelier_rede_protocolo::rede::{
         AtestadoVigencia, CabecaLog, CanalTransporte, PapelDispositivo,
     };
     use tokio::net::{TcpListener, TcpStream};
 
-    async fn abrir_par_tcp() -> (Arc<CanalUrgente>, JoinHandle<()>, TcpStream) {
+    pub(crate) async fn abrir_par_tcp() -> (Arc<CanalUrgente>, JoinHandle<()>, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (cliente, servidor) = tokio::join!(TcpStream::connect(addr), listener.accept());
@@ -600,16 +697,38 @@ mod tests {
         (canal, tarefa, servidor)
     }
 
-    async fn enviar_dados_servidor(servidor: &mut TcpStream, bytes: Vec<u8>) {
+    pub(crate) async fn enviar_dados_servidor(servidor: &mut TcpStream, bytes: Vec<u8>) {
         let quadro = QuadroTransporte::Dados(bytes).codificar();
         escrever_frame(servidor, &quadro, LIMITE_FRAME_PADRAO)
             .await
             .unwrap();
     }
 
-    async fn enviar_json_servidor(servidor: &mut TcpStream, valor: &Value) {
+    pub(crate) async fn enviar_json_servidor(servidor: &mut TcpStream, valor: &Value) {
         enviar_dados_servidor(servidor, valor.to_string().into_bytes()).await;
     }
+
+    /// Lê o próximo quadro de dados que o cliente escreveu, ignorando Ping/Pong do heartbeat.
+    pub(crate) async fn ler_json_cliente(servidor: &mut TcpStream) -> Value {
+        loop {
+            let bruto = tokio::time::timeout(
+                Duration::from_secs(5),
+                ler_frame(servidor, LIMITE_FRAME_PADRAO),
+            )
+            .await
+            .expect("o cliente deveria ter escrito um quadro")
+            .unwrap();
+            if let QuadroTransporte::Dados(bytes) = QuadroTransporte::decodificar(&bruto).unwrap() {
+                return serde_json::from_slice(&bytes).unwrap();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::apoio_teste::*;
+    use super::*;
 
     async fn drenar_disponiveis(canal: &CanalUrgente) -> Vec<Value> {
         let mut saida = Vec::new();
@@ -838,6 +957,198 @@ mod tests {
         assert_eq!(atrasos[0]["bancada_id"], "ws-crit");
         assert_eq!(atrasos[0]["conversa_uuid"], "conv-crit");
 
+        tarefa.abort();
+    }
+
+    fn pendentes(canal: &CanalUrgente) -> usize {
+        canal.respostas_upload.lock().unwrap().len()
+    }
+
+    fn resp_upload(tipo: &str, id: &str) -> Value {
+        json!({ "tipo": tipo, "request_uuid": id, "ok": true })
+    }
+
+    async fn esperar_pendentes(canal: &CanalUrgente, n: usize) {
+        for _ in 0..200 {
+            if pendentes(canal) == n {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("esperava {n} respostas de upload pendentes, há {}", pendentes(canal));
+    }
+
+    fn pedido_upload(tipo: &str, id: &str) -> String {
+        json!({ "tipo": tipo, "request_uuid": id }).to_string()
+    }
+
+    #[tokio::test]
+    async fn upload_roteia_respostas_por_request_uuid_fora_de_ordem_sem_poluir_a_fila() {
+        let (canal, tarefa, mut servidor) = abrir_par_tcp().await;
+        let c1 = Arc::clone(&canal);
+        let c2 = Arc::clone(&canal);
+        let a = tokio::spawn(async move {
+            c1.pedir_upload("req-a".into(), pedido_upload("conversa_upload_chunk", "req-a")).await
+        });
+        let b = tokio::spawn(async move {
+            c2.pedir_upload("req-b".into(), pedido_upload("conversa_upload_finalizar", "req-b")).await
+        });
+        esperar_pendentes(&canal, 2).await;
+        // O cliente realmente escreveu os dois pedidos.
+        let mut vistos = vec![
+            ler_json_cliente(&mut servidor).await["request_uuid"].as_str().unwrap().to_owned(),
+            ler_json_cliente(&mut servidor).await["request_uuid"].as_str().unwrap().to_owned(),
+        ];
+        vistos.sort();
+        assert_eq!(vistos, ["req-a", "req-b"]);
+        // Respostas na ordem inversa.
+        enviar_json_servidor(&mut servidor, &resp_upload("conversa_upload_finalizar_resp", "req-b")).await;
+        enviar_json_servidor(&mut servidor, &resp_upload("conversa_upload_chunk_resp", "req-a")).await;
+        let ra: Value = serde_json::from_str(&a.await.unwrap().unwrap()).unwrap();
+        let rb: Value = serde_json::from_str(&b.await.unwrap().unwrap()).unwrap();
+        assert_eq!((ra["tipo"].as_str(), ra["request_uuid"].as_str()), (Some("conversa_upload_chunk_resp"), Some("req-a")));
+        assert_eq!((rb["tipo"].as_str(), rb["request_uuid"].as_str()), (Some("conversa_upload_finalizar_resp"), Some("req-b")));
+        assert_eq!(pendentes(&canal), 0);
+        // Um quadro comum enviado depois ainda chega pela fila; as respostas de upload, não.
+        enviar_json_servidor(&mut servidor, &json!({ "tipo": "sinal_atencao", "marca": 1 })).await;
+        let fila = drenar_disponiveis(&canal).await;
+        assert_eq!(fila, vec![json!({ "tipo": "sinal_atencao", "marca": 1 })]);
+        tarefa.abort();
+    }
+
+    #[tokio::test]
+    async fn upload_roteia_os_quatro_tipos_de_resposta() {
+        let (canal, tarefa, mut servidor) = abrir_par_tcp().await;
+        for tipo in TIPOS_RESPOSTA_UPLOAD {
+            let id = format!("req-{tipo}");
+            let c = Arc::clone(&canal);
+            let id2 = id.clone();
+            let espera = tokio::spawn(async move {
+                c.pedir_upload(id2.clone(), pedido_upload("conversa_upload_iniciar", &id2)).await
+            });
+            esperar_pendentes(&canal, 1).await;
+            enviar_json_servidor(&mut servidor, &resp_upload(tipo, &id)).await;
+            let resp: Value = serde_json::from_str(&espera.await.unwrap().unwrap()).unwrap();
+            assert_eq!(resp["tipo"], tipo);
+        }
+        assert!(drenar_disponiveis(&canal).await.is_empty());
+        tarefa.abort();
+    }
+
+    #[tokio::test]
+    async fn upload_timeout_limpa_pendente_e_resposta_tardia_e_descartada() {
+        let (canal, tarefa, mut servidor) = abrir_par_tcp().await;
+        let r = canal
+            .pedir_upload_com_prazo(
+                "req-lento".into(),
+                pedido_upload("conversa_upload_chunk", "req-lento"),
+                Duration::from_millis(80),
+            )
+            .await;
+        assert_eq!(r, Err(ErroCompanionFfi::PrazoEsgotado));
+        assert_eq!(pendentes(&canal), 0, "o timeout limpa a entrada pendente");
+        // A resposta chega tarde: não vai para a fila genérica e não derruba a sessão.
+        enviar_json_servidor(&mut servidor, &resp_upload("conversa_upload_chunk_resp", "req-lento")).await;
+        // Resposta de upload sem nenhum pedido (request_uuid desconhecido) também é descartada.
+        enviar_json_servidor(&mut servidor, &resp_upload("conversa_upload_cancelar_resp", "desconhecido")).await;
+        enviar_json_servidor(&mut servidor, &json!({ "tipo": "conversa_upload_iniciar_resp", "ok": true })).await;
+        assert!(drenar_disponiveis(&canal).await.is_empty());
+        assert!(canal.conectado());
+        // O canal continua útil para o próximo RPC.
+        let c = Arc::clone(&canal);
+        let prox = tokio::spawn(async move {
+            c.pedir_upload("req-novo".into(), pedido_upload("conversa_upload_chunk", "req-novo")).await
+        });
+        esperar_pendentes(&canal, 1).await;
+        enviar_json_servidor(&mut servidor, &resp_upload("conversa_upload_chunk_resp", "req-novo")).await;
+        assert!(prox.await.unwrap().is_ok());
+        tarefa.abort();
+    }
+
+    #[tokio::test]
+    async fn upload_cancelamento_do_futuro_limpa_pendente() {
+        let (canal, tarefa, _servidor) = abrir_par_tcp().await;
+        let c = Arc::clone(&canal);
+        let espera = tokio::spawn(async move {
+            c.pedir_upload("req-x".into(), pedido_upload("conversa_upload_chunk", "req-x")).await
+        });
+        esperar_pendentes(&canal, 1).await;
+        espera.abort();
+        let _ = espera.await;
+        esperar_pendentes(&canal, 0).await;
+        tarefa.abort();
+    }
+
+    #[tokio::test]
+    async fn upload_erro_de_envio_limpa_pendente() {
+        let (canal, tarefa, _servidor) = abrir_par_tcp().await;
+        // Sem `tipo`: `enviar` recusa antes de escrever.
+        let r = canal.pedir_upload("req-ruim".into(), "{\"request_uuid\":\"req-ruim\"}".into()).await;
+        assert_eq!(r, Err(ErroCompanionFfi::QuadroInvalido));
+        assert_eq!(pendentes(&canal), 0);
+        // Maior que o limite do frame.
+        let grande = json!({ "tipo": "conversa_upload_chunk", "request_uuid": "r", "x": "a".repeat(LIMITE_FRAME_PADRAO) });
+        let r = canal.pedir_upload("r".into(), grande.to_string()).await;
+        assert_eq!(r, Err(ErroCompanionFfi::QuadroInvalido));
+        assert_eq!(pendentes(&canal), 0);
+        tarefa.abort();
+    }
+
+    #[tokio::test]
+    async fn upload_desconexao_acorda_todos_os_pendentes_na_hora() {
+        let (canal, tarefa, servidor) = abrir_par_tcp().await;
+        let mut esperas = Vec::new();
+        for i in 0..3 {
+            let c = Arc::clone(&canal);
+            esperas.push(tokio::spawn(async move {
+                let id = format!("req-{i}");
+                c.pedir_upload(id.clone(), pedido_upload("conversa_upload_chunk", &id)).await
+            }));
+        }
+        esperar_pendentes(&canal, 3).await;
+        let inicio = tokio::time::Instant::now();
+        drop(servidor);
+        for espera in esperas {
+            assert_eq!(espera.await.unwrap(), Err(ErroCompanionFfi::Desconectado));
+        }
+        assert!(
+            inicio.elapsed() < Duration::from_secs(3),
+            "a desconexão não pode esperar o prazo de resposta"
+        );
+        esperar_pendentes(&canal, 0).await;
+        let _ = tarefa.await;
+    }
+
+    #[tokio::test]
+    async fn upload_em_canal_ja_desconectado_falha_sem_deixar_pendente() {
+        let (canal, tarefa, servidor) = abrir_par_tcp().await;
+        drop(servidor);
+        let _ = tarefa.await;
+        let r = canal
+            .pedir_upload("req-y".into(), pedido_upload("conversa_upload_chunk", "req-y"))
+            .await;
+        assert_eq!(r, Err(ErroCompanionFfi::Desconectado));
+        assert_eq!(pendentes(&canal), 0);
+    }
+
+    #[tokio::test]
+    async fn upload_nao_interfere_com_o_slot_p0_nem_com_a_fila() {
+        let (canal, tarefa, mut servidor) = abrir_par_tcp().await;
+        let c = Arc::clone(&canal);
+        let p0 = tokio::spawn(async move {
+            c.pedir_chunk("req-p0".into(), pedido_upload("conversa_arquivo_chunk_pedido", "req-p0")).await
+        });
+        let c = Arc::clone(&canal);
+        let up = tokio::spawn(async move {
+            c.pedir_upload("req-up".into(), pedido_upload("conversa_upload_chunk", "req-up")).await
+        });
+        esperar_pendentes(&canal, 1).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        enviar_json_servidor(&mut servidor, &resp_upload("conversa_upload_chunk_resp", "req-up")).await;
+        enviar_json_servidor(&mut servidor, &resp_upload("conversa_arquivo_chunk_resp", "req-p0")).await;
+        assert!(up.await.unwrap().is_ok());
+        assert!(p0.await.unwrap().is_ok());
+        assert!(drenar_disponiveis(&canal).await.is_empty());
         tarefa.abort();
     }
 }

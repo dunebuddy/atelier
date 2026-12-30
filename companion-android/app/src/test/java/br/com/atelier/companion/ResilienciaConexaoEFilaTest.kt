@@ -7,6 +7,17 @@ import br.com.atelier.companion.data.wire.MesaResumoWire
 import br.com.atelier.companion.data.wire.QuadroRpc
 import br.com.atelier.companion.data.wire.RpcCompanionRepository
 import br.com.atelier.companion.model.CapacidadesConversa
+import br.com.atelier.companion.model.AnexoRascunho
+import br.com.atelier.companion.model.EnvioAnexosCancelado
+import br.com.atelier.companion.model.TAMANHO_CHUNK_ANEXO
+import br.com.atelier.companion.platform.network.UploadChunkAckTransporte
+import br.com.atelier.companion.platform.network.UploadFinalizadoTransporte
+import br.com.atelier.companion.platform.network.UploadIniciadoTransporte
+import java.io.File
+import java.security.MessageDigest
+import org.junit.Assert.assertArrayEquals
+import org.junit.Rule
+import org.junit.rules.TemporaryFolder
 import br.com.atelier.companion.platform.network.BackoffReconexao
 import br.com.atelier.companion.platform.network.CodigoErroTransporte
 import br.com.atelier.companion.platform.network.ErroTransporte
@@ -45,6 +56,8 @@ import org.junit.Test
  * merge/retry da fila de mensagens e blindagem do coletor RPC.
  */
 class ResilienciaConexaoEFilaTest {
+    @get:Rule val temporarios = TemporaryFolder()
+
     private class PonteControlavel : PonteTransporte {
         val _conectado = MutableStateFlow(true)
         override val conectado: StateFlow<Boolean> = _conectado
@@ -68,6 +81,64 @@ class ResilienciaConexaoEFilaTest {
                     capacidades = CapacidadesConversa(enviar = true),
                 )
             )
+        var antesDeReconectar: suspend () -> Unit = {}
+        var antesDaListagem: suspend () -> Unit = {}
+        var falharAssinatura = false
+        var capabilityUpload = false
+        var retomarNoIndice = 0L
+        var antesDoAck: suspend (String, Long) -> Unit = { _, _ -> }
+        var ultimaRespostaDeEnvioPerdida = false
+        val operacoesUpload = CopyOnWriteArrayList<String>()
+        val dadosEnviados = CopyOnWriteArrayList<ByteArray>()
+        private val arquivosEmUpload = mutableMapOf<String, UploadFinalizadoTransporte>()
+        private val sequenciaUploads = AtomicInteger()
+        var geracaoUploadEsperada = 1L
+
+        override suspend fun iniciarUploadAnexo(
+            bancadaId: String,
+            conversaUuid: String,
+            geracaoEsperada: Long,
+            nome: String,
+            mime: String?,
+            tamanhoBytes: Long,
+            sha256: String,
+        ): UploadIniciadoTransporte {
+            assertEquals("ws-1", bancadaId)
+            assertEquals("conv-ativa", conversaUuid)
+            assertEquals(geracaoUploadEsperada, geracaoEsperada)
+            val id = "upload-${sequenciaUploads.incrementAndGet()}"
+            val fim = UploadFinalizadoTransporte(id, nome, "arquivo", mime, tamanhoBytes, sha256, 1_800_000_060L)
+            arquivosEmUpload[id] = fim
+            operacoesUpload += "iniciar:$id"
+            val total = (tamanhoBytes + TAMANHO_CHUNK_ANEXO - 1) / TAMANHO_CHUNK_ANEXO
+            return UploadIniciadoTransporte(id, TAMANHO_CHUNK_ANEXO, total, retomarNoIndice, fim.expiraEm)
+        }
+
+        override suspend fun enviarChunkUploadAnexo(
+            uploadId: String,
+            indice: Long,
+            dados: ByteArray,
+        ): UploadChunkAckTransporte {
+            operacoesUpload += "chunk:$uploadId:$indice"
+            dadosEnviados += dados
+            antesDoAck(uploadId, indice)
+            val bytes = arquivosEmUpload.getValue(uploadId).tamanhoBytes
+            return UploadChunkAckTransporte(
+                uploadId, indice, indice + 1, (bytes + TAMANHO_CHUNK_ANEXO - 1) / TAMANHO_CHUNK_ANEXO,
+            )
+        }
+
+        override suspend fun finalizarUploadAnexo(uploadId: String, geracaoEsperada: Long): UploadFinalizadoTransporte {
+            assertEquals(geracaoUploadEsperada, geracaoEsperada)
+            operacoesUpload += "finalizar:$uploadId"
+            return arquivosEmUpload.getValue(uploadId)
+        }
+
+        override suspend fun cancelarUploadAnexo(uploadId: String) {
+            operacoesUpload += "cancelar:$uploadId"
+            arquivosEmUpload.remove(uploadId)
+        }
+
         var mesasNoPc: List<MesaResumoWire> =
             listOf(MesaResumoWire("geral", "Geral", aberta = true, ativa = true))
 
@@ -84,6 +155,7 @@ class ResilienciaConexaoEFilaTest {
 
         override suspend fun reconectar(rota: RotaRede): Boolean {
             reconexoesTentadas.incrementAndGet()
+            antesDeReconectar()
             if (falhasReconexaoRestantes > 0) {
                 falhasReconexaoRestantes--
                 _conectado.value = false
@@ -109,21 +181,33 @@ class ResilienciaConexaoEFilaTest {
                             rota = "LAN",
                             vigenciaAte = 1_900_000_000L,
                             workspacesAutorizados = listOf("ws-1"),
-                            capacidades = listOf("mesas_v2", "documento_listar"),
+                            capacidades = listOf("mesas_v2", "documento_listar") +
+                                if (capabilityUpload) listOf("conversa_upload_anexo") else emptyList(),
                         )
                     )
                 is QuadroRpc.ConversaListarReq ->
                     if (responderListagens) {
+                        antesDaListagem()
                         emitir(QuadroRpc.ConversaListarResp(q.requestUuid, true, conversasNoPc))
                     }
                 is QuadroRpc.CompanionMesasListarReq ->
                     if (responderListagens) {
+                        antesDaListagem()
                         emitir(QuadroRpc.CompanionMesasListarResp(q.requestUuid, true, mesasNoPc))
                     }
                 is QuadroRpc.ConversaPlanoReq ->
                     emitir(QuadroRpc.ConversaPlanoResp(q.requestUuid, true))
-                is QuadroRpc.ConversaAssinar -> aoAssinar?.invoke(q, this)
-                is QuadroRpc.ConversaCmd -> aoComando?.invoke(q, this)
+                is QuadroRpc.ConversaAssinar -> {
+                    if (falharAssinatura) return false
+                    aoAssinar?.invoke(q, this)
+                }
+                is QuadroRpc.ConversaCmd -> {
+                    if (ultimaRespostaDeEnvioPerdida) {
+                        ultimaRespostaDeEnvioPerdida = false
+                        return false
+                    }
+                    aoComando?.invoke(q, this)
+                }
                 else -> Unit
             }
             return true
@@ -147,11 +231,12 @@ class ResilienciaConexaoEFilaTest {
 
     private fun comRepo(
         timeoutMs: Long = 2_000L,
+        capabilityUpload: Boolean = false,
         bloco: suspend (RpcCompanionRepository, PonteControlavel, CoroutineScope) -> Unit,
     ) = runBlocking {
         val escopo = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-        val ponte = PonteControlavel()
-        var seq = 0
+        val ponte = PonteControlavel().apply { this.capabilityUpload = capabilityUpload }
+        val seq = AtomicInteger()
         val repo =
             RpcCompanionRepository(
                 ponte = ponte,
@@ -159,7 +244,7 @@ class ResilienciaConexaoEFilaTest {
                 workspaceId = "ws-1",
                 deviceId = "cel-1",
                 timeoutMs = timeoutMs,
-                gerarUuid = { "req-${++seq}" },
+                gerarUuid = { "req-${seq.incrementAndGet()}" },
                 agora = { 1_800_000_000L },
                 backoffReconexao = BackoffReconexao(baseMs = 20L, tetoMs = 60L, sorteio = { 0.0 }),
             )
@@ -286,17 +371,91 @@ class ResilienciaConexaoEFilaTest {
         }
 
     @Test
+    fun `primeiro plano aplica snapshot enquanto as duas listas aguardam resposta`() =
+        comRepo(timeoutMs = 5_000L) { repo, ponte, escopo ->
+            val conv = "conv-ativa"
+            repo.abrirConversa(conv)
+            aguardar { repo.mesas.value.isNotEmpty() }
+            val liberarListas = CompletableDeferred<Unit>()
+            val listasEmEspera = AtomicInteger()
+            ponte.antesDaListagem = {
+                listasEmEspera.incrementAndGet()
+                liberarListas.await()
+            }
+            ponte.aoAssinar = { q, p ->
+                assertEquals(conv, q.conversaUuid)
+                assertNull(q.ultimoEvento)
+                p.emitirBruto(
+                    """{"tipo":"conversa_streaming","bancada_id":"ws-1","conversa_uuid":"$conv","mandatario_geracao":1,
+                    "evento":{"op":"tudo","eventos":[{"tipo":"texto","texto":"Fio atualizado"}]}}"""
+                )
+            }
+
+            val retorno = escopo.async { repo.sincronizarAoVoltarAoPrimeiroPlano() }
+            try {
+                aguardar { listasEmEspera.get() == 2 && repo.eventos.value.singleOrNull()?.texto == "Fio atualizado" }
+                assertFalse(retorno.isCompleted)
+            } finally {
+                liberarListas.complete(Unit)
+            }
+            retorno.await()
+        }
+
+    @Test
+    fun `ack da pergunta recupera snapshot do fio sem repetir resposta`() =
+        comRepo { repo, ponte, _ ->
+            val conv = "conv-ativa"
+            repo.abrirConversa(conv)
+            ponte.emitirBruto(
+                """{"tipo":"conversa_streaming","bancada_id":"ws-1","conversa_uuid":"$conv","mandatario_geracao":1,
+                "evento":{"op":"ev","i":11,"ev":{"tipo":"pergunta","spec":{"pergunta":"Posso seguir?"}}}}"""
+            )
+            aguardar { repo.pergunta.value.evento == 11L }
+            ponte.aoComando = { cmd, p -> p.emitir(QuadroRpc.ConversaCmdResp(cmd.requestUuid, ok = true)) }
+            ponte.aoAssinar = { q, p ->
+                assertEquals(conv, q.conversaUuid)
+                assertNull(q.ultimoEvento)
+                p.emitirBruto(
+                    """{"tipo":"conversa_streaming","bancada_id":"ws-1","conversa_uuid":"$conv","mandatario_geracao":1,
+                    "evento":{"op":"tudo","eventos":[{"tipo":"texto","texto":"Continuei após a resposta"}]}}"""
+                )
+            }
+            val antes = ponte.enviadas.count { it is QuadroRpc.ConversaAssinar }
+
+            repo.responderPergunta(11L, "Sim")
+
+            aguardar { repo.eventos.value.any { it.texto == "Continuei após a resposta" } }
+            val comando = ponte.enviadas.filterIsInstance<QuadroRpc.ConversaCmd>().single()
+            assertEquals(AcaoConversaWire.Responder(11L, """"Sim""""), comando.acao)
+            assertEquals(antes + 1, ponte.enviadas.count { it is QuadroRpc.ConversaAssinar })
+        }
+
+    @Test
+    fun `abrir conversa novamente repete assinatura cujo envio falhou`() =
+        comRepo { repo, ponte, _ ->
+            ponte.falharAssinatura = true
+            repo.abrirConversa("conv-outra")
+            ponte.falharAssinatura = false
+            repo.abrirConversa("conv-outra")
+
+            assertEquals(2, ponte.enviadas.filterIsInstance<QuadroRpc.ConversaAssinar>()
+                .count { it.conversaUuid == "conv-outra" })
+        }
+
+    @Test
     fun `sincronizarAoVoltarAoPrimeiroPlano detecta queda silenciosa e dispara reconexao`() =
         comRepo(timeoutMs = 150L) { repo, ponte, _ ->
-            // Canal aparenta conectado, mas o servidor parou de responder (queda silenciosa).
+            // Segura o transporte até observar o estado de reconexão.
+            val liberarReconexao = CompletableDeferred<Unit>()
+            ponte.antesDeReconectar = { liberarReconexao.await() }
             ponte.responderListagens = false
             repo.sincronizarAoVoltarAoPrimeiroPlano()
 
             assertEquals(1, ponte.desconexoesSinalizadas.get())
             aguardar { repo.conexao.value?.reconectando == true }
 
-            // Restaura respostas: reconexão imediata recupera a sessão.
             ponte.responderListagens = true
+            liberarReconexao.complete(Unit)
             aguardar { repo.conexao.value?.reconectando == false && ponte.estaConectado() }
         }
 
@@ -574,6 +733,250 @@ class ResilienciaConexaoEFilaTest {
                 enviadasAntesTirar,
                 ponte.enviadas.size,
             )
+        }
+
+    private fun anexo(nome: String, dados: ByteArray): AnexoRascunho {
+        val arquivo = temporarios.newFile(nome).apply { writeBytes(dados) }
+        val hash = MessageDigest.getInstance("SHA-256").digest(dados).joinToString("") { "%02x".format(it) }
+        return AnexoRascunho(nome, nome, "application/octet-stream", dados.size.toLong(), hash, false, arquivo)
+    }
+
+    @Test
+    fun `upload retoma no offset do PC, confirma bytes e envia anexo sem legenda`() =
+        comRepo(capabilityUpload = true) { repo, ponte, escopo ->
+            val conv = "conv-ativa"
+            repo.abrirConversa(conv)
+            repo.emResposta.value = conv
+            assertTrue(repo.suportaUploadAnexo.value)
+            val chunk = TAMANHO_CHUNK_ANEXO.toInt()
+            val dados = ByteArray(2 * chunk + 29) { (it / chunk + 1).toByte() }
+            val arquivo = anexo("dados.bin", dados)
+            ponte.retomarNoIndice = 1L
+            val ultimoChunk = CompletableDeferred<Unit>()
+            val liberarAck = CompletableDeferred<Unit>()
+            ponte.antesDoAck = { _, indice ->
+                if (indice == 2L) {
+                    ultimoChunk.complete(Unit)
+                    liberarAck.await()
+                }
+            }
+            val comando = CompletableDeferred<QuadroRpc.ConversaCmd>()
+            val liberarComando = CompletableDeferred<Unit>()
+            ponte.aoComando = { cmd, p ->
+                comando.complete(cmd)
+                liberarComando.await()
+                p.emitir(QuadroRpc.ConversaCmdResp(cmd.requestUuid, ok = true))
+            }
+
+            val tarefa = escopo.async { repo.enviarMensagem(conv, "", listOf(arquivo)) }
+            withTimeout(2_000L) { ultimoChunk.await() }
+            assertEquals(2 * TAMANHO_CHUNK_ANEXO, repo.progressoUploadAnexo.value?.bytesConfirmados)
+            assertEquals(dados.size.toLong(), repo.progressoUploadAnexo.value?.totalBytes)
+            assertFalse(comando.isCompleted)
+            liberarAck.complete(Unit)
+
+            val cmd = withTimeout(2_000L) { comando.await() }
+            assertEquals(AcaoConversaWire.Enviar("", listOf("upload-1")), cmd.acao)
+            assertEquals(listOf("iniciar:upload-1", "chunk:upload-1:1", "chunk:upload-1:2", "finalizar:upload-1"),
+                ponte.operacoesUpload)
+            assertArrayEquals(dados.copyOfRange(chunk, chunk * 2), ponte.dadosEnviados[0])
+            assertArrayEquals(dados.copyOfRange(chunk * 2, dados.size), ponte.dadosEnviados[1])
+            assertEquals(false, repo.progressoUploadAnexo.value?.cancelavel)
+            assertTrue(repo.fila.value.single().pendente)
+
+            ponte.emitirBruto(
+                """{"tipo":"conversa_streaming","bancada_id":"ws-1","conversa_uuid":"$conv","mandatario_geracao":1,
+                "evento":{"op":"meta","fila":[{"id":50,"texto":"","anexos":[
+                    {"nome":"dados.bin","tipo":"arquivo","tamanho":${dados.size}}
+                ]}]}}"""
+            )
+            aguardar { repo.fila.value.singleOrNull()?.id == 50L }
+            liberarComando.complete(Unit)
+            tarefa.await()
+            assertFalse(arquivo.arquivoLocal.exists())
+            assertNull(repo.progressoUploadAnexo.value)
+        }
+
+    @Test
+    fun `cancelar entre chunks cancela o parcial e o anexo ja finalizado`() =
+        comRepo(capabilityUpload = true) { repo, ponte, escopo ->
+            val conv = "conv-ativa"
+            repo.abrirConversa(conv)
+            val lote = listOf(anexo("primeiro.bin", byteArrayOf(1)),
+                anexo("segundo.bin", ByteArray(TAMANHO_CHUNK_ANEXO.toInt() + 1)))
+            val segundo = CompletableDeferred<Unit>()
+            val liberarAck = CompletableDeferred<Unit>()
+            ponte.antesDoAck = { id, _ ->
+                if (id == "upload-2") {
+                    segundo.complete(Unit)
+                    liberarAck.await()
+                }
+            }
+            val tarefa = escopo.async {
+                runCatching { repo.enviarMensagem(conv, "legenda", lote) }.exceptionOrNull()
+            }
+            withTimeout(2_000L) { segundo.await() }
+            assertTrue(repo.progressoUploadAnexo.value?.cancelavel == true)
+            repo.cancelarUploadAnexos(conv)
+            liberarAck.complete(Unit)
+            assertTrue(tarefa.await() is EnvioAnexosCancelado)
+            assertEquals(
+                listOf("iniciar:upload-1", "chunk:upload-1:0", "finalizar:upload-1", "iniciar:upload-2",
+                    "chunk:upload-2:0", "cancelar:upload-2", "cancelar:upload-1"),
+                ponte.operacoesUpload,
+            )
+            assertTrue(ponte.enviadas.none { it is QuadroRpc.ConversaCmd })
+            assertTrue(lote.all { it.arquivoLocal.exists() })
+            assertTrue(repo.fila.value.isEmpty())
+        }
+
+    @Test
+    fun `falha no chunk preserva anexos e reenvia o lote na ordem`() =
+        comRepo(capabilityUpload = true) { repo, ponte, _ ->
+            val conv = "conv-ativa"
+            repo.abrirConversa(conv)
+            val lote = listOf(anexo("a.bin", byteArrayOf(1)), anexo("b.bin", byteArrayOf(2)))
+            ponte.antesDoAck = { _, _ -> error("Conexão perdida no chunk.") }
+            repo.enviarMensagem(conv, "", lote)
+            val falho = repo.fila.value.single()
+            assertTrue(falho.falhou)
+            assertEquals(lote, falho.anexos)
+            assertTrue(lote.all { it.arquivoLocal.exists() })
+            assertTrue(ponte.enviadas.none { it is QuadroRpc.ConversaCmd })
+
+            ponte.antesDoAck = { _, _ -> }
+            ponte.aoComando = { cmd, p -> p.emitir(QuadroRpc.ConversaCmdResp(cmd.requestUuid, ok = true)) }
+            repo.reenviarItemFalho(conv, falho.id)
+            assertEquals(AcaoConversaWire.Enviar("", listOf("upload-2", "upload-3")),
+                ponte.enviadas.filterIsInstance<QuadroRpc.ConversaCmd>().single().acao)
+            assertTrue(repo.fila.value.none { it.falhou })
+            assertTrue(lote.none { it.arquivoLocal.exists() })
+        }
+
+    @Test
+    fun `falhas transitorias de chunk preservam parcial para retomar pelo indice`() =
+        comRepo(capabilityUpload = true) { repo, ponte, _ ->
+            val conv = "conv-ativa"
+            val falhas = listOf(
+                ErroTransporte(CodigoErroTransporte.PRAZO_ESGOTADO, "Prazo esgotado."),
+                ErroTransporte(CodigoErroTransporte.UPLOAD_RECUSADO, "SHA divergente.",
+                    codigoServidor = "sha_chunk_divergente"),
+            )
+            repo.abrirConversa(conv)
+            ponte.aoComando = { cmd, p -> p.emitir(QuadroRpc.ConversaCmdResp(cmd.requestUuid, ok = true)) }
+            for ((vez, falha) in falhas.withIndex()) {
+                ponte.retomarNoIndice = 0L
+                val arquivo = anexo("parcial-$vez.bin", ByteArray(TAMANHO_CHUNK_ANEXO.toInt() + 1))
+                ponte.antesDoAck = { _, indice -> if (indice == 1L) throw falha }
+                repo.enviarMensagem(conv, "", listOf(arquivo))
+                assertTrue(ponte.operacoesUpload.none { it.startsWith("cancelar:") })
+
+                ponte.retomarNoIndice = 1L
+                ponte.antesDoAck = { _, _ -> }
+                val antes = ponte.dadosEnviados.size
+                repo.reenviarItemFalho(conv, repo.fila.value.single { it.falhou }.id)
+                assertEquals(listOf(1), ponte.dadosEnviados.drop(antes).map { it.size })
+                assertFalse(arquivo.arquivoLocal.exists())
+            }
+        }
+
+    @Test
+    fun `geracao divergente durante upload atualiza lista e snapshot para o reenvio`() =
+        comRepo(capabilityUpload = true) { repo, ponte, _ ->
+            val conv = "conv-ativa"
+            repo.abrirConversa(conv)
+            val arquivo = anexo("geracao.bin", byteArrayOf(1))
+            ponte.antesDoAck = { _, _ ->
+                throw ErroTransporte(CodigoErroTransporte.UPLOAD_RECUSADO, "A geração mudou.",
+                    codigoServidor = "geracao_divergente")
+            }
+            ponte.conversasNoPc = ponte.conversasNoPc.map { it.copy(mandatarioGeracao = 2L) }
+            val assinaturas = ponte.enviadas.count { it is QuadroRpc.ConversaAssinar }
+            val listas = ponte.enviadas.count { it is QuadroRpc.ConversaListarReq }
+            repo.enviarMensagem(conv, "", listOf(arquivo))
+            assertEquals(assinaturas + 1, ponte.enviadas.count { it is QuadroRpc.ConversaAssinar })
+            assertEquals(listas + 1, ponte.enviadas.count { it is QuadroRpc.ConversaListarReq })
+
+            ponte.antesDoAck = { _, _ -> }
+            ponte.geracaoUploadEsperada = 2L
+            ponte.aoComando = { cmd, p -> p.emitir(QuadroRpc.ConversaCmdResp(cmd.requestUuid, ok = true)) }
+            repo.reenviarItemFalho(conv, repo.fila.value.single { it.falhou }.id)
+            assertEquals(2L, ponte.enviadas.filterIsInstance<QuadroRpc.ConversaCmd>().single().geracaoEsperada)
+        }
+
+    @Test
+    fun `reenvio apos perda da resposta reaproveita UUID e uploads finalizados`() =
+        comRepo(capabilityUpload = true) { repo, ponte, _ ->
+            val conv = "conv-ativa"
+            repo.abrirConversa(conv)
+            val arquivo = anexo("relatorio.bin", byteArrayOf(7))
+            ponte.ultimaRespostaDeEnvioPerdida = true
+            repo.enviarMensagem(conv, "", listOf(arquivo))
+            val falho = repo.fila.value.single()
+            assertEquals(listOf(arquivo), falho.anexos)
+            assertTrue(arquivo.arquivoLocal.exists())
+
+            repo.reconectar()
+            ponte.aoComando = { cmd, p -> p.emitir(QuadroRpc.ConversaCmdResp(cmd.requestUuid, ok = true)) }
+            repo.reenviarItemFalho(conv, falho.id)
+            val comandos = ponte.enviadas.filterIsInstance<QuadroRpc.ConversaCmd>()
+            assertEquals(2, comandos.size)
+            assertEquals(comandos[0], comandos[1])
+            assertEquals(listOf("iniciar:upload-1", "chunk:upload-1:0", "finalizar:upload-1"),
+                ponte.operacoesUpload)
+            assertFalse(arquivo.arquivoLocal.exists())
+        }
+
+    @Test
+    fun `cancelar reenvio preserva upload de entrega incerta no PC e limpa IDs locais`() =
+        comRepo(capabilityUpload = true) { repo, ponte, escopo ->
+            val conv = "conv-ativa"
+            repo.abrirConversa(conv)
+            val arquivo = anexo("entrega-incerta.bin", byteArrayOf(7))
+            ponte.ultimaRespostaDeEnvioPerdida = true
+            repo.enviarMensagem(conv, "", listOf(arquivo))
+            val falho = repo.fila.value.single()
+            val reenviado = CompletableDeferred<Unit>()
+            ponte.aoComando = { _, _ ->
+                reenviado.complete(Unit)
+                CompletableDeferred<Unit>().await()
+            }
+
+            val tarefa = escopo.async { repo.reenviarItemFalho(conv, falho.id) }
+            withTimeout(2_000L) { reenviado.await() }
+            tarefa.cancel()
+            tarefa.join()
+
+            val restaurado = repo.fila.value.single { it.falhou }
+            assertEquals(falho.requestUuid, restaurado.requestUuid)
+            assertTrue(restaurado.uploads.isEmpty())
+            assertTrue(ponte.operacoesUpload.none { it.startsWith("cancelar:") })
+            assertTrue(arquivo.arquivoLocal.exists())
+        }
+
+    @Test
+    fun `hello de PC antigo bloqueia anexos sem impedir mensagem de texto`() =
+        comRepo(capabilityUpload = true) { repo, ponte, _ ->
+            val conv = "conv-ativa"
+            repo.abrirConversa(conv)
+            ponte.capabilityUpload = false
+            repo.reconectar()
+            assertFalse(repo.suportaUploadAnexo.value)
+
+            val arquivo = anexo("nao-enviar.bin", byteArrayOf(1))
+            repo.enviarMensagem(conv, "com anexo", listOf(arquivo))
+            val falho = repo.fila.value.single()
+            assertTrue(falho.falhou)
+            assertEquals(listOf(arquivo), falho.anexos)
+            assertTrue(ponte.operacoesUpload.isEmpty())
+            assertTrue(ponte.enviadas.none { it is QuadroRpc.ConversaCmd })
+
+            ponte.aoComando = { cmd, p -> p.emitir(QuadroRpc.ConversaCmdResp(cmd.requestUuid, ok = true)) }
+            repo.enviarMensagem(conv, "só texto")
+            assertEquals(AcaoConversaWire.Enviar("só texto"),
+                ponte.enviadas.filterIsInstance<QuadroRpc.ConversaCmd>().single().acao)
+            repo.tirarDaFila(conv, falho.id)
+            assertFalse(arquivo.arquivoLocal.exists())
         }
 
     // ---- 7. Blindagem do coletor (JSON inválido, exceção, erro_controle) ----

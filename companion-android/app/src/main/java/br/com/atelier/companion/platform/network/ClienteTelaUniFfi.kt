@@ -179,6 +179,8 @@ class ClienteTelaUniFfi(private val sessao: SessaoTransporteFfi) : ClienteTelaNa
                         is ErroCompanionFfi.IngressoInexistente ->
                             CodigoErroTransporte.INGRESSO_INEXISTENTE
                         is ErroCompanionFfi.TelaRecusada -> CodigoErroTransporte.TELA_RECUSADA
+                        is ErroCompanionFfi.UploadInvalido -> CodigoErroTransporte.UPLOAD_INVALIDO
+                        is ErroCompanionFfi.UploadRecusado -> CodigoErroTransporte.UPLOAD_RECUSADO
                     }
                 throw ErroTransporte(codigo, e.message ?: "Falha no canal de tela.", e)
             } catch (e: UnsatisfiedLinkError) {

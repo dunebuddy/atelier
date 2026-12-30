@@ -12,7 +12,7 @@ private val SEMPRE_CONECTADO = MutableStateFlow(true)
  * preservar compatibilidade com [CoordenadorReconexao] e expõe as primitivas de transporte
  * (`canal_urgente` JSON e `canal_carga` P0) usadas por `RpcCompanionRepository`.
  */
-fun interface PonteTransporte {
+fun interface PonteTransporte : TransporteCompanion {
     /** Tenta reconectar pela [rota] indicada; `true` se o transporte voltou. */
     suspend fun reconectar(rota: RotaRede): Boolean
 

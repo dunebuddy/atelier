@@ -2,6 +2,8 @@ package br.com.atelier.companion.data
 
 import br.com.atelier.companion.model.*
 import java.security.MessageDigest
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
@@ -21,6 +23,8 @@ class PreviewCompanionRepository(
     override val conversas = MutableStateFlow(Cenario.conversas)
     override val eventos = MutableStateFlow(Cenario.eventos)
     override val emResposta = MutableStateFlow<String?>(null)
+    override val suportaUploadAnexo = MutableStateFlow(true)
+    override val progressoUploadAnexo = MutableStateFlow<ProgressoUploadAnexo?>(null)
     override val fila = MutableStateFlow<List<ItemFila>>(emptyList())
     override val alterados = MutableStateFlow(pastaTrabalho.alterados)
     override val transferencia = MutableStateFlow<TransferenciaP0?>(null)
@@ -156,18 +160,28 @@ class PreviewCompanionRepository(
     private var sequencia = 4L
     private var turno = 0L
 
-    private fun adicionar(id: String, texto: String, dePaulo: Boolean = false): Long {
+    private fun adicionar(
+        id: String,
+        texto: String,
+        dePaulo: Boolean = false,
+        anexos: List<AnexoMensagem> = emptyList(),
+    ): Long {
         val agente = if (dePaulo) null else Cenario.conversas.find { it.id == id }?.agente
-        val evento = EventoConversa(++sequencia, id, texto, dePaulo, agente = agente)
+        val evento = EventoConversa(++sequencia, id, texto, dePaulo, agente = agente, anexos = anexos)
         eventos.update { it + evento }
         return evento.evento
     }
 
-    override suspend fun enviarMensagem(conversa: String, texto: String) {
-        if (somenteLeitura.value || texto.isBlank() || capacidades(conversa)?.enviar != true) return
-        if (!emResposta.compareAndSet(null, conversa)) return
+    override suspend fun enviarMensagem(conversa: String, texto: String, anexos: List<AnexoRascunho>) {
+        if (texto.isBlank() && anexos.isEmpty()) return
+        validarQuantidadeAnexos(anexos.size)
+        anexos.forEach { validarTamanhoAnexo(it.tamanhoBytes, it.nome) }
+        if (somenteLeitura.value || capacidades(conversa)?.enviar != true || !emResposta.compareAndSet(null, conversa)) {
+            if (anexos.isNotEmpty()) throw EnvioAnexosCancelado()
+            return
+        }
         val numero = ++turno
-        adicionar(conversa, texto.trim(), true)
+        adicionar(conversa, texto.trim(), true, anexos.map { it.resumo })
         val id = adicionar(conversa, "")
         val resposta =
             when {
@@ -179,6 +193,7 @@ class PreviewCompanionRepository(
                     "Anotei o pedido. Vou conferir os totais por equipe e destacar os maiores desvios no relatório de novembro."
             }
         try {
+            if (anexos.isNotEmpty()) withContext(Dispatchers.IO) { anexos.forEach { it.limparArquivos() } }
             for (parte in resposta.chunked(4)) {
                 delay(105)
                 if (numero != turno) return
@@ -198,7 +213,7 @@ class PreviewCompanionRepository(
     override suspend fun reenviarItemFalho(conversa: String, id: Long) {
         val item = fila.value.firstOrNull { it.id == id && it.falhou } ?: return
         fila.update { l -> l.filterNot { it.id == id } }
-        enviarMensagem(conversa, item.texto)
+        enviarMensagem(conversa, item.texto, item.anexos)
     }
 
     override suspend fun pararTurno(conversa: String) {

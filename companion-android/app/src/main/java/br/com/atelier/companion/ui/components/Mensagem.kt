@@ -37,16 +37,18 @@ fun Mensagem(
 ) {
     if (evento.dePaulo) {
         BoxWithConstraints(Modifier.fillMaxWidth()) {
-            Text(
-                evento.texto,
+            Column(
                 Modifier.align(Alignment.CenterEnd)
                     .widthIn(max = maxWidth * 0.85f)
                     .background(cores.surfaceInset, formas.medium)
                     .border(1.dp, cores.primary.copy(alpha = 0.45f), formas.medium)
                     .padding(horizontal = 16.dp, vertical = 12.dp)
                     .testTag("balao_paulo"),
-                style = tipos.bodyLarge,
-            )
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (evento.texto.isNotBlank()) Text(evento.texto, style = tipos.bodyLarge)
+                evento.anexos.forEach { ChipAnexo(it) }
+            }
         }
         return
     }

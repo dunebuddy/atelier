@@ -110,12 +110,13 @@ function SecaoListaAgentes() {
     }
   };
 
-  const agirHook = async (h: HookAgente) => {
+  const agirHook = async (h: HookAgente, remover: boolean) => {
     setOcupadoHook(h.id);
     try {
-      const r = h.instalado ? await api.removerHook(h.id) : await api.instalarHook(h.id);
+      const r = remover ? await api.removerHook(h.id) : await api.instalarHook(h.id);
+      const estado = remover ? "removidos" : h.desatualizado ? "atualizados" : "instalados";
       notificar({
-        msg: `${h.nome}: hooks ${h.instalado ? "removidos" : "instalados"} (${r.arquivo}). Vale para agentes abertos daqui em diante.`,
+        msg: `${h.nome}: hooks ${estado} (${r.arquivo}). Vale para agentes abertos daqui em diante.`,
         nivel: "info",
         assunto: "app",
       });
@@ -325,8 +326,8 @@ function SecaoListaAgentes() {
                           <div className="cfg-ag-con-info">
                             <div className="cfg-ag-con-topo">
                               <span className="cfg-ag-con-nome">Hook de status</span>
-                              <span className={`tag cor-${hook.instalado ? "green" : "gray"}`}>
-                                {hook.instalado ? "Instalado" : "Não instalado"}
+                              <span className={`tag cor-${hook.desatualizado ? "yellow" : hook.instalado ? "green" : "gray"}`}>
+                                {hook.desatualizado ? "Desatualizado" : hook.instalado ? "Instalado" : "Não instalado"}
                               </span>
                             </div>
                             <span className="cfg-ag-con-det">
@@ -335,13 +336,22 @@ function SecaoListaAgentes() {
                             {hook.aviso && (
                               <span className="cfg-ag-con-aviso">{hook.aviso}</span>
                             )}
+                            {hook.desatualizado && hook.motivo_desatualizado && (
+                              <span className="cfg-ag-con-aviso">{hook.motivo_desatualizado}</span>
+                            )}
                           </div>
                           <div className="cfg-ag-con-acoes">
+                            {hook.desatualizado && (
+                              <button type="button" className="btn primario" disabled={ocupadoHook != null}
+                                onClick={() => agirHook(hook, false)}>
+                                Atualizar hooks
+                              </button>
+                            )}
                             <button
                               type="button"
                               className={`btn${hook.instalado ? " perigo" : " primario"}`}
                               disabled={ocupadoHook != null}
-                              onClick={() => agirHook(hook)}
+                              onClick={() => agirHook(hook, hook.instalado)}
                             >
                               {ocupadoHook === hook.id
                                 ? "…"

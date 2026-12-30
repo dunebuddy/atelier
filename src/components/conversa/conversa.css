@@ -1096,3 +1096,6 @@
   gap: 8px;
   margin-top: 4px;
 }
+
+.cv-execucao-direta { align-self: flex-start; margin: 0 10px 6px; padding: 5px 9px; border-radius: 8px; background: var(--c-orange); color: var(--t-orange); font-size: 12px; }
+.cv-execucao-direta span { color: var(--texto-2); }

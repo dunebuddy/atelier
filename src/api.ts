@@ -1196,6 +1196,8 @@ export interface HookAgente {
   id: string;
   nome: string;
   instalado: boolean;
+  desatualizado: boolean;
+  motivo_desatualizado?: string;
   arquivo: string;
   eventos: string;
   aviso?: string;

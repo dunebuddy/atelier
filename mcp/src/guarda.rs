@@ -1,19 +1,33 @@
-//! Guarda leve contra comandos bloqueantes no modo Orquestrar (`atelier-mcp hook pre-tool <agente>`).
+//! Guarda leve contra comandos bloqueantes e subagentes nativos no modo Orquestrar (`atelier-mcp hook pre-tool <agente>`).
 //!
 //! Princípio: manter o orquestrador responsivo para o Paulo falar com ele a qualquer momento,
 //! sem engessar leituras rápidas nem git.
 //! - Fora do atelier (`ATELIER_CONVERSA` ausente) ou em workers (`ATELIER_FILHA=1`): allow imediato (0 ms, sem rede).
 //! - Qualquer falha/timeout na consulta ao app: fail-open (allow).
 //! - Escape hatches: `run_in_background: true`, `IsDaemon: true`, `# atelier:ok`, `ATELIER_PERMITIR_BLOQUEIO=1`.
+//! - Edição direta de arquivo (`Edit`/`Write`/`MultiEdit`/`NotebookEdit` no Claude Code) não é bloqueada: só um aviso
+//!   suave (`Decisao::Avisar`), que entra como contexto e preserva a permissão normal.
+//! - Antigravity: o `PreToolUse` não aceita contexto extra; o empurrão suave vai pelo `PreInvocation`
+//!   (`atelier-mcp hook trabalhando antigravity`), uma vez por turno, depois da 3ª rodada do agente.
 
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::path::Path;
 use std::time::Duration;
 
-const MOTIVO_CI: &str = "Este comando trava o turno esperando o CI. Registre com `esperando` passando o link do run do GitHub Actions — o atelier vigia automaticamente em segundo plano e acorda você quando terminar (ou adicione `# atelier:ok` se precisar rodar agora).";
-const MOTIVO_ESPERA: &str = "Não bloqueie o turno esperando com sleep/loop — mantenha o orquestrador livre para o Paulo falar com você. Encerre o turno ou use `esperando` (ou adicione `# atelier:ok` se for pontual).";
-const MOTIVO_BUILD: &str = "Build ou teste pesado trava o turno do orquestrador. Delegue a um worker com `despachar` para continuar responsivo ao Paulo (ou adicione `# atelier:ok` se for pontual e rápido).";
+const MOTIVO_CI: &str = "[Orquestrar] O atelier vigia o CI automaticamente para você. Próximo passo: registre com `esperando` passando o link `/actions/runs/<id>` e encerre o turno; você será acordado quando terminar.";
+const MOTIVO_ESPERA: &str = "[Orquestrar] Esperar com sleep/loop trava o seu turno e impede o Paulo de falar com você. Próximo passo: use `esperando` (com `acordar_em_min` ou o link do que vigiar) e encerre o turno.";
+const MOTIVO_BUILD: &str = "[Orquestrar] Isto roda build/teste pesado e trava o seu turno — quem executa é a equipe. Próximo passo: chame `despachar` (ou continue com `tarefa_id`) passando o comando exato e peça a saída resumida; depois avise o Paulo e encerre o turno.";
+const MOTIVO_SUBAGENTE: &str = "[Orquestrar] Subagente nativo trava o seu turno e compete com a equipe do atelier. Próximo passo: use `despachar` com o mesmo pedido (`escreve: false` se for só leitura), informe o Paulo e encerre o turno.";
+
+const AVISO_EDICAO: &str = "[Orquestrar] Você está editando arquivo diretamente com o Modo Orquestrar ligado. Se não for resolução de conflito de merge, prefira delegar com `despachar` (mesmo ajuste pequeno) para ficar livre para o Paulo.";
+const NUDGE_INTRA_TURNO: &str = "[Orquestrar] Você já acumulou ações diretas neste turno sem despachar. Se isso virou investigação ou edição de código, pare agora, delegue com `despachar` e encerre o turno para ficar livre para o Paulo.";
+/// A resposta vazia do `PreInvocation`: segue como está.
+const SEM_NUDGE: &str = "{}";
+/// A partir de qual rodada (`invocationNum`) do agente o `PreInvocation` consulta o app: as duas primeiras são as leituras
+/// rápidas do começo do turno.
+const RODADA_MINIMA_NUDGE: u64 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgenteHook {
@@ -34,6 +48,34 @@ impl AgenteHook {
 pub enum Decisao {
     Permitir,
     Bloquear(&'static str),
+    /// Segue normalmente (a permissão de sempre), com um aviso como contexto para o agente. Nunca bloqueia.
+    Avisar(&'static str),
+}
+
+/// O que `GET /api/conversas/{id}/orquestrando` responde (o app antigo só manda os dois primeiros campos).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EstadoOrquestrando {
+    pub orquestrando: bool,
+    pub guarda: bool,
+    pub turno_id: u64,
+    pub executando_direto: bool,
+    pub chamadas_diretas: u64,
+    pub segundos_direto: u64,
+    pub edicao_direta: bool,
+}
+
+impl EstadoOrquestrando {
+    fn do_corpo(v: &Value) -> Self {
+        Self {
+            orquestrando: v["orquestrando"].as_bool().unwrap_or(false),
+            guarda: v["guarda"].as_bool().unwrap_or(true),
+            turno_id: v["turno_id"].as_u64().unwrap_or(0),
+            executando_direto: v["executando_direto"].as_bool().unwrap_or(false),
+            chamadas_diretas: v["chamadas_diretas"].as_u64().unwrap_or(0),
+            segundos_direto: v["segundos_direto"].as_u64().unwrap_or(0),
+            edicao_direta: v["edicao_direta"].as_bool().unwrap_or(false),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,10 +94,19 @@ pub fn executar_hook(agente_arg: Option<&str>) {
 }
 
 fn avaliar_no_ambiente() -> Decisao {
-    // 0 ms, sem rede: fora do atelier ou em conversa filha (worker) nunca bloqueia
-    if std::env::var("ATELIER_FILHA").ok().as_deref() == Some("1") {
+    let filha = std::env::var("ATELIER_FILHA").ok();
+    avaliar_se_principal(filha.as_deref(), avaliar_no_ambiente_principal)
+}
+
+fn avaliar_se_principal(filha: Option<&str>, avaliar: impl FnOnce() -> Decisao) -> Decisao {
+    // Conversas filhas passam imediatamente, sem rede nem leitura de stdin.
+    if filha == Some("1") {
         return Decisao::Permitir;
     }
+    avaliar()
+}
+
+fn avaliar_no_ambiente_principal() -> Decisao {
     let Some(conversa_id) = std::env::var("ATELIER_CONVERSA")
         .ok()
         .and_then(|s| s.trim().parse::<i64>().ok())
@@ -77,10 +128,10 @@ fn avaliar_no_ambiente() -> Decisao {
     let Ok(workspace) = crate::workspace_do_ambiente() else {
         return Decisao::Permitir;
     };
-    let Ok((orquestrando, guarda)) = consultar_orquestrando(porta, conversa_id, workspace.as_deref()) else {
+    let Ok(estado) = consultar_orquestrando(porta, conversa_id, workspace.as_deref()) else {
         return Decisao::Permitir;
     };
-    if !orquestrando || !guarda {
+    if !estado.orquestrando || !estado.guarda {
         return Decisao::Permitir;
     }
 
@@ -96,7 +147,7 @@ fn avaliar_no_ambiente() -> Decisao {
 }
 
 /// Consulta `GET http://127.0.0.1:{porta}/api/conversas/{id}/orquestrando` com timeout curto (~250-300 ms).
-fn consultar_orquestrando(porta: u16, conversa_id: i64, workspace: Option<&str>) -> Result<(bool, bool), ()> {
+fn consultar_orquestrando(porta: u16, conversa_id: i64, workspace: Option<&str>) -> Result<EstadoOrquestrando, ()> {
     let addr = SocketAddr::from(([127, 0, 0, 1], porta));
     let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(250)).map_err(|_| ())?;
     let _ = s.set_write_timeout(Some(Duration::from_millis(250)));
@@ -110,9 +161,78 @@ fn consultar_orquestrando(porta: u16, conversa_id: i64, workspace: Option<&str>)
     let _ = s.take(16 * 1024).read_to_string(&mut resp);
     let body = resp.split_once("\r\n\r\n").map(|x| x.1).unwrap_or("");
     let v: Value = serde_json::from_str(body.trim()).map_err(|_| ())?;
-    let orq = v["orquestrando"].as_bool().unwrap_or(false);
-    let guarda = v["guarda"].as_bool().unwrap_or(true);
-    Ok((orq, guarda))
+    Ok(EstadoOrquestrando::do_corpo(&v))
+}
+
+/// Ponto de entrada do `PreInvocation` do Antigravity (`atelier-mcp hook trabalhando antigravity`): devolve sempre um JSON
+/// válido para o stdout — `{}` em qualquer dúvida (fora do atelier, tarefa filha, rede, timeout, erro) — ou, uma vez por
+/// turno, o empurrão suave (`injectSteps`) quando o orquestrador já acumulou execução direta sem despachar.
+/// Esgota a entrada do agente (como o hook sempre fez), para ele nunca travar escrevendo.
+pub fn avaliar_pre_invocation_antigravity() -> String {
+    let mut entrada = Vec::new();
+    let _ = std::io::stdin().take(4 << 20).read_to_end(&mut entrada);
+    avaliar_pre_invocation_no_ambiente(&entrada)
+}
+
+fn avaliar_pre_invocation_no_ambiente(entrada: &[u8]) -> String {
+    // sem rede nem leitura do JSON: tarefa filha, fora do atelier ou com a guarda desligada à mão
+    if std::env::var("ATELIER_FILHA").ok().as_deref() == Some("1") {
+        return SEM_NUDGE.to_string();
+    }
+    let Some(conversa_id) = std::env::var("ATELIER_CONVERSA")
+        .ok()
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .filter(|&id| id > 0)
+    else {
+        return SEM_NUDGE.to_string();
+    };
+    if std::env::var("ATELIER_PERMITIR_BLOQUEIO").ok().as_deref() == Some("1") {
+        return SEM_NUDGE.to_string();
+    }
+    let Some(rodada) = rodada_do_pre_invocation(entrada) else {
+        return SEM_NUDGE.to_string();
+    };
+    // início do turno e as duas primeiras rodadas rápidas de leitura: sem rede
+    if rodada < RODADA_MINIMA_NUDGE {
+        return SEM_NUDGE.to_string();
+    }
+    let porta = std::env::var("ATELIER_PORTA")
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .filter(|&p| p > 0)
+        .unwrap_or_else(atelier_core::api::porta);
+    let Ok(workspace) = crate::workspace_do_ambiente() else {
+        return SEM_NUDGE.to_string();
+    };
+    let Ok(estado) = consultar_orquestrando(porta, conversa_id, workspace.as_deref()) else {
+        return SEM_NUDGE.to_string();
+    };
+    decidir_nudge(&estado, conversa_id, &std::env::temp_dir())
+}
+
+/// A rodada (`invocationNum`) do JSON do `PreInvocation`; `None` se a entrada é grande demais (> 256 KB) ou não é o JSON esperado.
+fn rodada_do_pre_invocation(entrada: &[u8]) -> Option<u64> {
+    if entrada.len() > 256 * 1024 {
+        return None;
+    }
+    serde_json::from_slice::<Value>(entrada).ok()?["invocationNum"].as_u64()
+}
+
+/// O nudge, uma vez por `(conversa, turno)`: o `turno_id` já avisado fica em `atelier-nudge-<conversa>.txt` em `dir`.
+fn decidir_nudge(estado: &EstadoOrquestrando, conversa_id: i64, dir: &Path) -> String {
+    if !(estado.orquestrando && estado.guarda && estado.executando_direto && estado.turno_id > 0) {
+        return SEM_NUDGE.to_string();
+    }
+    let arquivo = dir.join(format!("atelier-nudge-{conversa_id}.txt"));
+    let turno = estado.turno_id.to_string();
+    if std::fs::read_to_string(&arquivo).is_ok_and(|t| t.trim() == turno) {
+        return SEM_NUDGE.to_string();
+    }
+    // sem conseguir lembrar que já avisou, não avisa (repetiria a cada rodada)
+    if std::fs::write(&arquivo, &turno).is_err() {
+        return SEM_NUDGE.to_string();
+    }
+    json!({ "injectSteps": [{ "systemMessage": { "systemMessage": NUDGE_INTRA_TURNO } }] }).to_string()
 }
 
 /// Formata a resposta esperada pelo protocolo de hooks de cada agente.
@@ -129,7 +249,17 @@ pub fn formatar_saida(agente: AgenteHook, decisao: &Decisao) -> Option<String> {
             })
             .to_string(),
         ),
-        (AgenteHook::Antigravity, Decisao::Permitir) => Some(r#"{"decision":"allow"}"#.to_string()),
+        // permissão normal preservada (sem `permissionDecision`): só injeta contexto
+        (AgenteHook::Claude, Decisao::Avisar(msg)) => Some(
+            json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "additionalContext": msg
+                }
+            })
+            .to_string(),
+        ),
+        (AgenteHook::Antigravity, Decisao::Permitir | Decisao::Avisar(_)) => Some(r#"{"decision":"allow"}"#.to_string()),
         (AgenteHook::Antigravity, Decisao::Bloquear(motivo)) => {
             Some(json!({ "decision": "deny", "reason": motivo }).to_string())
         }
@@ -183,6 +313,22 @@ fn eh_ferramenta_shell(nome: &str) -> bool {
 
 /// Avalia o JSON completo do evento `PreToolUse`.
 pub fn avaliar_payload(payload: &Value) -> Decisao {
+    let subagente = if let Some(nome) = payload["tool_name"].as_str() {
+        ["Agent", "Task"].iter().any(|n| nome.eq_ignore_ascii_case(n))
+    } else {
+        payload["toolCall"]["name"].as_str().is_some_and(|nome| {
+            ["invoke_subagent", "run_workflow", "swarm"].iter().any(|n| nome.eq_ignore_ascii_case(n))
+        })
+    };
+    if subagente {
+        return Decisao::Bloquear(MOTIVO_SUBAGENTE);
+    }
+    // editar arquivo direto: só um aviso (nunca bloqueia: conflito de merge e ajuste pequeno são legítimos)
+    if payload["tool_name"].as_str().is_some_and(|nome| {
+        ["Edit", "Write", "MultiEdit", "NotebookEdit"].iter().any(|n| nome.eq_ignore_ascii_case(n))
+    }) {
+        return Decisao::Avisar(AVISO_EDICAO);
+    }
     let Some(chamada) = extrair_chamada_shell(payload) else {
         return Decisao::Permitir;
     };
@@ -222,7 +368,7 @@ fn classificar_rec(cmd: &str, profundidade: u8) -> Decisao {
     for seg in &segmentos {
         match classificar_segmento(seg, tem_laco, profundidade) {
             Decisao::Bloquear(m) => return Decisao::Bloquear(m),
-            Decisao::Permitir => {}
+            Decisao::Permitir | Decisao::Avisar(_) => {}
         }
     }
     Decisao::Permitir
@@ -787,7 +933,7 @@ mod testes {
     fn bloqueado(cmd: &str, esperado: &str) {
         match classificar_comando(cmd) {
             Decisao::Bloquear(m) => assert!(m.contains(esperado), "motivo inesperado para `{cmd}`: {m}"),
-            Decisao::Permitir => panic!("deveria bloquear: {cmd}"),
+            outra => panic!("deveria bloquear: {cmd} ({outra:?})"),
         }
     }
 
@@ -911,6 +1057,10 @@ mod testes {
         permitido("gh run watch 123 # atelier:ok");
         permitido("sleep 60 # atelier:ok");
         permitido("ATELIER_PERMITIR_BLOQUEIO=1 cargo build");
+        assert_eq!(
+            avaliar_payload(&json!({ "tool_name": "Bash", "tool_input": { "command": "cargo test # atelier:ok" } })),
+            Decisao::Permitir
+        );
 
         // run_in_background: true (Claude) e IsDaemon: true (Antigravity)
         assert_eq!(
@@ -932,6 +1082,53 @@ mod testes {
     }
 
     #[test]
+    fn claude_bloqueia_so_os_nomes_exatos_de_subagente() {
+        for nome in ["Agent", "Task", "aGeNt", "tAsK"] {
+            assert_eq!(
+                avaliar_payload(&json!({ "tool_name": nome })),
+                Decisao::Bloquear(MOTIVO_SUBAGENTE),
+                "{nome}"
+            );
+        }
+        for nome in ["TaskCreate", "TaskUpdate", "TaskList", "TaskGet", "TodoWrite", "Read", "Grep"] {
+            assert_eq!(avaliar_payload(&json!({ "tool_name": nome })), Decisao::Permitir, "{nome}");
+        }
+    }
+
+    #[test]
+    fn antigravity_bloqueia_so_os_nomes_exatos_de_subagente() {
+        for nome in ["invoke_subagent", "run_workflow", "swarm", "INVOKE_SUBAGENT", "Run_Workflow", "SWARM"] {
+            assert_eq!(
+                avaliar_payload(&json!({ "toolCall": { "name": nome } })),
+                Decisao::Bloquear(MOTIVO_SUBAGENTE),
+                "{nome}"
+            );
+        }
+        for nome in ["edit_file", "write_file", "read_file", "view_file", "swarm_status"] {
+            assert_eq!(avaliar_payload(&json!({ "toolCall": { "name": nome } })), Decisao::Permitir, "{nome}");
+        }
+    }
+
+    #[test]
+    fn motivos_nao_expoem_os_escapes() {
+        for motivo in [MOTIVO_CI, MOTIVO_ESPERA, MOTIVO_BUILD, MOTIVO_SUBAGENTE] {
+            assert!(!tem_escape_hatch(motivo), "{motivo}");
+        }
+    }
+
+    #[test]
+    fn filha_passa_sem_consultar_nem_avaliar_o_payload() {
+        assert_eq!(
+            avaliar_se_principal(Some("1"), || panic!("uma conversa filha não avalia a guarda")),
+            Decisao::Permitir
+        );
+        assert_eq!(
+            avaliar_se_principal(None, || avaliar_payload(&json!({ "tool_name": "Agent" }))),
+            Decisao::Bloquear(MOTIVO_SUBAGENTE)
+        );
+    }
+
+    #[test]
     fn suporta_payloads_claude_powershell_e_antigravity_e_formata_protocolo() {
         // Claude PowerShell bloqueado
         let d_ps = avaliar_payload(&json!({
@@ -941,7 +1138,7 @@ mod testes {
         assert!(matches!(d_ps, Decisao::Bloquear(_)));
         let out_claude: Value = serde_json::from_str(&formatar_saida(AgenteHook::Claude, &d_ps).unwrap()).unwrap();
         assert_eq!(out_claude["hookSpecificOutput"]["permissionDecision"], "deny");
-        assert!(out_claude["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap().contains("esperando"));
+        assert_eq!(out_claude["hookSpecificOutput"]["permissionDecisionReason"], MOTIVO_ESPERA);
 
         // Antigravity run_command bloqueado
         let d_agy = avaliar_payload(&json!({
@@ -954,7 +1151,7 @@ mod testes {
         assert!(matches!(d_agy, Decisao::Bloquear(_)));
         let out_agy: Value = serde_json::from_str(&formatar_saida(AgenteHook::Antigravity, &d_agy).unwrap()).unwrap();
         assert_eq!(out_agy["decision"], "deny");
-        assert!(out_agy["reason"].as_str().unwrap().contains("despachar"));
+        assert_eq!(out_agy["reason"], MOTIVO_BUILD);
 
         // Antigravity allow emite protojson válido
         let allow_agy: Value =
@@ -962,7 +1159,7 @@ mod testes {
         assert_eq!(allow_agy["decision"], "allow");
         assert_eq!(formatar_saida(AgenteHook::Claude, &Decisao::Permitir), None);
 
-        // Ferramenta que não é shell sempre liberada
+        // Leituras passam mesmo quando o caminho contém um comando bloqueado.
         assert_eq!(
             avaliar_payload(&json!({
                 "tool_name": "Read",
@@ -970,5 +1167,130 @@ mod testes {
             })),
             Decisao::Permitir
         );
+    }
+
+    // ----- Fase 3: aviso suave de edição (Claude) e nudge intra-turno (Antigravity) -----
+
+    #[test]
+    fn edicao_direta_no_claude_avisa_sem_bloquear() {
+        for nome in ["Edit", "Write", "MultiEdit", "NotebookEdit", "edit", "WRITE"] {
+            let d = avaliar_payload(&json!({ "tool_name": nome, "tool_input": { "file_path": "/tmp/a.rs" } }));
+            assert_eq!(d, Decisao::Avisar(AVISO_EDICAO), "{nome}");
+            let saida = formatar_saida(AgenteHook::Claude, &d).expect("o Claude recebe o contexto");
+            let v: Value = serde_json::from_str(&saida).unwrap();
+            assert_eq!(v["hookSpecificOutput"]["hookEventName"], "PreToolUse");
+            assert_eq!(v["hookSpecificOutput"]["additionalContext"], AVISO_EDICAO);
+            assert!(v["hookSpecificOutput"].get("permissionDecision").is_none(), "{nome}: a permissão normal fica intacta");
+            assert!(v["hookSpecificOutput"].get("permissionDecisionReason").is_none());
+            assert!(!saida.contains("deny"), "{saida}");
+        }
+        assert!(AVISO_EDICAO.starts_with("[Orquestrar]") && AVISO_EDICAO.contains("`despachar`") && AVISO_EDICAO.contains("conflito de merge"));
+        // leitura e ferramentas parecidas seguem livres
+        for nome in ["Read", "Grep", "Glob", "EditorConfig", "WriteNote"] {
+            assert_eq!(avaliar_payload(&json!({ "tool_name": nome })), Decisao::Permitir, "{nome}");
+        }
+        // o Antigravity não aceita contexto no PreToolUse: libera (o empurrão dele vai pelo PreInvocation)
+        let agy: Value = serde_json::from_str(&formatar_saida(AgenteHook::Antigravity, &Decisao::Avisar(AVISO_EDICAO)).unwrap()).unwrap();
+        assert_eq!(agy, json!({ "decision": "allow" }));
+        // subagente e shell continuam como antes
+        assert_eq!(avaliar_payload(&json!({ "tool_name": "Agent" })), Decisao::Bloquear(MOTIVO_SUBAGENTE));
+    }
+
+    fn estado_direto(turno_id: u64) -> EstadoOrquestrando {
+        EstadoOrquestrando {
+            orquestrando: true, guarda: true, turno_id, executando_direto: true, chamadas_diretas: 4, segundos_direto: 22, edicao_direta: false,
+        }
+    }
+
+    fn pasta_temporaria(nome: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("atelier-teste-guarda-{nome}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn pre_invocation_so_olha_a_partir_da_terceira_rodada() {
+        assert_eq!(rodada_do_pre_invocation(br#"{"invocationNum":0}"#), Some(0));
+        assert_eq!(rodada_do_pre_invocation(br#"{"invocationNum":2,"outra":"x"}"#), Some(2));
+        assert_eq!(rodada_do_pre_invocation(br#"{"invocationNum":3}"#), Some(3));
+        for ruim in [&b""[..], b"nao e json", b"{}", br#"{"invocationNum":"3"}"#, br#"{"invocationNum":-1}"#] {
+            assert_eq!(rodada_do_pre_invocation(ruim), None, "{}", String::from_utf8_lossy(ruim));
+        }
+        // entrada acima de 256 KB: fail-open
+        let grande = format!(r#"{{"invocationNum":9,"lixo":"{}"}}"#, "x".repeat(300 * 1024));
+        assert_eq!(rodada_do_pre_invocation(grande.as_bytes()), None);
+        // rodadas 0, 1 e 2 e entradas ruins devolvem `{}` sem rede, em qualquer ambiente
+        for entrada in [&br#"{"invocationNum":0}"#[..], br#"{"invocationNum":1}"#, br#"{"invocationNum":2}"#, b"lixo", b""] {
+            assert_eq!(avaliar_pre_invocation_no_ambiente(entrada), "{}");
+        }
+    }
+
+    #[test]
+    fn nudge_so_com_execucao_direta_e_uma_vez_por_turno() {
+        let dir = pasta_temporaria("nudge");
+        let arquivo = dir.join("atelier-nudge-77.txt");
+        // sem execução direta, fora do modo, com a guarda desligada ou sem turno: `{}` e nada gravado
+        let mut quieto = estado_direto(5);
+        quieto.executando_direto = false;
+        let mut fora = estado_direto(5);
+        fora.orquestrando = false;
+        let mut sem_guarda = estado_direto(5);
+        sem_guarda.guarda = false;
+        for e in [quieto, fora, sem_guarda, estado_direto(0)] {
+            assert_eq!(decidir_nudge(&e, 77, &dir), "{}", "{e:?}");
+        }
+        assert!(!arquivo.exists());
+
+        // a primeira vez no turno 5: injeta a mensagem e lembra o turno
+        let v: Value = serde_json::from_str(&decidir_nudge(&estado_direto(5), 77, &dir)).unwrap();
+        assert_eq!(v["injectSteps"][0]["systemMessage"]["systemMessage"], NUDGE_INTRA_TURNO);
+        assert_eq!(v["injectSteps"].as_array().unwrap().len(), 1);
+        assert!(NUDGE_INTRA_TURNO.starts_with("[Orquestrar] Você já acumulou ações diretas neste turno sem despachar."));
+        assert_eq!(std::fs::read_to_string(&arquivo).unwrap(), "5");
+
+        // a segunda, no mesmo turno: `{}`
+        assert_eq!(decidir_nudge(&estado_direto(5), 77, &dir), "{}");
+        // turno novo: avisa de novo; outra conversa tem o próprio arquivo
+        assert!(decidir_nudge(&estado_direto(6), 77, &dir).contains("injectSteps"));
+        assert_eq!(std::fs::read_to_string(&arquivo).unwrap(), "6");
+        assert!(decidir_nudge(&estado_direto(6), 78, &dir).contains("injectSteps"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nudge_nao_repete_quando_nao_consegue_lembrar() {
+        // a pasta não existe: não dá para gravar o turno, então não avisa (repetiria a cada rodada)
+        let sumiu = std::env::temp_dir().join(format!("atelier-teste-guarda-sumiu-{}", std::process::id())).join("x");
+        assert_eq!(decidir_nudge(&estado_direto(9), 1, &sumiu), "{}");
+    }
+
+    #[test]
+    fn consulta_traz_o_estado_novo_e_aceita_o_app_antigo() {
+        fn servir(corpo: &'static str) -> u16 {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let porta = l.local_addr().unwrap().port();
+            std::thread::spawn(move || {
+                if let Ok((mut c, _)) = l.accept() {
+                    let mut buf = [0u8; 2048];
+                    let _ = std::io::Read::read(&mut c, &mut buf);
+                    let r = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{corpo}", corpo.len());
+                    let _ = c.write_all(r.as_bytes());
+                }
+            });
+            porta
+        }
+        let nova = servir(r#"{"orquestrando":true,"guarda":true,"turno_id":12,"executando_direto":true,"chamadas_diretas":4,"segundos_direto":22,"edicao_direta":false}"#);
+        assert_eq!(
+            consultar_orquestrando(nova, 3, None),
+            Ok(EstadoOrquestrando { orquestrando: true, guarda: true, turno_id: 12, executando_direto: true, chamadas_diretas: 4, segundos_direto: 22, edicao_direta: false })
+        );
+        // app antigo (só os dois campos): sem execução direta, o nudge não acontece
+        let antiga = servir(r#"{"orquestrando":true,"guarda":true}"#);
+        let e = consultar_orquestrando(antiga, 3, None).unwrap();
+        assert!(e.orquestrando && e.guarda && !e.executando_direto && e.turno_id == 0);
+        // nada escutando: erro (o hook devolve `{}`)
+        let morta = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        assert!(consultar_orquestrando(morta, 3, None).is_err());
     }
 }

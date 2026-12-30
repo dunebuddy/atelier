@@ -67,13 +67,20 @@ fn main() {
         // Antigravity: manda o JSON do evento pela entrada e espera JSON de volta (o Stop exige `decision`; qualquer
         // valor que não seja "continue" deixa o agente parar)
         let antigravity = args.get(3).map(String::as_str) == Some("antigravity");
+        // o `PreInvocation` (evento `trabalhando`) também empurra de leve o orquestrador que acumulou execução direta:
+        // a guarda lê a entrada do agente (e a esgota); `{}` em qualquer dúvida
+        let mut resposta_antigravity = "{}".to_string();
         if antigravity {
-            let mut lixo = Vec::new();
-            let _ = std::io::Read::read_to_end(&mut std::io::Read::take(std::io::stdin(), 4 << 20), &mut lixo);
+            if evento == "trabalhando" {
+                resposta_antigravity = guarda::avaliar_pre_invocation_antigravity();
+            } else {
+                let mut lixo = Vec::new();
+                let _ = std::io::Read::read_to_end(&mut std::io::Read::take(std::io::stdin(), 4 << 20), &mut lixo);
+            }
         }
         hook(evento);
         if antigravity {
-            println!("{}", if evento == "terminou" { r#"{"decision":"stop"}"# } else { "{}" });
+            println!("{}", if evento == "terminou" { r#"{"decision":"stop"}"#.to_string() } else { resposta_antigravity });
         }
         return;
     }

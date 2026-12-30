@@ -180,7 +180,8 @@ interface Estado extends EstadoOpcoes {
   assunto_atual?: { indice?: number; nome: string; inicio_seq?: number; fim_seq?: number; divisor_seq?: number | null } | null;
 }
 interface InfoConversa extends ConversaMetaBastao { id: number; item_id: number | null; pai_id?: number | null; titulo: string; agente: AgenteId; cwd: string | null; yolo: boolean; arquivada: boolean }
-interface Meta { conversa: InfoConversa; estado: Estado; trabalhando: boolean; iniciando: boolean; fila: NaFila[]; sugestao?: string | null; equipe?: Trabalho[]; pendencias?: Pendencia[]; assunto_atual?: Estado["assunto_atual"] }
+interface ExecucaoDiretaOrq { ativo: boolean; chamadas: number; segundos: number; edicao: boolean }
+interface Meta { execucao_direta_orq?: ExecucaoDiretaOrq | null; conversa: InfoConversa; estado: Estado; trabalhando: boolean; iniciando: boolean; fila: NaFila[]; sugestao?: string | null; equipe?: Trabalho[]; pendencias?: Pendencia[]; assunto_atual?: Estado["assunto_atual"] }
 
 const MOTIVO_SO_LOCAL = "Disponível apenas localmente — clique em Assumir aqui primeiro";
 const MOTIVO_ALLOW_ALWAYS_REMOTO = "Permitir sempre é bloqueado via controle remoto — clique em Assumir aqui primeiro";
@@ -486,6 +487,7 @@ function useDeltaTexto(i: number): DeltaVivo | undefined {
 
 function useConversa(id: number, visivel: boolean, reconectarSeq = 0) {
   const [meta, setMeta] = useState<Meta | null>(null);
+  useEffect(() => { setMeta((m) => m && m.conversa.id !== id ? { ...m, execucao_direta_orq: null } : m); }, [id]);
   const metaRef = useRef<Meta | null>(null);
   metaRef.current = meta;
   const turnoRemotoConfirmadoRef = useRef(0);
@@ -664,7 +666,7 @@ function useConversa(id: number, visivel: boolean, reconectarSeq = 0) {
             setTemMaisServidor(mais);
             setTotalEventosServidor(totalSrv);
             setEventos(lista);
-            setMeta(d);
+            setMeta({ ...d, execucao_direta_orq: d.trabalhando ? (d.execucao_direta_orq ?? null) : null });
             if (d.conversa?.aposentada_em) {
               vivo = false;
               s.close();
@@ -714,7 +716,7 @@ function useConversa(id: number, visivel: boolean, reconectarSeq = 0) {
           }
           case "meta":
             if (!d.trabalhando && (pendentesRef.current.size > 0 || streamStore.tem())) flushEventos(true);
-            setMeta(d);
+            setMeta({ ...d, execucao_direta_orq: d.trabalhando ? (d.execucao_direta_orq ?? null) : null });
             if (d.conversa?.aposentada_em) {
               vivo = false;
               s.close();
@@ -848,6 +850,7 @@ function useConversa(id: number, visivel: boolean, reconectarSeq = 0) {
         },
         estado: (d.estado as Estado | undefined) ?? prev.estado,
         trabalhando: typeof d.trabalhando === "boolean" ? d.trabalhando : prev.trabalhando,
+        execucao_direta_orq: (typeof d.trabalhando === "boolean" ? d.trabalhando : prev.trabalhando) ? (d.execucao_direta_orq as ExecucaoDiretaOrq | null | undefined) ?? null : null,
         iniciando: typeof d.iniciando === "boolean" ? d.iniciando : prev.iniciando,
         fila: Array.isArray(d.fila) ? (d.fila as NaFila[]) : prev.fila,
         sugestao: d.sugestao !== undefined ? (d.sugestao as string | null) : prev.sugestao,
@@ -931,6 +934,7 @@ function useConversa(id: number, visivel: boolean, reconectarSeq = 0) {
             ? {
                 ...prev,
                 trabalhando: false,
+                execucao_direta_orq: null,
                 iniciando: false,
                 conversa: {
                   ...prev.conversa,
@@ -981,6 +985,7 @@ function useConversa(id: number, visivel: boolean, reconectarSeq = 0) {
         return {
           ...prev,
           trabalhando: false,
+          execucao_direta_orq: null,
           conversa: {
             ...prev.conversa,
             mandatario_turno_ativo: turnoAnterior ?? "ocioso",
@@ -3208,6 +3213,12 @@ function Compositor({ meta, mandar, ouvintes, rascunho, setRascunho, referencias
   return (
     <>
     <Fila meta={meta} mandar={mandar} editar={editarDaFila} podeEditar={vazio} />
+    {meta.trabalhando && meta.execucao_direta_orq?.ativo && (
+      <div className="cv-execucao-direta" title="Modo Orquestrar ligado: o orquestrador está executando ações diretas neste turno. Você pode enviar uma mensagem (ou usar Enviar agora) para redirecionar ou pedir para despachar.">
+        {meta.execucao_direta_orq.edicao ? "Orquestrador editando diretamente" : "Orquestrador executando diretamente"}
+        <span>{meta.execucao_direta_orq.chamadas > 0 && ` · ${meta.execucao_direta_orq.chamadas} ${meta.execucao_direta_orq.chamadas === 1 ? "chamada" : "chamadas"}`}{meta.execucao_direta_orq.segundos > 0 && ` · ${meta.execucao_direta_orq.segundos}s`}</span>
+      </div>
+    )}
     <div className={`cv-compositor${p > 0.9 ? " cheio" : ""}`} data-ditado>
       {listaAberta && (
         <div className="cv-sugestoes cv-mencoes">

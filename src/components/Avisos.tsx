@@ -3,7 +3,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Bell, Bot, CircleAlert, Info, Sparkles, Trash2, X } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import type { CSSProperties } from "react";
-import { BASE } from "../api";
+import { api, type HookAgente } from "../api";
 import { falhou, mostrar } from "../ui";
 import { Popover, usePopover } from "./Popover";
 import {
@@ -365,22 +365,23 @@ export function SecaoNotificacoes() {
   );
 }
 
-interface Hook { id: string; nome: string; instalado: boolean; arquivo: string; eventos: string; aviso?: string }
-
 /** Configurações → Integrações: instalar os hooks que contam ao atelier quando o agente terminou ou espera você. */
 export function SecaoHooks() {
-  const [hooks, setHooks] = useState<Hook[] | null>(null);
-  const carregar = () => fetch(`${BASE}/hooks`).then((r) => r.json()).then(setHooks).catch(() => setHooks([]));
+  const [hooks, setHooks] = useState<HookAgente[] | null>(null);
+  const [ocupado, setOcupado] = useState(false);
+  const carregar = () => api.hooks().then(setHooks).catch(() => setHooks([]));
   useEffect(() => { carregar(); }, []);
-  const mudar = async (h: Hook) => {
+  const mudar = async (h: HookAgente, remover: boolean) => {
+    setOcupado(true);
     try {
-      const r = await fetch(`${BASE}/hooks/${h.id}`, { method: h.instalado ? "DELETE" : "POST" });
-      const j = await r.json();
-      if (!r.ok) throw new Error(j.erro ?? "não deu");
-      notificar({ msg: `${h.nome}: hooks ${h.instalado ? "tirados" : "instalados"} (${j.arquivo}). Vale para os agentes abertos daqui em diante.`, nivel: "info", assunto: "app" });
-      carregar();
+      const r = remover ? await api.removerHook(h.id) : await api.instalarHook(h.id);
+      const estado = remover ? "removidos" : h.desatualizado ? "atualizados" : "instalados";
+      notificar({ msg: `${h.nome}: hooks ${estado} (${r.arquivo}). Vale para os agentes abertos daqui em diante.`, nivel: "info", assunto: "app" });
+      await carregar();
     } catch (e) {
       falhou(e);
+    } finally {
+      setOcupado(false);
     }
   };
   return (
@@ -393,10 +394,21 @@ export function SecaoHooks() {
       </p>
       {hooks?.map((h) => (
         <div key={h.id} className="linha-config">
-          <span>{h.nome} <span className="dica" style={{ display: "inline" }}>· {h.eventos}{h.aviso ? ` · ${h.aviso}` : ""}</span></span>
-          <button className={`btn${h.instalado ? "" : " primario"}`} onClick={() => mudar(h)}>
-            {h.instalado ? "Tirar hooks" : h.aviso ? "Trocar pelo do atelier" : "Instalar hooks"}
-          </button>
+          <span>
+            {h.nome} {h.desatualizado && <span className="tag cor-yellow">Desatualizado</span>}
+            <span className="dica" style={{ display: "inline" }}>
+              · {h.eventos}{h.aviso ? ` · ${h.aviso}` : ""}
+              {h.desatualizado && h.motivo_desatualizado ? ` · ${h.motivo_desatualizado}` : ""}
+            </span>
+          </span>
+          <div className="cfg-ag-con-acoes">
+            {h.desatualizado && (
+              <button className="btn primario" disabled={ocupado} onClick={() => mudar(h, false)}>Atualizar hooks</button>
+            )}
+            <button className={`btn${h.instalado ? "" : " primario"}`} disabled={ocupado} onClick={() => mudar(h, h.instalado)}>
+              {h.instalado ? "Remover hooks" : h.aviso ? "Trocar pelo do atelier" : "Instalar hooks"}
+            </button>
+          </div>
         </div>
       ))}
     </>

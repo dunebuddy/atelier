@@ -645,6 +645,13 @@ pub fn run() {
             std::thread::spawn(|| {
                 if let Err(e) = atelier_core::integracoes::tirar_servidor_da_imagem() {
                     eprintln!("atelier: não tirei o atelier-mcp da imagem: {e}");
+                    return;
+                }
+                if atelier_core::integracoes::caminho_servidor().is_file() {
+                    let atualizados = atelier_core::hooks::sincronizar_instalados();
+                    if !atualizados.is_empty() {
+                        eprintln!("atelier: atualizei os hooks de {}", atualizados.join(", "));
+                    }
                 }
             });
 

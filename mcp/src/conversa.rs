@@ -135,12 +135,12 @@ fn ferramentas() -> Value {
         },
         {
             "name": "modelos",
-            "description": "Só no modo Orquestrar: os modelos a quem você pode passar tarefas, o que cada um faz bem, quanto gasta, o que o provedor consegue fazer (criar imagem, analisar vídeo...) e quanto resta da conta. Leia antes da primeira `despachar`.",
+            "description": "Só no modo Orquestrar: os modelos a quem você pode passar tarefas, o que cada um faz bem, quanto gasta, o que o provedor consegue fazer (criar imagem, analisar vídeo...) e quanto resta da conta. Consulte na primeira vez ou na dúvida.",
             "inputSchema": { "type": "object", "properties": { "conversa": conversa } }
         },
         {
             "name": "despachar",
-            "description": "Só no modo Orquestrar: passa uma tarefa a outro modelo, que trabalha sozinho e sem ver esta conversa. Retorna na hora; o relato chega como a próxima mensagem. Com `tarefa_id`, a mesma tarefa continua (refazer, corrigir, mudar uma regra no meio) e só `pedido` é preciso; se o trabalho dela mudou, mande também o `titulo` novo.",
+            "description": "Só no modo Orquestrar: use para toda mudança de arquivo, investigação além de 3 leituras e build/teste demorado — assim o orquestrador fica livre para o Paulo. Passa uma tarefa a outro modelo, que trabalha sozinho e sem ver esta conversa. Retorna na hora; o relato chega como a próxima mensagem. Com `tarefa_id`, a mesma tarefa continua (refazer, corrigir, mudar uma regra no meio) e só `pedido` é preciso; se o trabalho dela mudou, mande também o `titulo` novo.",
             "inputSchema": { "type": "object", "properties": {
                 "conversa": conversa,
                 "titulo": { "type": "string", "description": "o mesmo texto do item na lista de tarefas; com `tarefa_id`, o título novo quando o trabalho mudou" },

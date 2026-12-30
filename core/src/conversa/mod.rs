@@ -294,6 +294,9 @@ struct Quadro {
     pendencias: Vec<Value>,
     /// só da tarefa: a saúde do turno (watchdog, orquestra.rs). Fica na memória; não vai ao banco nem ao sync
     saude: Option<orquestra::SaudeTarefa>,
+    /// só do orquestrador: o espelho leve da execução direta do turno (orquestra.rs). Fica na memória; `meta()` e
+    /// `GET /orquestrando` leem daqui, sem SQLite
+    direta: orquestra::ExecDireta,
 }
 
 /// O texto da primeira sugestão de um `prompt_suggestions_update` (ACP, ainda instável).
@@ -394,6 +397,7 @@ impl Quadro {
             "conversa": self.linha.json(), "estado": estado, "trabalhando": self.trabalhando,
             "iniciando": self.iniciando, "fila": fila, "sugestao": self.sugestao, "equipe": self.equipe, "pendencias": self.pendencias,
             "assunto_atual": assunto::assunto_atual(&self.eventos),
+            "execucao_direta_orq": self.direta.para_meta(),
         })
     }
 
@@ -730,7 +734,7 @@ fn obter(workspace: &str, id: i64) -> Result<Arc<Viva>, Erro> {
         cmd: tx,
         saida: broadcast::channel(1024).0,
         saida_remota: OnceLock::new(),
-        quadro: Mutex::new(Quadro { linha, eventos, trabalhando: false, iniciando: false, fila: vec![], proximo_id: 1, fila_passou: 0, sugestao: None, equipe, pendencias, saude: None }),
+        quadro: Mutex::new(Quadro { linha, eventos, trabalhando: false, iniciando: false, fila: vec![], proximo_id: 1, fila_passou: 0, sugestao: None, equipe, pendencias, saude: None, direta: Default::default() }),
         assinantes_remotos: Arc::new(AtomicUsize::new(0)),
     });
     vivas.insert((chave(workspace), id), viva.clone());
@@ -1067,6 +1071,8 @@ struct Ator {
     mcp_fim: Option<(String, Instant)>,
     /// o agente vivo sabe que está (ou não) no modo Orquestrar
     orquestrar_aplicado: bool,
+    /// o que o orquestrador fez ele mesmo, sem despachar, no turno de agora (orquestra.rs)
+    direta: orquestra::ContadorDireto,
     /// esta conversa é uma tarefa que outra passou (orquestra.rs)
     pai: Option<i64>,
     /// a tarefa acabou, com este estado, e falta entregar
@@ -1255,7 +1261,7 @@ impl Ator {
             compactacoes: HashMap::new(), permissoes: HashMap::new(), sujos: BTreeSet::new(), streaming_sem_sync: BTreeSet::new(), linha_suja: false,
             medicao_inicio: None, medicao_uso: Default::default(), medicao_custo_sessao: None, medicao_custo_base: None,
             ultimo_sinal: Instant::now(), enviado_em: None, respondeu: false, partida_fria: false, sem_tela: None, sem_tela_involuntario: None, teve_tela: false, aba_fechada: false, sem_uso: None, soltar_logo: false, falhou_ao_gravar: false, avisado: None, empurrada: None, segundo_plano: vec![], proximo_componente: n as u64 + 1,
-            orquestrar_aplicado: false, pai, entregar: None, contou: String::new(), contou_em: Instant::now(), ultima_atividade: Instant::now(), ultima_atividade_iso: db::agora(), alerta_enviado: None, vigia: Default::default(), chat: Default::default(),
+            orquestrar_aplicado: false, direta: Default::default(), pai, entregar: None, contou: String::new(), contou_em: Instant::now(), ultima_atividade: Instant::now(), ultima_atividade_iso: db::agora(), alerta_enviado: None, vigia: Default::default(), chat: Default::default(),
             mcp_logins: HashMap::new(), mcp_sem_login: BTreeSet::new(), mudo: None, mcp_fim: None,
             #[cfg(feature = "rede")]
             monitor_espera: crate::rede::tela_detector::MonitorEsperaAgente::novo(),
@@ -1301,6 +1307,7 @@ impl Ator {
                     self.ver_pendencias();
                     self.gravar();
                     self.cuidar_da_tarefa();
+                    self.cuidar_da_execucao_direta();
                     self.cuidar_das_esperas();
                     #[cfg(feature = "rede")]
                     self.cuidar_detector_tela();
@@ -2080,6 +2087,82 @@ impl Ator {
         }
     }
 
+    // ----- execução direta do orquestrador (orquestra.rs: `ContadorDireto`) -----
+
+    /// O modo Orquestrar vale para esta conversa agora: só a raiz, com o modo ligado.
+    fn orquestrando_agora(&self) -> bool {
+        self.pai.is_none() && self.q(|q| q.linha.estado["orquestrar"] == true)
+    }
+
+    /// Um turno de conteúdo vai ao agente: conta o número dele, zera o contador e gasta o reforço do turno anterior.
+    fn iniciar_turno_direto(&mut self) {
+        if self.pai.is_some() {
+            return;
+        }
+        self.direta.novo_turno();
+        self.direta.ultimo_turno_direto_sem_despacho = false;
+        let e = self.direta.espelho();
+        self.q(|q| q.direta = e);
+    }
+
+    /// Recalcula se o turno é de execução direta e põe o espelho no quadro. Se a pílula acendeu ou apagou, avisa a tela
+    /// (`meta`), salvo `emitir: false`. Devolve se está acesa.
+    fn reavaliar_direta(&mut self, emitir: bool) -> bool {
+        // o backend viu um `despachar` com sucesso (vale para qualquer agente, mesmo sem a ferramenta aparecer no ACP)
+        if self.q(|q| q.direta.despachou) {
+            self.direta.despachou_no_turno = true;
+        }
+        let antes = self.direta.ativo;
+        self.direta.ativo = self.orquestrando_agora() && self.q(|q| q.trabalhando) && self.direta.passou_do_limiar();
+        let e = self.direta.espelho();
+        self.q(|q| q.direta = e);
+        if emitir && antes != self.direta.ativo {
+            self.meta();
+        }
+        self.direta.ativo
+    }
+
+    /// Uma ferramenta do agente apareceu ou andou (`i`: o evento dela). Só conta no turno de agora do orquestrador raiz,
+    /// nunca no replay de uma sessão importada.
+    fn contar_execucao_direta(&mut self, i: usize) {
+        if self.pai.is_some() || self.carregando || !self.q(|q| q.trabalhando) || !self.orquestrando_agora() {
+            return;
+        }
+        let (id, nome, titulo, kind) = self.q(|q| {
+            let e = q.eventos.get(i).cloned().unwrap_or_default();
+            let t = |k: &str| e[k].as_str().unwrap_or("").to_string();
+            (t("id"), t("nome"), t("titulo"), t("kind"))
+        });
+        self.direta.ferramenta(&id, &nome, &titulo, &kind);
+        self.reavaliar_direta(true);
+    }
+
+    /// O tique de 400 ms: o tempo direto anda enquanto o turno trabalha e o agente não espera o Paulo (permissão aberta).
+    fn cuidar_da_execucao_direta(&mut self) {
+        if self.direta.primeira_direta_em.is_none() {
+            return;
+        }
+        if self.q(|q| q.trabalhando) && self.permissoes.is_empty() && !self.carregando {
+            self.direta.acumular(400);
+        }
+        self.reavaliar_direta(true);
+    }
+
+    /// O turno acabou: se terminou com execução direta e sem despacho, o próximo lembrete reforça. Limpa o do turno.
+    /// A tela sabe pelo `meta()` do fim do turno.
+    fn encerrar_turno_direto(&mut self) {
+        if self.pai.is_some() {
+            return;
+        }
+        if self.q(|q| q.direta.despachou) {
+            self.direta.despachou_no_turno = true;
+        }
+        let ativo = self.orquestrando_agora() && self.direta.passou_do_limiar();
+        self.direta.encerrar_turno(ativo);
+        let e = self.direta.espelho();
+        self.q(|q| q.direta = e);
+    }
+
     fn meta(&mut self) {
         let r = self.q(|q| q.resumo());
         let mut v = r;
@@ -2347,7 +2430,7 @@ impl Ator {
         self.tarefa_desfeita(&format!("Desfeito o que a tarefa mudou. {}.", partes.join("; ")), nivel, &feitos);
         if !feitos.is_empty() {
             let lista = feitos.iter().map(|c| format!("- {c}")).collect::<Vec<_>>().join("\n");
-            self.nota = Some(format!(
+            self.somar_nota(format!(
                 "[atelier] Antes desta mensagem, o Paulo desfez mudanças suas nestes arquivos (voltaram ao que eram antes de você mexer, \
                  ou foram apagados se você os tinha criado). Leia de novo antes de mexer neles:\n{lista}"
             ));
@@ -2597,7 +2680,13 @@ impl Ator {
         }
         let (titulo, item, cwd) = self.q(|q| (q.linha.titulo.clone(), q.linha.item_id, q.linha.cwd.clone().unwrap_or_default()));
         let doc = item.and_then(|i| db::resumo_item(&self.conn, i).ok());
+        let orquestrar = self.q(|q| q.linha.estado["orquestrar"] == true);
         let mut s = String::new();
+        // o modo Orquestrar vai no topo: é o papel, e já traz o próprio título (`## `)
+        if orquestrar {
+            s.push_str(&orquestra::instrucoes());
+            s.push_str("\n\n");
+        }
         s.push_str("Você está numa conversa do **atelier**, o sistema pessoal do Paulo para organizar o trabalho dele (documentos, \
                     workspaces, bancadas, notas). O Paulo fala com você por uma tela de chat do atelier, não por um terminal, e muitas vezes por \
                     ditado (pode haver erro de transcrição). Responda em português do Brasil, em markdown.\n\n");
@@ -2610,7 +2699,11 @@ impl Ator {
         s.push_str(&format!("- O servidor MCP `atelier-conversa` é desta conversa (passe sempre `conversa: {}`). Ferramentas:\n", self.id));
         if agente == "claude" {
             s.push_str("  - Lista de tarefas: use a sua ferramenta de tarefas (TodoWrite/TaskCreate) para todo trabalho com mais de um passo; \
-                        o atelier mostra a lista ao lado do chat. Marque cada item ao começar e ao terminar.\n");
+                        o atelier mostra a lista ao lado do chat. Marque cada item ao começar e ao terminar.");
+            if orquestrar {
+                s.push_str(" No modo Orquestrar, cada item espelha uma tarefa despachada.");
+            }
+            s.push('\n');
         } else {
             s.push_str("  - `plano`: a lista de tarefas que o Paulo vê ao lado do chat. ANTES de um trabalho com mais de um passo, defina a \
                         lista (acao \"definir\"); ao começar cada item, marque \"fazendo\"; ao terminar, \"feito\". Use sempre esta, não \
@@ -2671,11 +2764,6 @@ impl Ator {
                     s.push('\n');
                 }
             }
-        }
-        if self.q(|q| q.linha.estado["orquestrar"] == true) {
-            s.push_str("\n## ");
-            s.push_str(&orquestra::instrucoes());
-            s.push('\n');
         }
         s
     }
@@ -2872,7 +2960,10 @@ impl Ator {
         self.yolo_vivo = yolo;
         self.aceita_imagem = caps["promptCapabilities"]["image"].as_bool().unwrap_or(true);
         self.planejar_aplicado = Some(false);
-        self.orquestrar_aplicado = self.q(|q| q.linha.estado["orquestrar"] == true);
+        // fora de claude, codex e antigravity, sem `systemPrompt` anunciado o agente pode ignorar as instruções da sessão:
+        // o bloco completo do Orquestrar então vai como nota no primeiro prompt (além do lembrete de cada turno)
+        let prompt_garantido = matches!(self.agente_vivo.as_str(), "claude" | "codex" | "antigravity") || caps["sessionCapabilities"]["systemPrompt"] == true;
+        self.orquestrar_aplicado = prompt_garantido && self.q(|q| q.linha.estado["orquestrar"] == true);
         self.mcp_procurar_sem_login();
         Ok(())
     }
@@ -3033,13 +3124,27 @@ impl Ator {
             }
             Cmd::Modo { modo } => {
                 self.mudar_linha(|l| {
+                    if modo == "planejar" {
+                        // planejar desliga o Orquestrar; lembra que estava ligado para `ExecutarPlano` devolver
+                        if l.estado["orquestrar"] == true {
+                            l.estado["orquestrar_antes_planejar"] = json!(true);
+                        }
+                    } else {
+                        l.estado.as_object_mut().map(|o| o.remove("orquestrar_antes_planejar"));
+                    }
                     l.estado["planejar"] = json!(modo == "planejar");
                     l.estado["orquestrar"] = json!(modo == "orquestrar");
                 });
                 self.gravar();
             }
             Cmd::ExecutarPlano => {
-                self.mudar_estado("planejar", json!(false));
+                self.mudar_linha(|l| {
+                    l.estado["planejar"] = json!(false);
+                    if l.estado["orquestrar_antes_planejar"] == true {
+                        l.estado["orquestrar"] = json!(true);
+                    }
+                    l.estado.as_object_mut().map(|o| o.remove("orquestrar_antes_planejar"));
+                });
                 self.meta();
                 self.enviar("Plano aprovado: pode executar.".into(), vec![], false, None).await;
             }
@@ -3435,7 +3540,7 @@ impl Ator {
         let orquestrar = self.q(|q| q.linha.estado["orquestrar"] == true);
         if self.orquestrar_aplicado != orquestrar {
             self.orquestrar_aplicado = orquestrar;
-            self.somar_nota(if orquestrar { format!("[atelier] {}", orquestra::instrucoes()) } else { orquestra::SAIU.into() });
+            self.somar_nota(if orquestrar { format!("[atelier]\n{}", orquestra::instrucoes()) } else { orquestra::SAIU.into() });
         }
         let ja_enviados: HashSet<String> = anexos.iter().filter_map(|a| a["caminho"].as_str().map(String::from)).collect();
         let (blocos_ref, imagens_anexadas) = referencias::blocos_de_imagens(&referencias, self.aceita_imagem, &ja_enviados);
@@ -3500,11 +3605,12 @@ impl Ator {
             );
             self.precisa_historico = false;
         }
-        if let Some(n) = self.nota.take_if(|_| !cru) {
+        // `/compact` e `/mcp` vão 100% crus ao agente: sem nota pendente, sem aviso de pergunta, sem lembrete
+        if let Some(n) = self.nota.take_if(|_| !cru && !compactar) {
             corpo = format!("{n}\n\n{corpo}");
         }
         // vai só ao agente, junto do prompt: o balão do Paulo no chat continua com o que ele escreveu
-        if let Some(n) = i_usuario.filter(|_| !cru).and_then(|i| self.q(|q| pendencias::nota_de_perguntas_abertas(&q.eventos, i))) {
+        if let Some(n) = i_usuario.filter(|_| !cru && !compactar).and_then(|i| self.q(|q| pendencias::nota_de_perguntas_abertas(&q.eventos, i))) {
             corpo = format!("{n}\n\n{corpo}");
         }
         let mut blocos = vec![json!({ "type": "text", "text": corpo })];
@@ -3521,6 +3627,16 @@ impl Ator {
                 }
                 _ => {}
             }
+        }
+        // o lembrete do Orquestrar entra só aqui, no fim do turno, depois de a mensagem estar no fio e no banco: não vai ao
+        // balão do Paulo, à fila nem ao sync, e como é o último bloco o prefixo do cache de prompt não muda
+        let reforco = self.direta.ultimo_turno_direto_sem_despacho;
+        if let Some(b) = self.bloco_do_lembrete(cru || compactar, retorno.as_ref(), &texto, reforco) {
+            blocos.push(b);
+        }
+        // um turno de conteúdo de verdade começa (comando cru não é turno do orquestrador): o reforço já foi dito
+        if !cru && !compactar {
+            self.iniciar_turno_direto();
         }
         let sid = self.sessao_viva.clone().unwrap_or_default();
         let c = self.cliente.clone().expect("garantido");
@@ -3543,6 +3659,18 @@ impl Ator {
             }
         }
         self.gravar();
+    }
+
+    /// O bloco do lembrete do Orquestrar para o turno que vai ao agente, se for o caso: só na conversa raiz com o modo
+    /// ligado agora (lido do estado vivo, não de quando a mensagem entrou na fila) e nunca num comando cru (`/compact`, `/mcp`).
+    /// `reforco_anterior`: o turno passado foi de execução direta sem despacho (o lembrete avisa).
+    fn bloco_do_lembrete(&self, comando_cru: bool, retorno: Option<&Value>, texto: &str, reforco_anterior: bool) -> Option<Value> {
+        if comando_cru || self.pai.is_some() || !self.q(|q| q.linha.estado["orquestrar"] == true) {
+            return None;
+        }
+        let rodando = self.q(|q| q.equipe.iter().filter(|t| orquestra::ativa(t)).count());
+        let eh_relato = retorno.is_some_and(|r| r.is_array()) || texto.contains("<relato>");
+        Some(json!({ "type": "text", "text": orquestra::lembrete_de_turno(rodando, eh_relato, reforco_anterior) }))
     }
 
     async fn parar(&mut self) {
@@ -3696,6 +3824,7 @@ impl Ator {
         }
         // terminou tudo: o que estava "fazendo" no plano fica como está (o agente marca); a tela avisa
         self.marcar_turno_bastao(false, None);
+        self.encerrar_turno_direto();
         if let Some(nome_assunto) = self.assunto_pendente_divisao.take() {
             self.corrente = None;
             self.novo_evento(json!({
@@ -3859,7 +3988,11 @@ impl Ator {
                     }
                     return;
                 }
-                let t = texto_do(&u["content"]);
+                let mut t = texto_do(&u["content"]);
+                if tipo == "user_message_chunk" {
+                    // um transcript nativo pode trazer o lembrete do Orquestrar: não vira texto do usuário
+                    t = orquestra::limpar_lembrete_orquestrar(&t);
+                }
                 if let Some(dito) = self.mudo.as_mut().filter(|_| tipo != "user_message_chunk") {
                     if tipo == "agent_message_chunk" && dito.len() < 4000 {
                         dito.push_str(&t);
@@ -3929,6 +4062,7 @@ impl Ator {
                 self.mudar_evento(i, |e| inteiros = mesclar_ferramenta(e, &u));
                 self.guardar_inteiros(i, &tid, inteiros);
                 self.medir_mudancas(i, &tinha);
+                self.contar_execucao_direta(i);
                 if let Some(tid) = self.q(|q| q.eventos.get(i).filter(|e| ficou_em_segundo_plano(e)).and_then(|e| e["id"].as_str().map(String::from))) {
                     if !self.segundo_plano.contains(&tid) {
                         self.segundo_plano.push(tid);
@@ -4032,6 +4166,14 @@ impl Ator {
                         let i = self.aviso(texto, "info");
                         self.compactacoes.insert(cid, i);
                     }
+                }
+                // a compactação pode ter resumido o papel: o orquestrador é reancorado por inteiro na próxima mensagem
+                if u["status"].as_str() == Some("completed")
+                    && self.pai.is_none()
+                    && self.q(|q| q.linha.estado["orquestrar"] == true)
+                    && !self.nota.as_deref().is_some_and(|n| n.contains("Compactação concluída"))
+                {
+                    self.somar_nota(format!("[atelier] Compactação concluída — o Modo Orquestrar continua ligado.\n{}", orquestra::instrucoes()));
                 }
             }
             "notice" => {
@@ -5429,18 +5571,31 @@ pub async fn importar(State(b): State<Banco>, Json(d): Json<Value>) -> R {
     Ok(Json(json!({ "id": id })))
 }
 
-/// `GET /api/conversas/{id}/orquestrando`: consulta ultraleve usada pelo hook `pre-tool`.
+/// O corpo de `GET /api/conversas/{id}/orquestrando`. Fora da memória, `d` é o padrão: turno 0 e nada de execução direta.
+fn corpo_orquestrando(guarda: bool, orq: bool, d: orquestra::ExecDireta) -> Value {
+    json!({
+        "orquestrando": orq, "guarda": guarda, "turno_id": d.turno_id, "executando_direto": orq && d.ativo,
+        "chamadas_diretas": d.chamadas, "segundos_direto": d.segundos, "edicao_direta": d.edicao,
+    })
+}
+
+/// O que `/orquestrando` lê do quadro de uma conversa viva: se é orquestradora raiz e a execução direta do turno.
+fn leitura_orquestrando(viva: &Viva) -> (bool, orquestra::ExecDireta) {
+    let q = viva.quadro.lock().unwrap_or_else(|e| e.into_inner());
+    (q.linha.pai_id.is_none() && q.linha.estado["orquestrar"] == true, q.direta)
+}
+
+/// `GET /api/conversas/{id}/orquestrando`: consulta ultraleve usada pelos hooks (`pre-tool` e o `PreInvocation` do
+/// Antigravity). Além de `orquestrando` e `guarda`, traz a execução direta do turno de agora, lida da memória (sem SQLite);
+/// com a conversa fora da memória, os campos do turno vêm zerados.
 pub async fn orquestrando(State(b): State<Banco>, Path(id): Path<i64>) -> R {
     let guarda = b.guarda_comandos_orquestrador();
     let Ok(banc) = workspace_de(&b) else {
-        return Ok(Json(json!({ "orquestrando": false, "guarda": guarda })));
+        return Ok(Json(corpo_orquestrando(guarda, false, Default::default())));
     };
     if let Some(viva) = viva_se_houver(&banc.caminho, id) {
-        let orq = {
-            let q = viva.quadro.lock().unwrap_or_else(|e| e.into_inner());
-            q.linha.pai_id.is_none() && q.linha.estado["orquestrar"] == true
-        };
-        return Ok(Json(json!({ "orquestrando": orq, "guarda": guarda })));
+        let (orq, direta) = leitura_orquestrando(&viva);
+        return Ok(Json(corpo_orquestrando(guarda, orq, direta)));
     }
     let caminho = banc.caminho.clone();
     let orq = bloqueando(move || {
@@ -5451,7 +5606,17 @@ pub async fn orquestrando(State(b): State<Banco>, Path(id): Path<i64>) -> R {
     })
     .await
     .unwrap_or(false);
-    Ok(Json(json!({ "orquestrando": orq, "guarda": guarda })))
+    Ok(Json(corpo_orquestrando(guarda, orq, Default::default())))
+}
+
+/// O backend viu um `despachar` com sucesso nesta conversa: o turno deixa de contar como execução direta. Só mexe no
+/// espelho do quadro; o ator o lê no próximo tique (até 400 ms) e avisa a tela.
+pub(super) fn marcar_despacho(workspace: &str, id: i64) {
+    if let Some(v) = viva_se_houver(workspace, id) {
+        let mut q = v.quadro.lock().unwrap_or_else(|e| e.into_inner());
+        q.direta.despachou = true;
+        q.direta.ativo = false;
+    }
 }
 
 /// `POST /api/conversas/{id}/ferramenta { nome, args }`: as ferramentas do MCP `atelier-conversa`.
@@ -5775,7 +5940,7 @@ mod testes_perguntas_dispensadas {
             saida_remota: OnceLock::new(),
             quadro: Mutex::new(Quadro {
                 linha, eventos, trabalhando: false, iniciando: false, fila: vec![], proximo_id: 1, fila_passou: 0,
-                sugestao: None, equipe: vec![], pendencias, saude: None,
+                sugestao: None, equipe: vec![], pendencias, saude: None, direta: Default::default(),
             }),
             assinantes_remotos: Arc::new(AtomicUsize::new(0)),
         });
@@ -6297,7 +6462,7 @@ mod testes_sync_ator {
                 sugestao: None,
                 equipe: vec![],
                 pendencias: vec![],
-                saude: None,
+                saude: None, direta: Default::default(),
             }),
             assinantes_remotos: Arc::new(AtomicUsize::new(0)),
         });
@@ -6359,7 +6524,7 @@ mod testes_concorrencia {
                 sugestao: None,
                 equipe: vec![],
                 pendencias,
-                saude: None,
+                saude: None, direta: Default::default(),
             }),
             assinantes_remotos: Arc::new(AtomicUsize::new(0)),
         });
@@ -6555,7 +6720,7 @@ mod testes_issue_135 {
                 sugestao: None,
                 equipe: vec![],
                 pendencias: vec![],
-                saude: None,
+                saude: None, direta: Default::default(),
             }),
             assinantes_remotos: Arc::new(AtomicUsize::new(0)),
         });
@@ -7013,7 +7178,7 @@ mod testes_estado_vivas {
             saida_remota: OnceLock::new(),
             quadro: Mutex::new(Quadro {
                 linha, eventos: vec![], trabalhando, iniciando: false, fila: vec![], proximo_id: 1, fila_passou: 0,
-                sugestao: None, equipe: vec![], pendencias: pendentes, saude: None,
+                sugestao: None, equipe: vec![], pendencias: pendentes, saude: None, direta: Default::default(),
             }),
             assinantes_remotos: Arc::new(AtomicUsize::new(0)),
         });
@@ -7088,7 +7253,7 @@ mod testes_equipe_parada {
             saida_remota: OnceLock::new(),
             quadro: Mutex::new(Quadro {
                 linha, eventos: vec![], trabalhando: false, iniciando: false, fila: vec![], proximo_id: 1, fila_passou: 0,
-                sugestao: None, equipe: vec![], pendencias: vec![], saude: None,
+                sugestao: None, equipe: vec![], pendencias: vec![], saude: None, direta: Default::default(),
             }),
             assinantes_remotos: Arc::new(AtomicUsize::new(0)),
         });
@@ -7145,7 +7310,7 @@ mod testes_paginacao_e_ciclo_de_vida {
                 sugestao: None,
                 equipe: vec![],
                 pendencias: vec![],
-                saude: None,
+                saude: None, direta: Default::default(),
             }),
             assinantes_remotos: Arc::new(AtomicUsize::new(0)),
         });
@@ -7530,5 +7695,371 @@ mod testes_paginacao_e_ciclo_de_vida {
 
         drop(ator);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod testes_orquestrar_lembrete {
+    use super::testes_issue_135::ator_de_teste;
+    use super::*;
+
+    fn orquestrando() -> Ator {
+        ator_de_teste(json!({ "orquestrar": true })).0
+    }
+
+    #[test]
+    fn instrucoes_trazem_o_orquestrar_no_topo_sem_titulo_duplicado() {
+        let ator = orquestrando();
+        let t = ator.instrucoes("claude");
+        assert!(t.starts_with("## MODO ORQUESTRAR — ligado pelo Paulo\n"), "{}", &t[..80.min(t.len())]);
+        assert_eq!(t.matches("MODO ORQUESTRAR").count(), 1);
+        assert!(!t.contains("## ## "));
+        assert!(t.find("Você está numa conversa").unwrap() > t.find("Vai SEMPRE para `despachar`").unwrap(), "o papel vem antes do glossário e das ferramentas");
+        assert!(t.contains("No modo Orquestrar, cada item espelha uma tarefa despachada."));
+        let (fora, _) = ator_de_teste(json!({}));
+        let t = fora.instrucoes("claude");
+        assert!(!t.contains("MODO ORQUESTRAR") && !t.contains("espelha uma tarefa despachada"));
+        assert!(!orquestrando().instrucoes("codex").contains("espelha uma tarefa despachada"), "a nota é só da lista do Claude");
+    }
+
+    #[test]
+    fn lembrete_so_na_raiz_orquestrando_e_nunca_em_comando_cru() {
+        let mut ator = orquestrando();
+        let b = ator.bloco_do_lembrete(false, None, "oi", false).expect("raiz orquestrando recebe");
+        assert_eq!(b["type"], "text");
+        let t = b["text"].as_str().unwrap();
+        assert!(t.starts_with("<atelier-modo-orquestrar>") && t.contains("(0 tarefas rodando)") && t.contains("Fique livre para o Paulo"));
+        assert!(ator.bloco_do_lembrete(true, None, "/compact", false).is_none(), "/compact e /mcp vão crus");
+        let relato = ator.bloco_do_lembrete(false, None, "[atelier] A tarefa 1\n<relato>\nok\n</relato>", false).unwrap();
+        assert!(relato["text"].as_str().unwrap().contains("Confira o relato com leveza"));
+        let por_retorno = ator.bloco_do_lembrete(false, Some(&json!([{ "id": 1 }])), "x", false).unwrap();
+        assert!(por_retorno["text"].as_str().unwrap().contains("Confira o relato com leveza"));
+        let aviso = ator.bloco_do_lembrete(false, Some(&json!({ "tipo": "aviso" })), "x", false).unwrap();
+        assert!(aviso["text"].as_str().unwrap().contains("Fique livre para o Paulo"), "retorno que não é relato usa a variante normal");
+        ator.q(|q| q.equipe = vec![json!({ "estado": "rodando" }), json!({ "estado": "fila" }), json!({ "estado": "pronta" })]);
+        assert!(ator.bloco_do_lembrete(false, None, "oi", false).unwrap()["text"].as_str().unwrap().contains("(2 tarefas rodando)"));
+        let (fora, _) = ator_de_teste(json!({}));
+        assert!(fora.bloco_do_lembrete(false, None, "oi", false).is_none(), "sem o modo, nada");
+        ator.mudar_linha(|l| l.estado["orquestrar"] = json!(false));
+        assert!(ator.bloco_do_lembrete(false, None, "oi", false).is_none(), "vale o estado de agora");
+    }
+
+    #[tokio::test]
+    async fn planejar_guarda_o_orquestrar_e_executar_plano_devolve() {
+        let mut ator = orquestrando();
+        // ocupado: o `Plano aprovado` só entra na fila, sem abrir agente
+        ator.q(|q| q.trabalhando = true);
+        ator.comando(Cmd::Modo { modo: "planejar".into() }).await;
+        let e = ator.q(|q| q.linha.estado.clone());
+        assert_eq!(e["planejar"], true);
+        assert_eq!(e["orquestrar"], false);
+        assert_eq!(e["orquestrar_antes_planejar"], true);
+        // planejar de novo (já fora do Orquestrar) não apaga a lembrança
+        ator.comando(Cmd::Modo { modo: "planejar".into() }).await;
+        assert_eq!(ator.q(|q| q.linha.estado["orquestrar_antes_planejar"].clone()), json!(true));
+        ator.comando(Cmd::ExecutarPlano).await;
+        let e = ator.q(|q| q.linha.estado.clone());
+        assert_eq!(e["planejar"], false);
+        assert_eq!(e["orquestrar"], true, "o plano aprovado executa de volta no Orquestrar");
+        assert!(e.get("orquestrar_antes_planejar").is_none_or(|v| v.is_null()));
+        assert_eq!(ator.q(|q| q.fila.len()), 1);
+        assert_eq!(ator.q(|q| q.fila[0]["texto"].clone()), json!("Plano aprovado: pode executar."));
+    }
+
+    #[tokio::test]
+    async fn trocar_de_modo_limpa_a_lembranca_do_orquestrar() {
+        for modo in ["fazer", "orquestrar"] {
+            let mut ator = orquestrando();
+            ator.comando(Cmd::Modo { modo: "planejar".into() }).await;
+            assert_eq!(ator.q(|q| q.linha.estado["orquestrar_antes_planejar"].clone()), json!(true));
+            ator.comando(Cmd::Modo { modo: modo.into() }).await;
+            let e = ator.q(|q| q.linha.estado.clone());
+            assert!(e.get("orquestrar_antes_planejar").is_none_or(|v| v.is_null()), "{modo}");
+            assert_eq!(e["orquestrar"], modo == "orquestrar");
+            ator.q(|q| q.trabalhando = true);
+            ator.comando(Cmd::ExecutarPlano).await;
+            assert_eq!(ator.q(|q| q.linha.estado["orquestrar"].clone()), json!(modo == "orquestrar"), "ExecutarPlano não religa o que o Paulo já mudou ({modo})");
+        }
+        // sem Orquestrar antes, planejar não deixa lembrança
+        let (mut ator, _) = ator_de_teste(json!({}));
+        ator.comando(Cmd::Modo { modo: "planejar".into() }).await;
+        assert!(ator.q(|q| q.linha.estado.get("orquestrar_antes_planejar").is_none()));
+    }
+
+    #[test]
+    fn compactacao_concluida_reancora_o_orquestrador_so_uma_vez() {
+        let mut ator = orquestrando();
+        ator.atualizacao(&json!({ "sessionUpdate": "compaction_update", "compactionId": "c1", "status": "started" }));
+        assert!(ator.nota.is_none(), "só a conclusão reancora");
+        ator.atualizacao(&json!({ "sessionUpdate": "compaction_update", "compactionId": "c1", "status": "completed" }));
+        let n = ator.nota.clone().expect("nota de reancoragem");
+        assert!(n.starts_with("[atelier] Compactação concluída — o Modo Orquestrar continua ligado.\n## MODO ORQUESTRAR"));
+        ator.atualizacao(&json!({ "sessionUpdate": "compaction_update", "compactionId": "c1", "status": "completed" }));
+        assert_eq!(ator.nota.as_deref(), Some(n.as_str()), "repetição não duplica");
+        let (mut fora, _) = ator_de_teste(json!({}));
+        fora.atualizacao(&json!({ "sessionUpdate": "compaction_update", "compactionId": "c2", "status": "completed" }));
+        assert!(fora.nota.is_none(), "sem o modo, nada");
+    }
+
+    #[test]
+    fn replay_de_user_message_chunk_nao_mostra_o_lembrete() {
+        let mut ator = orquestrando();
+        ator.carregando = true;
+        let l = orquestra::lembrete_de_turno(1, false, false);
+        ator.atualizacao(&json!({ "sessionUpdate": "user_message_chunk", "content": { "type": "text", "text": format!("faz isso\n\n{l}") } }));
+        let usuarios: Vec<String> = ator.q(|q| q.eventos.iter().filter(|e| e["tipo"] == "usuario").map(|e| e["texto"].as_str().unwrap_or("").to_string()).collect());
+        assert_eq!(usuarios, vec!["faz isso".to_string()]);
+    }
+
+    // ----- execução direta do orquestrador (Fase 3) -----
+
+    fn chamada(id: &str, nome: &str, kind: &str) -> Value {
+        json!({ "sessionUpdate": "tool_call", "toolCallId": id, "title": nome, "kind": kind, "status": "pending", "_meta": { "claudeCode": { "toolName": nome } } })
+    }
+
+    fn orquestrando_trabalhando() -> Ator {
+        let ator = orquestrando();
+        ator.q(|q| q.trabalhando = true);
+        ator
+    }
+
+    fn mirror(ator: &Ator) -> orquestra::ExecDireta {
+        ator.q(|q| q.direta)
+    }
+
+    #[test]
+    fn ferramentas_de_controle_nao_contam_como_execucao_direta() {
+        let mut ator = orquestrando_trabalhando();
+        let controle = [
+            "modelos", "plano", "perguntar", "dispensar_pergunta", "mostrar", "atualizar", "esperando", "avaliar_tarefa", "tarefas",
+            "parar_tarefa", "entregar_tarefa", "ler_conversa", "conversas", "buscar_conversas", "sugerir_assunto", "anotar", "chat",
+            "falar", "TodoWrite", "TaskCreate", "TaskUpdate", "TaskList", "TaskGet", "update_steps",
+        ];
+        for (n, nome) in controle.iter().enumerate() {
+            // pelo nome puro e pelo nome do MCP do Claude
+            ator.atualizacao(&chamada(&format!("c{n}"), nome, "other"));
+            ator.atualizacao(&chamada(&format!("m{n}"), &format!("mcp__atelier-conversa__{nome}"), "other"));
+        }
+        assert_eq!(ator.direta.chamadas_diretas, 0);
+        assert!(ator.direta.primeira_direta_em.is_none(), "controle não liga o relógio do tempo direto");
+        let e = mirror(&ator);
+        assert!(!e.ativo && e.chamadas == 0 && !e.edicao);
+    }
+
+    #[test]
+    fn tres_leituras_nao_ativam_e_a_quarta_acende_a_pilula() {
+        let mut ator = orquestrando_trabalhando();
+        for n in 1..=3 {
+            ator.atualizacao(&chamada(&format!("r{n}"), "Read", "read"));
+        }
+        assert_eq!(ator.direta.chamadas_diretas, 3);
+        assert!(!mirror(&ator).ativo);
+        assert!(ator.q(|q| q.resumo()["execucao_direta_orq"].is_null()), "inativo: null");
+        // a mesma chamada de novo (update do mesmo toolCallId) não conta duas vezes
+        ator.atualizacao(&json!({ "sessionUpdate": "tool_call_update", "toolCallId": "r3", "status": "completed" }));
+        assert_eq!(ator.direta.chamadas_diretas, 3);
+        ator.atualizacao(&chamada("r4", "Grep", "search"));
+        let e = mirror(&ator);
+        assert!(e.ativo && e.chamadas == 4 && !e.edicao && e.turno_id == ator.direta.turno_orq_id);
+        let meta = ator.q(|q| q.resumo()["execucao_direta_orq"].clone());
+        assert_eq!(meta, json!({ "ativo": true, "chamadas": 4, "segundos": 0, "edicao": false }));
+    }
+
+    #[test]
+    fn edicao_ativa_na_primeira_chamada_por_kind_ou_por_nome() {
+        for (nome, kind) in [("Edit", "edit"), ("Write", "other"), ("apply_patch", "other"), ("Bash", "delete"), ("replace_file_content", "other")] {
+            let mut ator = orquestrando_trabalhando();
+            ator.atualizacao(&chamada("e1", nome, kind));
+            let e = mirror(&ator);
+            assert!(e.ativo && e.edicao && e.chamadas == 1, "{nome}/{kind}");
+        }
+        // comando de shell comum não é edição
+        let mut ator = orquestrando_trabalhando();
+        ator.atualizacao(&chamada("b1", "Bash", "execute"));
+        assert!(!mirror(&ator).ativo && !mirror(&ator).edicao);
+    }
+
+    #[test]
+    fn nome_e_titulo_chegam_depois_na_primeira_notificacao_vazia() {
+        let mut ator = orquestrando_trabalhando();
+        // sem nome nem título (pending vazio): ainda não dá para saber o que é
+        ator.atualizacao(&json!({ "sessionUpdate": "tool_call", "toolCallId": "x1", "status": "pending" }));
+        assert_eq!(ator.direta.chamadas_diretas, 0);
+        ator.atualizacao(&json!({ "sessionUpdate": "tool_call_update", "toolCallId": "x1", "title": "plano" }));
+        assert_eq!(ator.direta.chamadas_diretas, 0, "era controle");
+        ator.atualizacao(&json!({ "sessionUpdate": "tool_call", "toolCallId": "x2", "status": "pending" }));
+        ator.atualizacao(&json!({ "sessionUpdate": "tool_call_update", "toolCallId": "x2", "title": "Read src/lib.rs", "kind": "read" }));
+        assert_eq!(ator.direta.chamadas_diretas, 1);
+    }
+
+    #[test]
+    fn despachar_suprime_e_apaga_a_pilula_no_turno() {
+        let mut ator = orquestrando_trabalhando();
+        for n in 1..=4 {
+            ator.atualizacao(&chamada(&format!("r{n}"), "Read", "read"));
+        }
+        assert!(mirror(&ator).ativo);
+        ator.atualizacao(&chamada("d1", "mcp__atelier-conversa__despachar", "other"));
+        assert!(ator.direta.despachou_no_turno);
+        let e = mirror(&ator);
+        assert!(!e.ativo && e.despachou);
+        assert!(ator.q(|q| q.resumo()["execucao_direta_orq"].is_null()));
+        // depois de despachar, nada mais conta neste turno
+        ator.atualizacao(&chamada("w1", "Write", "edit"));
+        assert!(!mirror(&ator).ativo && !ator.direta.teve_edicao_direta);
+        // o título solto de outro agente também vale
+        let mut outro = orquestrando_trabalhando();
+        outro.atualizacao(&json!({ "sessionUpdate": "tool_call", "toolCallId": "d2", "title": "atelier-conversa: despachar", "kind": "other", "status": "pending" }));
+        assert!(outro.direta.despachou_no_turno);
+        // ...mas um comando que só cita a palavra não é despacho
+        let mut grep = orquestrando_trabalhando();
+        grep.atualizacao(&json!({ "sessionUpdate": "tool_call", "toolCallId": "g1", "title": "grep -n despachar core/src", "kind": "search", "status": "pending" }));
+        assert!(!grep.direta.despachou_no_turno && grep.direta.chamadas_diretas == 1);
+    }
+
+    #[test]
+    fn despacho_do_backend_tambem_apaga_a_pilula() {
+        let mut ator = orquestrando_trabalhando();
+        ator.atualizacao(&chamada("e1", "Edit", "edit"));
+        assert!(mirror(&ator).ativo);
+        // `orquestra::ferramenta("despachar")` marca o quadro; o ator percebe no próximo tique
+        ator.q(|q| { q.direta.despachou = true; q.direta.ativo = false; });
+        assert_eq!(corpo_orquestrando(true, true, mirror(&ator))["executando_direto"], json!(false));
+        ator.cuidar_da_execucao_direta();
+        assert!(ator.direta.despachou_no_turno && !ator.direta.ativo);
+    }
+
+    #[test]
+    fn replay_filha_e_modo_desligado_nao_contam() {
+        let mut ator = orquestrando_trabalhando();
+        ator.carregando = true;
+        for n in 1..=5 {
+            ator.atualizacao(&chamada(&format!("r{n}"), "Read", "read"));
+        }
+        assert_eq!(ator.direta.chamadas_diretas, 0, "replay de sessão importada");
+        let mut filha = orquestrando_trabalhando();
+        filha.pai = Some(99);
+        for n in 1..=5 {
+            filha.atualizacao(&chamada(&format!("r{n}"), "Read", "read"));
+        }
+        assert_eq!(filha.direta.chamadas_diretas, 0, "tarefa despachada não é orquestrador");
+        let (fora, _) = ator_de_teste(json!({}));
+        let mut fora = fora;
+        fora.q(|q| q.trabalhando = true);
+        for n in 1..=5 {
+            fora.atualizacao(&chamada(&format!("r{n}"), "Read", "read"));
+        }
+        assert_eq!(fora.direta.chamadas_diretas, 0, "sem o modo Orquestrar");
+        // parado (fora de turno): não conta
+        let mut parado = orquestrando();
+        parado.atualizacao(&chamada("e1", "Edit", "edit"));
+        assert_eq!(parado.direta.chamadas_diretas, 0);
+    }
+
+    #[test]
+    fn vinte_segundos_de_trabalho_direto_ativam_e_a_permissao_pausa_o_relogio() {
+        let mut ator = orquestrando_trabalhando();
+        ator.atualizacao(&chamada("r1", "Read", "read"));
+        assert!(!mirror(&ator).ativo);
+        // esperando o Paulo (permissão aberta): o tempo não anda
+        ator.permissoes.insert(7, json!({}));
+        for _ in 0..100 {
+            ator.cuidar_da_execucao_direta();
+        }
+        assert_eq!(ator.direta.direto_ms, 0);
+        assert!(!mirror(&ator).ativo);
+        ator.permissoes.clear();
+        for _ in 0..49 {
+            ator.cuidar_da_execucao_direta();
+        }
+        assert_eq!(ator.direta.segundos(), 19);
+        assert!(!mirror(&ator).ativo, "19,6 s ainda não");
+        ator.cuidar_da_execucao_direta();
+        let e = mirror(&ator);
+        assert!(e.ativo && e.segundos == 20 && e.chamadas == 1 && !e.edicao, "{e:?}");
+        // sem nenhuma chamada direta, o relógio nem começa
+        let mut quieto = orquestrando_trabalhando();
+        for _ in 0..80 {
+            quieto.cuidar_da_execucao_direta();
+        }
+        assert_eq!(quieto.direta.direto_ms, 0);
+        assert!(!mirror(&quieto).ativo);
+    }
+
+    #[tokio::test]
+    async fn fim_do_turno_guarda_o_reforco_e_o_proximo_lembrete_o_leva_uma_vez() {
+        let mut ator = orquestrando_trabalhando();
+        ator.iniciar_turno_direto();
+        let turno = ator.direta.turno_orq_id;
+        assert!(turno >= 1 && mirror(&ator).turno_id == turno);
+        ator.atualizacao(&chamada("e1", "Edit", "edit"));
+        assert!(mirror(&ator).ativo);
+        ator.fim_do_turno(Ok(json!({ "stopReason": "end_turn" })), false).await;
+        assert!(ator.direta.ultimo_turno_direto_sem_despacho);
+        let e = mirror(&ator);
+        assert!(!e.ativo && e.chamadas == 0 && e.turno_id == turno, "o estado do turno foi limpo");
+        assert!(ator.q(|q| q.resumo()["execucao_direta_orq"].is_null()));
+        // o próximo turno leva o reforço no lembrete e o gasta
+        let reforco = ator.direta.ultimo_turno_direto_sem_despacho;
+        let t = ator.bloco_do_lembrete(false, None, "oi", reforco).unwrap()["text"].as_str().unwrap().to_string();
+        assert!(t.contains("no turno anterior houve execução direta sem despacho"), "{t}");
+        ator.iniciar_turno_direto();
+        assert!(!ator.direta.ultimo_turno_direto_sem_despacho);
+        assert_eq!(ator.direta.turno_orq_id, turno + 1);
+        let t = ator.bloco_do_lembrete(false, None, "oi", ator.direta.ultimo_turno_direto_sem_despacho).unwrap()["text"].as_str().unwrap().to_string();
+        assert!(!t.contains("turno anterior"));
+    }
+
+    #[tokio::test]
+    async fn turno_que_despachou_ou_ficou_abaixo_do_limiar_nao_gera_reforco() {
+        let mut ator = orquestrando_trabalhando();
+        ator.iniciar_turno_direto();
+        for n in 1..=4 {
+            ator.atualizacao(&chamada(&format!("r{n}"), "Read", "read"));
+        }
+        ator.atualizacao(&chamada("d1", "despachar", "other"));
+        ator.fim_do_turno(Ok(json!({ "stopReason": "end_turn" })), false).await;
+        assert!(!ator.direta.ultimo_turno_direto_sem_despacho, "despachou");
+        ator.q(|q| q.trabalhando = true);
+        ator.iniciar_turno_direto();
+        ator.atualizacao(&chamada("r9", "Read", "read"));
+        ator.fim_do_turno(Ok(json!({ "stopReason": "end_turn" })), false).await;
+        assert!(!ator.direta.ultimo_turno_direto_sem_despacho, "uma leitura só");
+    }
+
+    #[test]
+    fn orquestrando_traz_o_turno_e_zera_quando_nao_esta_viva() {
+        let mut ator = orquestrando_trabalhando();
+        ator.iniciar_turno_direto();
+        for n in 1..=4 {
+            ator.atualizacao(&chamada(&format!("r{n}"), "Read", "read"));
+        }
+        for _ in 0..55 {
+            ator.cuidar_da_execucao_direta();
+        }
+        let (orq, d) = leitura_orquestrando(&ator.viva);
+        assert!(orq);
+        let c = corpo_orquestrando(true, orq, d);
+        assert_eq!(c, json!({
+            "orquestrando": true, "guarda": true, "turno_id": ator.direta.turno_orq_id, "executando_direto": true,
+            "chamadas_diretas": 4, "segundos_direto": 22, "edicao_direta": false,
+        }));
+        // edição direta aparece
+        ator.atualizacao(&chamada("e1", "Edit", "edit"));
+        assert_eq!(corpo_orquestrando(true, true, mirror(&ator))["edicao_direta"], json!(true));
+        // fora da memória (ou sem o modo): padrões seguros, `orquestrando` e `guarda` como antes
+        assert_eq!(corpo_orquestrando(false, true, Default::default()), json!({
+            "orquestrando": true, "guarda": false, "turno_id": 0, "executando_direto": false,
+            "chamadas_diretas": 0, "segundos_direto": 0, "edicao_direta": false,
+        }));
+        assert_eq!(corpo_orquestrando(true, false, mirror(&ator))["executando_direto"], json!(false), "sem o modo não acende");
+    }
+
+    #[test]
+    fn nota_pendente_soma_em_vez_de_substituir() {
+        let mut ator = orquestrando();
+        ator.somar_nota("[atelier] antiga".into());
+        ator.somar_nota("[atelier] nova".into());
+        assert_eq!(ator.nota.as_deref(), Some("[atelier] antiga\n\n[atelier] nova"));
     }
 }

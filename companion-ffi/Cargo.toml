@@ -1,6 +1,6 @@
 [package]
 name = "atelier-companion-ffi"
-version = "0.9.2-rc.7"
+version = "0.9.2-rc.8"
 edition = "2024"
 
 [lib]

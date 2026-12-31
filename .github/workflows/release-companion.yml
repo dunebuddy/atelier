@@ -72,7 +72,15 @@ jobs:
 
       - uses: swatinem/rust-cache@v2
 
-      - uses: taiki-e/install-action@cargo-ndk
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-binstall
+
+      - name: Instalar cargo-ndk
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: cargo binstall -y cargo-ndk
 
       - uses: actions/setup-java@v4
         with:
@@ -84,9 +92,13 @@ jobs:
       - name: Instalar Android NDK e Build Tools (16 KiB)
         shell: bash
         run: |
-          yes | sdkmanager --licenses >/dev/null || true
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          [ -n "$sdk_root" ] || { echo "ANDROID_HOME/ANDROID_SDK_ROOT não definido"; exit 1; }
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
           sdkmanager "ndk;28.0.13004108" "build-tools;35.0.0" "platforms;android-35"
-          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.0.13004108" >> "$GITHUB_ENV"
+          [ -d "$sdk_root/ndk/28.0.13004108" ] || { echo "NDK não instalado em $sdk_root/ndk/28.0.13004108"; exit 1; }
+          echo "ANDROID_HOME=$sdk_root" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$sdk_root/ndk/28.0.13004108" >> "$GITHUB_ENV"
 
       - name: Compilar bibliotecas nativas (16 KiB) e gerar binding UniFFI
         shell: bash
@@ -116,7 +128,7 @@ jobs:
             echo "Secrets obrigatórios ausentes para assinar o APK release: ${faltando[*]}"
             exit 1
           fi
-          printf '%s' "$ANDROID_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          printf '%s' "$ANDROID_KEYSTORE_B64" | tr -d '[:space:]' | base64 -d > "$RUNNER_TEMP/release.jks"
           [ -s "$RUNNER_TEMP/release.jks" ] || { echo "Keystore decodificado está vazio"; exit 1; }
 
       - name: Gerar e validar APK release (alinhamento 16 KiB + assinatura)

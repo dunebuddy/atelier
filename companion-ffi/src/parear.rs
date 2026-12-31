@@ -7,19 +7,23 @@ use atelier_rede_protocolo::rede::ingresso_direto::{
     IngressoDiretoPendente, TTL_PEDIDO_PENDENTE, iniciar_ingresso_direto_cliente, motivo_de_erro,
 };
 use atelier_rede_protocolo::rede::log_dispositivos::{
-    EstadoConfianca, EventoLogDispositivos, reconstruir_estado,
+    EstadoConfianca, EventoLogDispositivos, ResultadoMescla, mesclar_cadeias, reconstruir_estado,
 };
 use atelier_rede_protocolo::rede::pareamento::{
     PacoteBoasVindas, PayloadQrPareamento, SolicitacaoDelegacao,
     parear_cliente_por_qr_com_confirmacao,
 };
 use atelier_rede_protocolo::rede::transporte::{
-    IdentidadeTransporte, LIMITE_FRAME_CONTROLE, LIMITE_FRAME_PADRAO, ValidadorConexao,
+    IdentidadeTransporte, LIMITE_FRAME_CONTROLE, LIMITE_FRAME_PADRAO, MensagemControleRede,
+    ModoValidacaoPar, ValidadorConexao,
 };
-use atelier_rede_protocolo::rede::vigencia::{assinar_atestado, verificar_atestado};
+use atelier_rede_protocolo::rede::vigencia::{
+    assinar_atestado, criar_atestado_renovacao, pode_aceitar_para_bootstrap_catalogo,
+    precisa_renovar, verificar_atestado,
+};
 use atelier_rede_protocolo::rede::{
-    AtestadoVigencia, ErroRede, EstadoDispositivo, PAREAMENTO_TTL_SEGS, PapelDispositivo,
-    RegistroDispositivo, ResRede, TipoChave,
+    AtestadoVigencia, CabecaLog, CanalTransporte, EnvelopeChave, ErroRede, EstadoDispositivo,
+    PAREAMENTO_TTL_SEGS, PapelDispositivo, RegistroDispositivo, ResRede, TipoChave,
 };
 use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
@@ -57,7 +61,7 @@ impl IdentidadeLocal {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 struct IdentidadeRede {
     dono_id: String,
     raiz_pub: [u8; 32],
@@ -73,10 +77,12 @@ struct BoasVindasRede {
     pares_enderecos: BTreeMap<String, Vec<String>>,
 }
 
-#[derive(Serialize, Deserialize, ZeroizeOnDrop)]
+#[derive(Serialize, Deserialize, Clone, ZeroizeOnDrop)]
 pub(crate) struct EstadoLocal {
     v: u8,
     ed25519: [u8; 32],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) x25519: Option<[u8; 32]>,
     k_rede: (u32, [u8; 32]),
     #[zeroize(skip)]
     identidade_rede: IdentidadeRede,
@@ -123,6 +129,39 @@ impl ValidadorConexao for ConfiancaMandatario {
             }
         }
         self.validar_atestado(atestado)
+    }
+
+    fn validar_par_no_canal(
+        &self,
+        device_pub: &[u8; 32],
+        atestado: &AtestadoVigencia,
+        canal: CanalTransporte,
+    ) -> ResRede<ModoValidacaoPar> {
+        match self.validar_par(device_pub, atestado) {
+            Ok(()) => Ok(ModoValidacaoPar::Completo),
+            Err(err) => {
+                if canal != CanalTransporte::Urgente || atestado.device_pub != *device_pub {
+                    return Err(err);
+                }
+                if let Some(exigido) = self.par_exigido
+                    && exigido != *device_pub
+                {
+                    return Err(ErroRede::NaoAutorizado(
+                        "a chave diverge do computador escolhido".into(),
+                    ));
+                }
+                if pode_aceitar_para_bootstrap_catalogo(
+                    atestado,
+                    &self.estado,
+                    &self.rede.dono_id,
+                    agora(),
+                ) {
+                    Ok(ModoValidacaoPar::BootstrapCatalogo)
+                } else {
+                    Err(err)
+                }
+            }
+        }
     }
 }
 
@@ -214,15 +253,37 @@ impl EstadoLocal {
         &self,
         par_exigido: Option<[u8; 32]>,
     ) -> Result<(IdentidadeTransporte, ConfiancaMandatario), ErroCompanionFfi> {
+        self.validar_para_com_opcoes(par_exigido, false)
+    }
+
+    /// Variante usada ao discar: aceita atestado local vencido (para renovar em `SomenteRenovacao`),
+    /// mas bloqueia imediatamente se o próprio dispositivo já consta revogado no log local.
+    pub(crate) fn validar_para_conexao(
+        &self,
+        par_exigido: Option<[u8; 32]>,
+    ) -> Result<(IdentidadeTransporte, ConfiancaMandatario), ErroCompanionFfi> {
+        self.validar_para_com_opcoes(par_exigido, true)
+    }
+
+    fn validar_para_com_opcoes(
+        &self,
+        par_exigido: Option<[u8; 32]>,
+        permitir_vencido: bool,
+    ) -> Result<(IdentidadeTransporte, ConfiancaMandatario), ErroCompanionFfi> {
         let chave_privada = SigningKey::from_bytes(&self.ed25519);
-        if self.atestado.device_pub != chave_privada.verifying_key().to_bytes()
+        let proprio_pub = chave_privada.verifying_key().to_bytes();
+        if self.atestado.device_pub != proprio_pub
             || self.atestado.papel != PapelDispositivo::Companion
         {
             return Err(ErroCompanionFfi::EstadoInvalido);
         }
+        let estado_conf = reconstruir_estado(&self.identidade_rede.raiz_pub, &self.log_eventos)
+            .map_err(|_| ErroCompanionFfi::EstadoInvalido)?;
+        if estado_conf.revogados.contains(&proprio_pub) {
+            return Err(ErroCompanionFfi::DispositivoRevogado);
+        }
         let confianca = ConfiancaMandatario {
-            estado: reconstruir_estado(&self.identidade_rede.raiz_pub, &self.log_eventos)
-                .map_err(|_| ErroCompanionFfi::EstadoInvalido)?,
+            estado: estado_conf,
             rede: IdentidadeRede {
                 dono_id: self.identidade_rede.dono_id.clone(),
                 raiz_pub: self.identidade_rede.raiz_pub,
@@ -230,9 +291,15 @@ impl EstadoLocal {
             mandatario_pub: self.mandatario_pub,
             par_exigido,
         };
-        confianca
-            .validar_atestado(&self.atestado)
-            .map_err(|_| ErroCompanionFfi::EstadoInvalido)?;
+        match confianca.validar_atestado(&self.atestado) {
+            Ok(()) => {}
+            Err(ErroRede::DispositivoRevogado(_)) => {
+                return Err(ErroCompanionFfi::DispositivoRevogado);
+            }
+            Err(ErroRede::VigenciaInvalida(_))
+                if permitir_vencido && self.atestado.expira_em <= agora() => {}
+            Err(_) => return Err(ErroCompanionFfi::EstadoInvalido),
+        }
         Ok((
             IdentidadeTransporte {
                 chave_privada,
@@ -242,6 +309,216 @@ impl EstadoLocal {
             confianca,
         ))
     }
+
+    pub(crate) fn to_json(&self) -> Result<String, ErroCompanionFfi> {
+        serde_json::to_string(self).map_err(|_| ErroCompanionFfi::FalhaLocal)
+    }
+
+    pub(crate) fn versao_k_rede(&self) -> u32 {
+        self.k_rede.0
+    }
+
+    pub(crate) fn ultimo_seq_log(&self) -> i64 {
+        self.log_eventos.last().map(|e| e.seq).unwrap_or(0)
+    }
+
+    pub(crate) fn precisa_renovar_ou_vencido(&self) -> bool {
+        let now = agora();
+        self.atestado.expira_em <= now || precisa_renovar(&self.atestado, now)
+    }
+
+    /// Preenche `self.x25519` retroativamente a partir de `identidade_json` para celulares legados
+    /// já pareados na `rc.7` (onde `estado_pareado.bin` não persistia a chave X25519).
+    pub(crate) fn preencher_x25519_de_identidade(
+        &mut self,
+        identidade_json: &str,
+    ) -> Result<bool, ErroCompanionFfi> {
+        if self.x25519.is_some() {
+            return Ok(false);
+        }
+        let id = IdentidadeLocal::de_json(identidade_json)?;
+        let pub_id = SigningKey::from_bytes(&id.ed25519)
+            .verifying_key()
+            .to_bytes();
+        let pub_estado = SigningKey::from_bytes(&self.ed25519)
+            .verifying_key()
+            .to_bytes();
+        if pub_id != pub_estado {
+            return Err(ErroCompanionFfi::IdentidadeInvalida);
+        }
+        self.x25519 = Some(id.x25519);
+        Ok(true)
+    }
+
+    /// Monta `MensagemControleRede::CredenciaisSyncPedido` para sincronizar log, `K_rede` e
+    /// (quando vencido ou na janela de renovação) solicitar coassinatura do atestado.
+    pub(crate) fn montar_credenciais_sync_pedido(
+        &self,
+        forcar_renovacao: bool,
+    ) -> Result<MensagemControleRede, ErroCompanionFfi> {
+        let ultimo_seq_log = self.ultimo_seq_log();
+        let hash_cabeca = self.log_eventos.last().map(|e| e.hash);
+        let renovar_atestado = if forcar_renovacao || self.precisa_renovar_ou_vencido() {
+            let signing = SigningKey::from_bytes(&self.ed25519);
+            let cabeca = CabecaLog {
+                seq: ultimo_seq_log,
+                hash: hash_cabeca.unwrap_or([0u8; 32]),
+            };
+            Some(
+                criar_atestado_renovacao(
+                    self.identidade_rede.dono_id.clone(),
+                    PapelDispositivo::Companion,
+                    self.atestado.capacidades.clone(),
+                    cabeca,
+                    agora(),
+                    &signing,
+                )
+                .map_err(|_| ErroCompanionFfi::FalhaLocal)?,
+            )
+        } else {
+            None
+        };
+        Ok(MensagemControleRede::CredenciaisSyncPedido {
+            ultimo_seq_log,
+            hash_cabeca,
+            versao_k_rede: self.k_rede.0,
+            renovar_atestado,
+        })
+    }
+
+    /// Aplica os dados de `CredenciaisSyncResposta` sobre o estado local do Companion:
+    /// 1. Mescla `eventos_log` via `mesclar_cadeias(&raiz_pub, ...)`;
+    /// 2. Detecta auto-revogação → `Err(ErroCompanionFfi::DispositivoRevogado)`;
+    /// 3. Revalida `par_atestado` (quando informado, ex. pós-bootstrap) contra o novo estado;
+    /// 4. Valida e abre `envelope_k_rede` contra `hashes_envelopes_vigentes` + `chave_versao > self.k_rede.0`;
+    /// 5. Valida e aplica `atestado_renovado` quando presente.
+    ///
+    /// Retorna `Ok(true)` se o estado foi alterado e deve ser persistido pelo app.
+    pub(crate) fn aplicar_credenciais_sync(
+        &mut self,
+        eventos_log: &[EventoLogDispositivos],
+        envelope_k_rede: Option<&EnvelopeChave>,
+        atestado_renovado: Option<&AtestadoVigencia>,
+        par_atestado: Option<&AtestadoVigencia>,
+    ) -> Result<bool, ErroCompanionFfi> {
+        let proprio_pub = SigningKey::from_bytes(&self.ed25519)
+            .verifying_key()
+            .to_bytes();
+        let mut mudou = false;
+
+        let mut eventos_candidatos = self.log_eventos.clone();
+        if !eventos_log.is_empty() {
+            let cadeia_remota = if eventos_log[0].seq == 1 {
+                eventos_log.to_vec()
+            } else if let Some(ultimo_loc) = self.log_eventos.last()
+                && eventos_log[0].seq == ultimo_loc.seq + 1
+                && eventos_log[0].hash_anterior == ultimo_loc.hash
+            {
+                let mut c = self.log_eventos.clone();
+                c.extend(eventos_log.iter().cloned());
+                c
+            } else {
+                return Err(ErroCompanionFfi::EstadoInvalido);
+            };
+            match mesclar_cadeias(
+                &self.identidade_rede.raiz_pub,
+                &self.log_eventos,
+                &cadeia_remota,
+            )
+            .map_err(|_| ErroCompanionFfi::EstadoInvalido)?
+            {
+                ResultadoMescla::Convergiu { eventos, .. } => {
+                    if eventos != self.log_eventos {
+                        eventos_candidatos = eventos;
+                        mudou = true;
+                    }
+                }
+                ResultadoMescla::RebaseDisjunto {
+                    cadeia_vencedora, ..
+                } => {
+                    if cadeia_vencedora != self.log_eventos {
+                        eventos_candidatos = cadeia_vencedora;
+                        mudou = true;
+                    }
+                }
+                ResultadoMescla::Conflito { .. } => {
+                    return Err(ErroCompanionFfi::EstadoInvalido);
+                }
+            }
+        }
+
+        let estado_novo = reconstruir_estado(&self.identidade_rede.raiz_pub, &eventos_candidatos)
+            .map_err(|_| ErroCompanionFfi::EstadoInvalido)?;
+
+        if estado_novo.revogados.contains(&proprio_pub)
+            || estado_novo
+                .dispositivos
+                .get(&proprio_pub)
+                .is_some_and(|r| r.status == EstadoDispositivo::Revogado)
+        {
+            self.log_eventos = eventos_candidatos;
+            return Err(ErroCompanionFfi::DispositivoRevogado);
+        }
+
+        if let Some(at_par) = par_atestado {
+            verificar_atestado(
+                at_par,
+                &estado_novo,
+                &self.identidade_rede.dono_id,
+                &self.identidade_rede.raiz_pub,
+                agora(),
+            )
+            .map_err(|_| ErroCompanionFfi::ConexaoIndisponivel)?;
+        }
+
+        let mut nova_k_rede = self.k_rede;
+        if let Some(env) = envelope_k_rede {
+            if env.tipo_chave != TipoChave::Rede || env.escopo_id != "rede" {
+                return Err(ErroCompanionFfi::EstadoInvalido);
+            }
+            if !estado_novo.hashes_envelopes_vigentes.contains(&env.hash_blake3) {
+                return Err(ErroCompanionFfi::EstadoInvalido);
+            }
+            if env.chave_versao > self.k_rede.0 {
+                let x_priv = self.x25519.ok_or(ErroCompanionFfi::IdentidadeInvalida)?;
+                let x_pub = PublicKey::from(&StaticSecret::from(x_priv)).to_bytes();
+                if env.destinatario_pub != x_pub {
+                    return Err(ErroCompanionFfi::EstadoInvalido);
+                }
+                let chave = abrir_envelope_chave(&x_priv, env)
+                    .map_err(|_| ErroCompanionFfi::EstadoInvalido)?;
+                nova_k_rede = (env.chave_versao, *chave.as_bytes());
+                mudou = true;
+            }
+        }
+
+        let mut novo_atestado = self.atestado.clone();
+        if let Some(at_ren) = atestado_renovado
+            && at_ren.device_pub == proprio_pub
+            && at_ren.emitido_em >= self.atestado.emitido_em
+        {
+            verificar_atestado(
+                at_ren,
+                &estado_novo,
+                &self.identidade_rede.dono_id,
+                &self.identidade_rede.raiz_pub,
+                agora(),
+            )
+            .map_err(|_| ErroCompanionFfi::EstadoInvalido)?;
+            novo_atestado = at_ren.clone();
+            mudou = true;
+        }
+
+        self.log_eventos = eventos_candidatos;
+        self.k_rede = nova_k_rede;
+        self.atestado = novo_atestado;
+        Ok(mudou)
+    }
+}
+
+pub(crate) fn validar_identidade_json(json: &str) -> Result<(), ErroCompanionFfi> {
+    let _ = IdentidadeLocal::de_json(json)?;
+    Ok(())
 }
 
 pub(crate) fn gerar_identidade(nome: &str) -> Result<String, ErroCompanionFfi> {
@@ -431,6 +708,7 @@ fn preparar_estado(
     let estado = EstadoLocal {
         v: VERSAO_ESTADO,
         ed25519: id.ed25519,
+        x25519: Some(id.x25519),
         k_rede: (*versao_rede, *chave_rede.as_bytes()),
         identidade_rede: extra.identidade,
         log_eventos: extra.log_eventos,

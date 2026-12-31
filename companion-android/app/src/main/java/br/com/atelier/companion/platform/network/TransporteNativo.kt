@@ -8,6 +8,8 @@ enum class CodigoErroTransporte {
     ENDERECO_INVALIDO,
     IDENTIDADE_INVALIDA,
     ESTADO_INVALIDO,
+    DISPOSITIVO_REVOGADO,
+    AUTENTICACAO_RECUSADA,
     PAREAMENTO_RECUSADO,
     CONEXAO_INDISPONIVEL,
     DESCONECTADO,
@@ -23,6 +25,9 @@ enum class CodigoErroTransporte {
     UPLOAD_INVALIDO,
     UPLOAD_RECUSADO,
 }
+
+internal fun CodigoErroTransporte.exigeNovoPareamento(): Boolean =
+    this == CodigoErroTransporte.DISPOSITIVO_REVOGADO
 
 /**
  * Erro do transporte nativo; [message] já vem em português, pronta para a tela. Em
@@ -82,6 +87,11 @@ interface TransporteNativo {
     @Throws(ErroTransporte::class) fun decodificarQr(texto: String): QrNativo
 
     @Throws(ErroTransporte::class) fun gerarIdentidadeJson(nomeDispositivo: String): String
+
+    @Throws(ErroTransporte::class) fun informarIdentidadeJson(identidadeJson: String)
+
+    /** Retira o estado atualizado pela recuperação ou renovação de credenciais da Rede Pessoal. */
+    fun tomarEstadoAtualizadoJson(): String?
 
     @Throws(ErroTransporte::class)
     fun parearComQr(identidadeJson: String, qrTexto: String, nomeDispositivo: String): EstadoPareado

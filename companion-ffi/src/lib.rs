@@ -11,15 +11,18 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use atelier_rede_protocolo::rede::CanalTransporte;
+use atelier_rede_protocolo::rede::{CanalTransporte, ErroRede};
 use atelier_rede_protocolo::rede::tela::QuadroTela;
-use atelier_rede_protocolo::rede::transporte::{OpcoesTransporte, conectar_canal_rede};
+use atelier_rede_protocolo::rede::transporte::{
+    ConexaoAutenticada, MensagemControleRede, OpcoesTransporte, QuadroTransporte,
+    conectar_canal_rede,
+};
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
-use canal_urgente::CanalUrgente;
+use canal_urgente::{CanalUrgente, ContextoCredenciaisVivo};
 use parear::{EstadoLocal, IngressoEmEspera};
 pub use parear::decodificar_qr_v1;
 use tela::CanalTela;
@@ -161,6 +164,10 @@ pub enum ErroCompanionFfi {
     /// servidor antes do primeiro `": "` e a mensagem legível depois.
     #[error("{0}")]
     UploadRecusado(String),
+    #[error("Este dispositivo foi revogado da Rede Pessoal. Pareie novamente para reconectar.")]
+    DispositivoRevogado,
+    #[error("O desktop recusou a autenticação com as chaves atuais deste dispositivo.")]
+    AutenticacaoRecusada,
 }
 
 struct ConexaoAtiva {
@@ -210,6 +217,8 @@ pub struct SessaoTransporteFfi {
     estado: Mutex<EstadoSessao>,
     tela: Mutex<EstadoTela>,
     ingressos: Mutex<HashMap<String, IngressoRegistrado>>,
+    identidade_json_cache: Mutex<Option<Zeroizing<String>>>,
+    estado_atualizado_json: Arc<Mutex<Option<String>>>,
     runtime: Runtime,
     discagem: tokio::sync::Mutex<()>,
     discagem_tela: tokio::sync::Mutex<()>,
@@ -228,10 +237,36 @@ impl SessaoTransporteFfi {
             estado: Mutex::default(),
             tela: Mutex::default(),
             ingressos: Mutex::default(),
+            identidade_json_cache: Mutex::default(),
+            estado_atualizado_json: Arc::new(Mutex::default()),
             runtime,
             discagem: tokio::sync::Mutex::default(),
             discagem_tela: tokio::sync::Mutex::default(),
         }))
+    }
+
+    /// Informa a identidade local do Companion para permitir preenchimento retroativo da chave
+    /// X25519 em estados legados (`estado_pareado.bin` sem `x25519`) durante recuperação de `K_rede`.
+    pub fn informar_identidade_json(
+        &self,
+        identidade_json: String,
+    ) -> Result<(), ErroCompanionFfi> {
+        let identidade_json = Zeroizing::new(identidade_json);
+        parear::validar_identidade_json(&identidade_json)?;
+        *self
+            .identidade_json_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(identidade_json);
+        Ok(())
+    }
+
+    /// Retira e devolve o novo `estado_json` atualizado pela recuperação de `K_rede`/log/atestado
+    /// (ou push ao vivo durante revogação de terceiro), se houve atualização pendente para persistir.
+    pub fn tomar_estado_atualizado_json(&self) -> Option<String> {
+        self.estado_atualizado_json
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
     }
 
     pub fn gerar_identidade_json(
@@ -287,7 +322,7 @@ impl SessaoTransporteFfi {
     ) -> Result<InfoConexaoFfi, ErroCompanionFfi> {
         let estado_json = Zeroizing::new(estado_json);
         let estado_local = EstadoLocal::de_json(&estado_json)?;
-        let (_, confianca) = estado_local.validar_para(None)?;
+        let (_, confianca) = estado_local.validar_para_conexao(None)?;
         let exigido = match par_device_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(id) => Some(confianca.pub_do_par(id).ok_or(ErroCompanionFfi::EstadoInvalido)?),
             None => None,
@@ -697,18 +732,29 @@ impl SessaoTransporteFfi {
 
     fn conectar_interno(
         &self,
-        estado_local: &EstadoLocal,
+        estado_inicial: &EstadoLocal,
         par_exigido: Option<[u8; 32]>,
         enderecos: Vec<String>,
     ) -> Result<InfoConexaoFfi, ErroCompanionFfi> {
         let enderecos = enderecos::ordenar(&enderecos)?;
-        let (identidade, confianca) = estado_local.validar_para(par_exigido)?;
-        let companion = confianca
-            .companion(&identidade.device_pub())
-            .map_err(|_| ErroCompanionFfi::EstadoInvalido)?;
+        let mut estado_local = estado_inicial.clone();
+        let mut estado_mudou = false;
+        if estado_local.x25519.is_none()
+            && let Some(id_json) = self
+                .identidade_json_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(|z| z.as_str().to_owned())
+            && estado_local.preencher_x25519_de_identidade(&id_json)?
+        {
+            estado_mudou = true;
+        }
+        let (identidade, confianca) = estado_local.validar_para_conexao(par_exigido)?;
         let geracao = self.invalidar_conexao();
         self.runtime.block_on(async {
             let _discagem = self.discagem.lock().await;
+            let mut alguma_recusa_auth = false;
             for endereco in enderecos {
                 for addr in endereco.resolver().await {
                     if self.estado().geracao != geracao {
@@ -725,37 +771,225 @@ impl SessaoTransporteFfi {
                         ),
                     )
                     .await;
-                    if let Ok(Ok(conexao)) = tentativa
-                        && !conexao.somente_renovacao
-                    {
-                        // Quem efetivamente atendeu (o validador já garantiu que é um `Par` ativo).
-                        let par = confianca
-                            .par(&conexao.par_pub)
-                            .map_err(|_| ErroCompanionFfi::EstadoInvalido)?;
-                        let (par_nome, par_device_id) = (par.nome.clone(), par.device_id.clone());
-                        let mut estado = self.estado();
-                        if estado.geracao != geracao {
-                            return Err(ErroCompanionFfi::Desconectado);
+                    let mut conexao = match tentativa {
+                        Ok(Ok(c)) => c,
+                        Ok(Err(ErroRede::AutenticacaoRecusada(_))) => {
+                            alguma_recusa_auth = true;
+                            continue;
                         }
-                        let (canal, tarefa) = CanalUrgente::abrir(conexao);
-                        estado.conexao = Some(ConexaoAtiva {
-                            canal,
-                            tarefa,
-                            par_device_id: par_device_id.clone(),
-                        });
-                        return Ok(InfoConexaoFfi {
-                            endereco: addr.to_string(),
-                            rota: enderecos::rota(addr.ip()),
-                            device_id: companion.device_id.clone(),
-                            mandatario_nome: par_nome,
-                            mandatario_device_id: par_device_id,
-                            vigencia_ate: identidade.atestado.expira_em,
-                        });
+                        Ok(Err(ErroRede::DispositivoRevogado(_))) => {
+                            // O validador do cliente rejeitou o PC servidor (não este celular):
+                            // segue tentando os outros endereços/PCs da Rede Pessoal.
+                            continue;
+                        }
+                        _ => continue,
+                    };
+
+                    let mut quadros_pre_recebidos: Vec<String> = Vec::new();
+                    let mut k_rede_avancou = false;
+                    let estava_somente_renovacao = conexao.somente_renovacao;
+
+                    // Executa Camada 0 (`CredenciaisSyncPedido -> CredenciaisSyncResposta`) no início
+                    // de toda sessão Urgente para recuperar `K_rede`/log/atestado mesmo quando o
+                    // atestado do servidor ainda não girou `cabeca_log.seq`.
+                    {
+                        let k_antes = estado_local.versao_k_rede();
+                        let pedido = estado_local
+                            .montar_credenciais_sync_pedido(estava_somente_renovacao)?;
+                        let resp = Self::executar_roundtrip_credenciais(
+                            &mut conexao,
+                            &pedido,
+                            &mut quadros_pre_recebidos,
+                        )
+                        .await;
+                        match resp {
+                            Ok(MensagemControleRede::CredenciaisSyncResposta {
+                                eventos_log,
+                                envelope_k_rede,
+                                atestado_renovado,
+                                ..
+                            }) => {
+                                let par_at_check = if conexao.bootstrap_catalogo {
+                                    Some(&conexao.par_atestado)
+                                } else {
+                                    None
+                                };
+                                match estado_local.aplicar_credenciais_sync(
+                                    &eventos_log,
+                                    envelope_k_rede.as_ref(),
+                                    atestado_renovado.as_ref(),
+                                    par_at_check,
+                                ) {
+                                    Ok(mudou) => {
+                                        if mudou {
+                                            estado_mudou = true;
+                                        }
+                                        if estado_local.versao_k_rede() > k_antes {
+                                            k_rede_avancou = true;
+                                        }
+                                    }
+                                    Err(ErroCompanionFfi::DispositivoRevogado) => {
+                                        if let Ok(novo_json) = estado_local.to_json() {
+                                            *self
+                                                .estado_atualizado_json
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner()) = Some(novo_json);
+                                        }
+                                        return Err(ErroCompanionFfi::DispositivoRevogado);
+                                    }
+                                    Err(_) => {
+                                        if estava_somente_renovacao || conexao.bootstrap_catalogo {
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(_) | Err(_) => {
+                                if estava_somente_renovacao || conexao.bootstrap_catalogo {
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+
+                    if estado_mudou
+                        && let Ok(novo_json) = estado_local.to_json()
+                    {
+                        *self
+                            .estado_atualizado_json
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = Some(novo_json);
+                    }
+
+                    // Se estava em `somente_renovacao` ou recebeu nova `K_rede`, reabre
+                    // imediatamente uma conexão normal no mesmo endereço já com atestado + K_rede novos!
+                    let (conexao_final, identidade_final, confianca_final, quadros_finais) =
+                        if estava_somente_renovacao || k_rede_avancou {
+                            drop(conexao);
+                            let (id_novo, conf_novo) = estado_local.validar_para(par_exigido)?;
+                            let recon = tokio::time::timeout(
+                                Duration::from_secs(8),
+                                conectar_canal_rede(
+                                    addr,
+                                    CanalTransporte::Urgente,
+                                    &id_novo,
+                                    &conf_novo,
+                                    OpcoesTransporte::default(),
+                                ),
+                            )
+                            .await;
+                            match recon {
+                                Ok(Ok(c_nova))
+                                    if !c_nova.somente_renovacao && !c_nova.bootstrap_catalogo =>
+                                {
+                                    (c_nova, id_novo, conf_novo, Vec::new())
+                                }
+                                Ok(Err(ErroRede::AutenticacaoRecusada(_))) => {
+                                    alguma_recusa_auth = true;
+                                    continue;
+                                }
+                                Ok(Err(ErroRede::DispositivoRevogado(_))) => {
+                                    // O validador do cliente rejeitou o PC servidor (não este celular):
+                                    // segue tentando os outros endereços/PCs da Rede Pessoal.
+                                    continue;
+                                }
+                                _ => continue,
+                            }
+                        } else {
+                            let (id_pos, conf_pos) = estado_local.validar_para(par_exigido)?;
+                            (conexao, id_pos, conf_pos, quadros_pre_recebidos)
+                        };
+
+                    let companion = confianca_final
+                        .companion(&identidade_final.device_pub())
+                        .map_err(|_| ErroCompanionFfi::EstadoInvalido)?;
+                    let par = confianca_final
+                        .par(&conexao_final.par_pub)
+                        .map_err(|_| ErroCompanionFfi::EstadoInvalido)?;
+                    let (par_nome, par_device_id) = (par.nome.clone(), par.device_id.clone());
+                    let mut estado = self.estado();
+                    if estado.geracao != geracao {
+                        return Err(ErroCompanionFfi::Desconectado);
+                    }
+                    let ctx_cred = Arc::new(ContextoCredenciaisVivo {
+                        estado_local: Mutex::new(estado_local.clone()),
+                        estado_atualizado_json: Arc::clone(&self.estado_atualizado_json),
+                    });
+                    let (canal, tarefa) = CanalUrgente::abrir_com_credenciais(
+                        conexao_final,
+                        Some(ctx_cred),
+                        quadros_finais,
+                    );
+                    estado.conexao = Some(ConexaoAtiva {
+                        canal,
+                        tarefa,
+                        par_device_id: par_device_id.clone(),
+                    });
+                    return Ok(InfoConexaoFfi {
+                        endereco: addr.to_string(),
+                        rota: enderecos::rota(addr.ip()),
+                        device_id: companion.device_id.clone(),
+                        mandatario_nome: par_nome,
+                        mandatario_device_id: par_device_id,
+                        vigencia_ate: identidade_final.atestado.expira_em,
+                    });
+                }
+            }
+            if alguma_recusa_auth {
+                Err(ErroCompanionFfi::AutenticacaoRecusada)
+            } else {
+                Err(ErroCompanionFfi::ConexaoIndisponivel)
+            }
+        })
+    }
+
+    async fn executar_roundtrip_credenciais<S>(
+        conexao: &mut ConexaoAutenticada<S>,
+        pedido: &MensagemControleRede,
+        quadros_pre_recebidos: &mut Vec<String>,
+    ) -> Result<MensagemControleRede, ErroCompanionFfi>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        let bytes = serde_json::to_vec(pedido).map_err(|_| ErroCompanionFfi::FalhaLocal)?;
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            conexao.enviar_quadro(&QuadroTransporte::Dados(bytes)),
+        )
+        .await
+        .map_err(|_| ErroCompanionFfi::PrazoEsgotado)?
+        .map_err(|_| ErroCompanionFfi::Desconectado)?;
+
+        let prazo = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let quadro = tokio::time::timeout_at(prazo, conexao.receber_quadro())
+                .await
+                .map_err(|_| ErroCompanionFfi::PrazoEsgotado)?
+                .map_err(|_| ErroCompanionFfi::Desconectado)?;
+            match quadro {
+                QuadroTransporte::Ping(seq) => {
+                    let _ = conexao.enviar_quadro(&QuadroTransporte::Pong(seq)).await;
+                }
+                QuadroTransporte::Pong(_) => {}
+                QuadroTransporte::Dados(dados) => {
+                    let Ok(texto) = String::from_utf8(dados) else {
+                        continue;
+                    };
+                    if let Ok(msg) = serde_json::from_str::<MensagemControleRede>(&texto) {
+                        match msg {
+                            MensagemControleRede::CredenciaisSyncResposta { .. } => return Ok(msg),
+                            MensagemControleRede::ErroControle { .. } => {
+                                return Err(ErroCompanionFfi::ConexaoIndisponivel);
+                            }
+                            _ => {}
+                        }
+                    }
+                    if quadros_pre_recebidos.len() < 32 {
+                        quadros_pre_recebidos.push(texto);
                     }
                 }
             }
-            Err(ErroCompanionFfi::ConexaoIndisponivel)
-        })
+        }
     }
 
     fn estado(&self) -> MutexGuard<'_, EstadoSessao> {

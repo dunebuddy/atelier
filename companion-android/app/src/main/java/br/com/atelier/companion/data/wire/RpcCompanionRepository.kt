@@ -43,6 +43,7 @@ import br.com.atelier.companion.model.referencia
 import br.com.atelier.companion.model.validarQuantidadeAnexos
 import br.com.atelier.companion.model.validarTamanhoAnexo
 import br.com.atelier.companion.platform.network.BackoffReconexao
+import br.com.atelier.companion.platform.network.CodigoErroTransporte
 import br.com.atelier.companion.platform.network.ErroTransporte
 import br.com.atelier.companion.platform.network.ParEstado
 import br.com.atelier.companion.platform.network.PonteTransporte
@@ -108,6 +109,7 @@ class RpcCompanionRepository(
     private val gerarUuid: () -> String = { UUID.randomUUID().toString() },
     private val agora: () -> Long = { System.currentTimeMillis() / 1000 },
     private val backoffReconexao: BackoffReconexao = BackoffReconexao(baseMs = 1_000L, tetoMs = 15_000L),
+    private val backoffAutenticacaoRecusada: BackoffReconexao = BackoffReconexao(baseMs = 15_000L, tetoMs = 120_000L),
     private val relogioMs: () -> Long = { System.currentTimeMillis() },
     private val filaTexto: FilaTextoPendente = FilaTextoPendente(),
     private val prazoPrimeiraFotoMs: Long = 8_000L,
@@ -344,7 +346,9 @@ class RpcCompanionRepository(
                     if (!vivo && !ponte.conectado.value) {
                         val estavaPronta = helloConfirmado.value
                         if (estavaPronta || helloPendente != null) invalidarSessao("transporte_caiu")
-                        if (estavaPronta && supervisaoAtiva && !desconectadoManualmente && !emTrocaDePc) {
+                        if (ponte.precisaReparear) {
+                            conexao.value = null
+                        } else if (estavaPronta && supervisaoAtiva && !desconectadoManualmente && !emTrocaDePc) {
                             agendarReconexaoAutomatica(rotaPreferida(), imediata = false)
                         }
                     }
@@ -373,6 +377,10 @@ class RpcCompanionRepository(
 
     private fun agendarReconexaoAutomatica(rota: RotaRede, imediata: Boolean) {
         if (desconectadoManualmente) return
+        if (ponte.precisaReparear) {
+            conexao.value = null
+            return
+        }
         if (imediata) {
             jobReconexao?.cancel()
         } else if (jobReconexao?.isActive == true) {
@@ -381,22 +389,32 @@ class RpcCompanionRepository(
         jobReconexao =
             escopoRepo.launch {
                 backoffReconexao.reiniciar()
+                backoffAutenticacaoRecusada.reiniciar()
                 conexao.update { it?.copy(reconectando = true) }
                 if (!imediata) {
                     delay(backoffReconexao.proximo())
                 }
-                while (isActive && !desconectadoManualmente) {
+                while (isActive && !desconectadoManualmente && !ponte.precisaReparear) {
                     val ok =
                         seguroBool("reconexao_automatica") {
                             conectar(rota, manterReconectandoSeFalhar = true)
                         }
                     if (ok) {
                         backoffReconexao.reiniciar()
+                        backoffAutenticacaoRecusada.reiniciar()
                         return@launch
                     }
+                    if (ponte.precisaReparear) break
                     conexao.update { it?.copy(reconectando = true) }
-                    delay(backoffReconexao.proximo())
+                    val esperaMs =
+                        if (ponte.ultimoCodigoErro == CodigoErroTransporte.AUTENTICACAO_RECUSADA) {
+                            backoffAutenticacaoRecusada.proximo()
+                        } else {
+                            backoffReconexao.proximo()
+                        }
+                    delay(esperaMs)
                 }
+                if (ponte.precisaReparear) conexao.value = null
             }
     }
 
@@ -458,7 +476,11 @@ class RpcCompanionRepository(
             }
             fecharCanal("conexao_falhou")
             registrarLogCompanion("conectar", "estado=falha epoca=${epocaConexao.get()}", falha = true)
-            if (!manterReconectandoSeFalhar) conexao.update { it?.copy(reconectando = false) }
+            if (ponte.precisaReparear) {
+                conexao.value = null
+            } else if (!manterReconectandoSeFalhar) {
+                conexao.update { it?.copy(reconectando = false) }
+            }
             false
         }
 

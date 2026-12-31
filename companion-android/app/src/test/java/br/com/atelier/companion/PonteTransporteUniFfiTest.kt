@@ -63,6 +63,38 @@ class PonteTransporteUniFfiTest {
     }
 
     @Test
+    fun `informa identidade antes da primeira discagem e guarda estado recuperado`() = runBlocking {
+        val p = ponte()
+        val identidade = p.gerarOuCarregarIdentidade()
+        val recuperado = """{"estado":"credenciais recuperadas"}"""
+        nativo.aoConectar = {
+            assertEquals(listOf(identidade), nativo.identidadesInformadas)
+            nativo.estadoAtualizado.set(recuperado)
+        }
+        p.parearComQr("""{"v":1}""")
+        assertEquals(recuperado, cofre.lerEstado())
+        p.desconectar()
+        assertTrue(p.reconectar(RotaRede.LAN))
+        assertEquals(recuperado, nativo.chamadasConectar.last())
+        assertEquals(listOf(identidade), nativo.identidadesInformadas)
+    }
+
+    @Test
+    fun `escuta guarda estado atualizado mesmo sem quadro para entregar`() = runBlocking {
+        val p = ponte()
+        p.parearComQr("""{"v":1}""")
+        val renovado = """{"estado":"credenciais renovadas"}"""
+        nativo.estadoAtualizado.set(renovado)
+        val escuta = launch { p.quadrosRecebidos().collect { fail("nenhum quadro deveria chegar") } }
+        try {
+            withTimeout(2_000) { while (cofre.lerEstado() != renovado) kotlinx.coroutines.delay(5) }
+            assertTrue(nativo.chamadasReceber.get() > 0)
+        } finally {
+            escuta.cancel()
+        }
+    }
+
+    @Test
     fun `pareamento recusado lanca erro claro e nao grava estado`() = runBlocking {
         nativo.erroParear =
             ErroTransporte(CodigoErroTransporte.PAREAMENTO_RECUSADO, "O PC recusou o pareamento.")

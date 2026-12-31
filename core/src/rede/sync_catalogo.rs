@@ -87,16 +87,19 @@ pub struct ResultadoConciliacaoWorkspaces {
     pub conflitos_detectados: Vec<ConflitoWorkspaceRegistro>,
 }
 
-/// Escolhe a versão de `K_catalogo` usada para cifrar `CatalogoSyncResposta` (carência na rotação):
+/// Escolhe a versão de `K_catalogo` usada para cifrar `CatalogoSyncResposta` com suporte
+/// a recuperação de pares offline por múltiplas rotações e proteção anti-downgrade:
 ///
-/// - Se `versao_remota` estiver entre as últimas **2 versões** de `K_catalogo` presentes no `anel`
-///   (vigente ou imediatamente anterior em carência), utiliza `versao_remota` para que um par que
-///   estava offline durante uma revogação consiga decifrar a resposta e abrir os envelopes X25519
-///   da nova versão;
-/// - Caso contrário, utiliza sempre a versão vigente atual de `K_catalogo`.
-pub fn escolher_chave_catalogo_envio(
+/// - Se `min_k_catalogo_confirmada > 0` e `versao_remota > 0 && versao_remota < min_k_catalogo_confirmada`,
+///   rejeita com `ErroRede::NaoAutorizado` (anti-downgrade);
+/// - Se `versao_remota` existir em `anel.k_catalogo` (e respeitar o piso confirmado), utiliza
+///   `versao_remota` para que um par offline consiga decifrar a resposta e abrir os envelopes
+///   X25519 da versão vigente;
+/// - Caso contrário, utiliza sempre a versão vigente mais recente de `K_catalogo`.
+pub fn escolher_chave_catalogo_envio_com_piso(
     anel: &AnelChavesRede,
     versao_remota: u32,
+    min_k_catalogo_confirmada: u32,
 ) -> ResRede<(u32, ChaveSimetrica)> {
     if anel.k_catalogo.is_empty() {
         return Err(ErroRede::Cripto(
@@ -104,20 +107,34 @@ pub fn escolher_chave_catalogo_envio(
         ));
     }
 
-    let em_carencia: Vec<(u32, [u8; 32])> = anel
-        .k_catalogo
-        .iter()
-        .rev()
-        .take(2)
-        .map(|(&v, &k)| (v, k))
-        .collect();
-
-    if let Some(&(v, k)) = em_carencia.iter().find(|(v, _)| *v == versao_remota) {
-        return Ok((v, ChaveSimetrica::de_bytes(k)));
+    if min_k_catalogo_confirmada > 0
+        && versao_remota > 0
+        && versao_remota < min_k_catalogo_confirmada
+    {
+        return Err(ErroRede::NaoAutorizado(format!(
+            "downgrade de K_catalogo recusado: solicitada v{versao_remota}, piso confirmado é v{min_k_catalogo_confirmada}"
+        )));
     }
 
-    let (v_vig, k_vig) = em_carencia[0];
+    if let Some(&k) = anel.k_catalogo.get(&versao_remota) {
+        return Ok((versao_remota, ChaveSimetrica::de_bytes(k)));
+    }
+
+    let (&v_vig, &k_vig) = anel
+        .k_catalogo
+        .iter()
+        .next_back()
+        .ok_or_else(|| ErroRede::Cripto("K_catalogo ausente no anel de chaves local".into()))?;
     Ok((v_vig, ChaveSimetrica::de_bytes(k_vig)))
+}
+
+/// Variante sem piso confirmado (`min_k_catalogo_confirmada = 0`) de
+/// [`escolher_chave_catalogo_envio_com_piso`].
+pub fn escolher_chave_catalogo_envio(
+    anel: &AnelChavesRede,
+    versao_remota: u32,
+) -> ResRede<(u32, ChaveSimetrica)> {
+    escolher_chave_catalogo_envio_com_piso(anel, versao_remota, 0)
 }
 
 /// Monta um [`PayloadCatalogoSync`] filtrado para um destinatário específico, devolvendo também
@@ -175,13 +192,21 @@ pub fn montar_payload_catalogo_sync(
         .map(|r| r.atestado)
         .collect();
 
-    // Multi-PC: um `Par` também recebe os envelopes `K_workspace` selados para cada Companion
-    // ativo (só o Companion consegue abri-los). Sem isso, as liberações feitas por OUTRO PC admin
-    // nunca chegariam aos demais, e o Companion conectado neles não veria as bancadas.
+    // Multi-PC: um `Par` também recebe os envelopes vigentes selados para os demais dispositivos
+    // ativos (cifrados para a X25519 de cada destinatário — só o destinatário consegue abri-los),
+    // permitindo que qualquer `Par` resgate pares/companions offline caso o fundador esteja desligado
+    // e que liberações de workspaces para Companions propaguem entre todos os PCs.
     let mut alvos_envelopes: Vec<[u8; 32]> = vec![*destino_x25519_pub];
-    if papel_destinatario == PapelDispositivo::Par {
+    let destino_eh_par_ativo = papel_destinatario == PapelDispositivo::Par
+        && estado_atual.dispositivos.values().any(|r| {
+            r.x25519_pub == *destino_x25519_pub
+                && r.papel == PapelDispositivo::Par
+                && r.status == EstadoDispositivo::Ativo
+                && !estado_atual.revogados.contains(&r.device_pub)
+        });
+    if destino_eh_par_ativo {
         for reg in estado_atual.dispositivos.values() {
-            if reg.papel == PapelDispositivo::Companion
+            if reg.status == EstadoDispositivo::Ativo
                 && !estado_atual.revogados.contains(&reg.device_pub)
                 && reg.x25519_pub != *destino_x25519_pub
                 && !alvos_envelopes.contains(&reg.x25519_pub)
@@ -192,13 +217,7 @@ pub fn montar_payload_catalogo_sync(
     }
     let mut envelopes_brutos: Vec<EnvelopeChave> = Vec::new();
     for alvo in &alvos_envelopes {
-        let proprio = alvo == destino_x25519_pub;
-        envelopes_brutos.extend(
-            catalogo
-                .listar_envelopes_para_destinatario(alvo)?
-                .into_iter()
-                .filter(|env| proprio || env.tipo_chave == TipoChave::Workspace),
-        );
+        envelopes_brutos.extend(catalogo.listar_envelopes_para_destinatario(alvo)?);
     }
     let envelopes: Vec<EnvelopeChave> = envelopes_brutos
         .into_iter()
@@ -276,6 +295,124 @@ pub fn montar_payload_catalogo_sync(
     };
 
     Ok((payload, seq_max_log))
+}
+
+/// Valida em memória (sem gravar nada no catálogo nem no chaveiro) se o log de dispositivos e os
+/// atestados trazidos por um [`PayloadCatalogoSync`] revalidam `par_atestado` de `par_pub` numa
+/// sessão `bootstrap_catalogo`, antes de aplicar preferências, workspaces, endereços ou envelopes.
+pub fn validar_bootstrap_atestado_em_payload(
+    catalogo: &CatalogoDono,
+    payload: &PayloadCatalogoSync,
+    par_pub: &[u8; 32],
+    par_atestado: &AtestadoVigencia,
+    agora_unix: i64,
+) -> ResRede<()> {
+    let identidade = catalogo.obter_identidade()?.ok_or_else(|| {
+        ErroRede::NaoAutorizado("identidade ausente na revalidação pós-bootstrap".into())
+    })?;
+    if payload.dono_id != identidade.dono_id {
+        return Err(ErroRede::ConflitoLog(format!(
+            "dono_id imutável divergente no catálogo sync: esperado '{}', recebido '{}'",
+            identidade.dono_id, payload.dono_id
+        )));
+    }
+    if payload.raiz_pub != identidade.raiz_pub {
+        return Err(ErroRede::ConflitoLog(
+            "raiz_pub imutável divergente no catálogo sync".into(),
+        ));
+    }
+    if payload.r_pub != identidade.r_pub {
+        return Err(ErroRede::ConflitoLog(
+            "r_pub imutável divergente no catálogo sync".into(),
+        ));
+    }
+    if par_atestado.device_pub != *par_pub || par_atestado.dono_id != identidade.dono_id {
+        return Err(ErroRede::DonoDivergente(
+            "atestado do par diverge na revalidação pós-bootstrap".into(),
+        ));
+    }
+    if catalogo.esta_suspenso(par_pub)? {
+        return Err(ErroRede::DispositivoRevogado(
+            "par suspenso detectado na revalidação pós-bootstrap".into(),
+        ));
+    }
+
+    let estado_candidato = if !payload.eventos_log.is_empty() {
+        let eventos_locais = catalogo.listar_log_dispositivos()?;
+        let cadeia_remota = reconstruir_cadeia_remota(&eventos_locais, &payload.eventos_log)?;
+        match mesclar_cadeias(&identidade.raiz_pub, &eventos_locais, &cadeia_remota)? {
+            ResultadoMescla::Convergiu { estado, .. } => estado,
+            ResultadoMescla::RebaseDisjunto {
+                cadeia_vencedora, ..
+            } => reconstruir_estado(&identidade.raiz_pub, &cadeia_vencedora)?,
+            ResultadoMescla::Conflito { motivo, .. } => {
+                return Err(ErroRede::ConflitoLog(motivo));
+            }
+        }
+    } else {
+        catalogo.reconstruir_estado_atual()?
+    };
+
+    if estado_candidato.revogados.contains(par_pub)
+        || estado_candidato
+            .dispositivos
+            .get(par_pub)
+            .is_none_or(|r| r.status != EstadoDispositivo::Ativo)
+    {
+        return Err(ErroRede::DispositivoRevogado(
+            "par revogado ou inativo detectado na revalidação pós-bootstrap".into(),
+        ));
+    }
+
+    let persistidos = catalogo.listar_atestados()?;
+    let mut atestados_ativos: HashMap<[u8; 32], AtestadoVigencia> = persistidos
+        .iter()
+        .filter(|r| r.anulado_em.is_none())
+        .map(|r| (r.device_pub, r.atestado.clone()))
+        .collect();
+    let mut salvos_nao_anulados = atestados_ativos.clone();
+
+    let mut pendentes: Vec<usize> = (0..payload.atestados.len()).collect();
+    loop {
+        let mut progresso = false;
+        let mut proximos_pendentes = Vec::new();
+        for idx in pendentes {
+            let at = &payload.atestados[idx];
+            if at.dono_id != identidade.dono_id {
+                continue;
+            }
+            if let Some(salvo) = salvos_nao_anulados.get(&at.device_pub)
+                && (salvo == at || at.emitido_em < salvo.emitido_em)
+            {
+                continue;
+            }
+            if verificar_atestado_com_testemunhas(
+                at,
+                &estado_candidato,
+                &atestados_ativos,
+                agora_unix,
+            )
+            .is_ok()
+            {
+                atestados_ativos.insert(at.device_pub, at.clone());
+                salvos_nao_anulados.insert(at.device_pub, at.clone());
+                progresso = true;
+            } else {
+                proximos_pendentes.push(idx);
+            }
+        }
+        pendentes = proximos_pendentes;
+        if !progresso || pendentes.is_empty() {
+            break;
+        }
+    }
+
+    verificar_atestado_com_testemunhas(
+        par_atestado,
+        &estado_candidato,
+        &atestados_ativos,
+        agora_unix,
+    )
 }
 
 /// Pré-valida o log e os envelopes de um [`PayloadCatalogoSync`] **em memória** (sem mutar o
@@ -1598,16 +1735,46 @@ mod testes {
         assert_eq!(ver_escolhida, 1, "deve usar K_catalogo v1 em carência");
         assert_eq!(chave_envio.as_bytes(), &k_cat_v1);
 
-        // Se a versão remota for muito antiga (fora das últimas 2), cai para a vigente (v3).
-        let mut anel_3_versoes = anel_a.clone();
-        anel_3_versoes.k_catalogo.insert(3, [0x23; 32]);
+        // Versões históricas além das últimas 2 agora são aceitas para recuperar pares offline
+        // (desde que respeitem o piso anti-downgrade confirmado daquele par).
+        let mut anel_6_versoes = anel_a.clone();
+        anel_6_versoes.k_catalogo.insert(3, [0x23; 32]);
+        anel_6_versoes.k_catalogo.insert(4, [0x24; 32]);
+        anel_6_versoes.k_catalogo.insert(5, [0x25; 32]);
+        anel_6_versoes.k_catalogo.insert(6, [0x26; 32]);
         assert_eq!(
-            escolher_chave_catalogo_envio(&anel_3_versoes, 1).unwrap().0,
-            3
+            escolher_chave_catalogo_envio(&anel_6_versoes, 1).unwrap().0,
+            1
         );
         assert_eq!(
-            escolher_chave_catalogo_envio(&anel_3_versoes, 2).unwrap().0,
+            escolher_chave_catalogo_envio(&anel_6_versoes, 2).unwrap().0,
             2
+        );
+        // Versão inexistente no anel cai para a vigente (v6).
+        assert_eq!(
+            escolher_chave_catalogo_envio(&anel_6_versoes, 99).unwrap().0,
+            6
+        );
+        // Anti-downgrade: se o par já confirmou v4, recusar v1..v3 e aceitar v4..v6.
+        assert!(matches!(
+            escolher_chave_catalogo_envio_com_piso(&anel_6_versoes, 1, 4),
+            Err(ErroRede::NaoAutorizado(_))
+        ));
+        assert!(matches!(
+            escolher_chave_catalogo_envio_com_piso(&anel_6_versoes, 3, 4),
+            Err(ErroRede::NaoAutorizado(_))
+        ));
+        assert_eq!(
+            escolher_chave_catalogo_envio_com_piso(&anel_6_versoes, 4, 4)
+                .unwrap()
+                .0,
+            4
+        );
+        assert_eq!(
+            escolher_chave_catalogo_envio_com_piso(&anel_6_versoes, 6, 4)
+                .unwrap()
+                .0,
+            6
         );
 
         let (payload_a, seq_max) = montar_payload_catalogo_sync(

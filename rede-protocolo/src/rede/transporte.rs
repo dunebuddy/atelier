@@ -39,7 +39,8 @@ use tokio_rustls::{LazyConfigAcceptor, TlsConnector};
 use zeroize::Zeroizing;
 
 use super::cripto::ChaveSimetrica;
-use super::tipos::{AtestadoVigencia, CanalTransporte, ErroRede, ResRede};
+use super::log_dispositivos::EventoLogDispositivos;
+use super::tipos::{AtestadoVigencia, CanalTransporte, EnvelopeChave, ErroRede, ResRede};
 use super::{
     ALPN_INGRESSO_DIRETO, ALPN_PAREAMENTO, ALPN_REDE, HEARTBEAT_INTERVALO_SEGS, HEARTBEAT_TIMEOUT_SEGS, TIMEOUT_AUTH_SEGS,
 };
@@ -54,6 +55,49 @@ pub const LIMITE_FRAME_CONTROLE: usize = 64 * 1024;
 
 /// Limite máximo padrão para frames de dados no transporte (4 MiB).
 pub const LIMITE_FRAME_PADRAO: usize = 4 * 1024 * 1024;
+
+/// Máximo de versões históricas de `K_rede` aceitas no anel de transporte (servidor/receptor).
+pub const MAX_HISTORICO_K_REDE_TRANSPORTE: usize = 128;
+
+/// Máximo de versões de `K_rede` tentadas em fallback ordenado pelo cliente ao conectar.
+pub const MAX_FALLBACK_K_REDE_CLIENTE: usize = 16;
+
+/// Quadros de controle JSON trafegados sobre o canal `Urgente` após a autenticação mTLS
+/// (Camada 0 de credenciais + renovação de vigência + sincronização de log).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(tag = "tipo", rename_all = "snake_case")]
+pub enum MensagemControleRede {
+    RenovarPedido {
+        atestado: AtestadoVigencia,
+    },
+    RenovarResposta {
+        atestado: AtestadoVigencia,
+    },
+    SincronizarLog {
+        eventos: Vec<EventoLogDispositivos>,
+    },
+    ErroControle {
+        mensagem: String,
+    },
+    CredenciaisSyncPedido {
+        ultimo_seq_log: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hash_cabeca: Option<[u8; 32]>,
+        versao_k_rede: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        renovar_atestado: Option<AtestadoVigencia>,
+    },
+    CredenciaisSyncResposta {
+        #[serde(default)]
+        eventos_log: Vec<EventoLogDispositivos>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        envelope_k_rede: Option<EnvelopeChave>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        atestado_renovado: Option<AtestadoVigencia>,
+        #[serde(default)]
+        atestados_pares: Vec<AtestadoVigencia>,
+    },
+}
 
 const CONTEXTO_AUTH_CLIENTE: &[u8] = b"atelier-auth-cli-v2";
 const CONTEXTO_AUTH_SERVIDOR: &[u8] = b"atelier-auth-srv-v2";
@@ -635,8 +679,12 @@ pub enum ModoValidacaoPar {
     Completo,
     /// Modo restrito (§3.2 / B1): `companion` ou `librarian` ativo e não revogado/suspenso
     /// com atestado vencido conectando no canal `Urgente` a um `admin` ativo; o servidor aceita
-    /// exclusivamente `MensagemControleRede::RenovarPedido` nesta sessão.
+    /// exclusivamente quadros de renovação/credenciais nesta sessão.
     SomenteRenovacao,
+    /// Modo restrito de bootstrap de catálogo no canal `Urgente`: o catálogo local está atrás
+    /// do par (ex.: testemunha ou `Par` recém-delegado). Só quadros de credenciais/catálogo
+    /// são aceitos até revalidar o atestado do par contra o catálogo atualizado.
+    BootstrapCatalogo,
 }
 
 /// Validador plugável de confiança de pares (log assinado + revogações + suspensões + atestado de vigência).
@@ -653,6 +701,18 @@ pub trait ValidadorConexao: Send + Sync {
     ) -> ResRede<ModoValidacaoPar> {
         self.validar_par(device_pub, atestado)
             .map(|()| ModoValidacaoPar::Completo)
+    }
+
+    /// Valida um par informando também a versão de `K_rede` efetivamente negociada no handshake,
+    /// permitindo aplicar piso anti-downgrade por dispositivo.
+    fn validar_par_com_versao_rede(
+        &self,
+        device_pub: &[u8; 32],
+        atestado: &AtestadoVigencia,
+        canal: CanalTransporte,
+        _k_rede_versao: u32,
+    ) -> ResRede<ModoValidacaoPar> {
+        self.validar_par_no_canal(device_pub, atestado, canal)
     }
 }
 
@@ -804,10 +864,12 @@ pub struct ConexaoAutenticada<S> {
     pub par_atestado: AtestadoVigencia,
     pub tls_exporter: [u8; 32],
     pub limite_frame: usize,
-    /// Versão de `K_rede` efetivamente negociada (pode ser anterior durante carência pós-rotação).
+    /// Versão de `K_rede` efetivamente negociada (pode ser anterior durante recuperação/carência pós-rotação).
     pub k_rede_versao_negociada: u32,
     /// `true` quando a sessão está restrita exclusivamente a renovação de atestado vencido (`Urgente`).
     pub somente_renovacao: bool,
+    /// `true` quando a sessão está em bootstrap restrito de catálogo/credenciais (`Urgente`).
+    pub bootstrap_catalogo: bool,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> ConexaoAutenticada<S> {
@@ -1083,11 +1145,12 @@ async fn autenticar_servidor_rede_ate(
         return Err(e);
     }
 
-    // 5. Delegar validação de revogação/suspensão/vigência+testemunha ao ValidadorConexao.
-    let modo_validacao = match validador.validar_par_no_canal(
+    // 5. Delegar validação de revogação/suspensão/piso K_rede/vigência+testemunha ao ValidadorConexao.
+    let modo_validacao = match validador.validar_par_com_versao_rede(
         &payload_cli.device_pub,
         &payload_cli.atestado,
         payload_cli.canal,
+        versao_casada,
     ) {
         Ok(m) => m,
         Err(e) => {
@@ -1096,10 +1159,12 @@ async fn autenticar_servidor_rede_ate(
         }
     };
     let somente_renovacao = modo_validacao == ModoValidacaoPar::SomenteRenovacao;
-    if somente_renovacao && payload_cli.canal != CanalTransporte::Urgente {
+    let bootstrap_catalogo = modo_validacao == ModoValidacaoPar::BootstrapCatalogo;
+    if (somente_renovacao || bootstrap_catalogo) && payload_cli.canal != CanalTransporte::Urgente {
         drop(stream);
         return Err(ErroRede::VigenciaInvalida(
-            "modo somente_renovacao só é permitido no canal Urgente".into(),
+            "modo restrito (somente_renovacao/bootstrap_catalogo) só é permitido no canal Urgente"
+                .into(),
         ));
     }
 
@@ -1131,11 +1196,90 @@ async fn autenticar_servidor_rede_ate(
         limite_frame: opcoes.limite_frame,
         k_rede_versao_negociada: versao_casada,
         somente_renovacao,
+        bootstrap_catalogo,
     })
 }
 
-/// Abre uma conexão mTLS (`ALPN_REDE`) em um dos dois canais (`Urgente` ou `Carga`)
-/// e executa a prova mútua pós-TLS com o servidor usando a `K_rede` mais recente do anel local.
+enum ErroLeituraAuthServidor {
+    EofZeroBytes,
+    Outro(ErroRede),
+}
+
+async fn ler_auth_servidor<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<AuthServidor, ErroLeituraAuthServidor> {
+    let mut cabecalho = [0u8; 4];
+    let mut lidos = 0usize;
+    while lidos < 4 {
+        match reader.read(&mut cabecalho[lidos..]).await {
+            Ok(0) => {
+                if lidos == 0 {
+                    return Err(ErroLeituraAuthServidor::EofZeroBytes);
+                }
+                return Err(ErroLeituraAuthServidor::Outro(ErroRede::Transporte(
+                    "conexão encerrada no meio do cabeçalho de AuthServidor".into(),
+                )));
+            }
+            Ok(n) => lidos += n,
+            Err(e) if lidos == 0 && e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                return Err(ErroLeituraAuthServidor::EofZeroBytes);
+            }
+            Err(e) => {
+                return Err(ErroLeituraAuthServidor::Outro(ErroRede::Transporte(
+                    format!("falha ao ler cabeçalho de AuthServidor: {e}"),
+                )));
+            }
+        }
+    }
+    let len = u32::from_be_bytes(cabecalho) as usize;
+    if len > LIMITE_FRAME_CONTROLE {
+        return Err(ErroLeituraAuthServidor::Outro(ErroRede::FormatoInvalido(
+            format!(
+                "frame AuthServidor excede teto permitido ({len} > {LIMITE_FRAME_CONTROLE} bytes)"
+            ),
+        )));
+    }
+    let mut buf = vec![0u8; len];
+    if len > 0 {
+        reader.read_exact(&mut buf).await.map_err(|e| {
+            ErroLeituraAuthServidor::Outro(ErroRede::Transporte(format!(
+                "falha ao ler corpo de AuthServidor: {e}"
+            )))
+        })?;
+    }
+    serde_json::from_slice(&buf).map_err(|e| {
+        ErroLeituraAuthServidor::Outro(ErroRede::FormatoInvalido(format!(
+            "falha ao desserializar AuthServidor: {e}"
+        )))
+    })
+}
+
+/// Seleciona até `MAX_FALLBACK_K_REDE_CLIENTE` versões de `K_rede` em ordem estritamente
+/// decrescente de versão, garantindo incluir a versão mais antiga do anel caso haja mais versões.
+pub fn selecionar_chaves_fallback_cliente(
+    k_rede_vigentes: &[(u32, ChaveSimetrica)],
+) -> ResRede<Vec<(u32, &ChaveSimetrica)>> {
+    if k_rede_vigentes.is_empty() {
+        return Err(ErroRede::Cripto(
+            "nenhuma K_rede vigente na identidade de transporte".into(),
+        ));
+    }
+    let mut ordenadas: Vec<(u32, &ChaveSimetrica)> =
+        k_rede_vigentes.iter().map(|(v, k)| (*v, k)).collect();
+    ordenadas.sort_by(|a, b| b.0.cmp(&a.0));
+    ordenadas.dedup_by_key(|(v, _)| *v);
+    if ordenadas.len() > MAX_FALLBACK_K_REDE_CLIENTE {
+        let mais_antiga = *ordenadas.last().expect("não vazio");
+        ordenadas.truncate(MAX_FALLBACK_K_REDE_CLIENTE - 1);
+        ordenadas.push(mais_antiga);
+    }
+    Ok(ordenadas)
+}
+
+/// Abre uma conexão mTLS (`ALPN_REDE`) em um dos canais (`Urgente`, `Carga` ou `Tela`)
+/// e executa a prova mútua pós-TLS com o servidor tentando primeiro `k_rede_atual()` e, em caso
+/// de fechamento de 0 bytes pós-`AuthCliente`, fazendo fallback ordenado pelas versões anteriores
+/// de `identidade.k_rede_vigentes` (até `MAX_FALLBACK_K_REDE_CLIENTE`).
 pub async fn conectar_canal_rede(
     endereco: SocketAddr,
     canal: CanalTransporte,
@@ -1143,77 +1287,126 @@ pub async fn conectar_canal_rede(
     validador: &dyn ValidadorConexao,
     opcoes: OpcoesTransporte,
 ) -> ResRede<ConexaoAutenticada<ClientTlsStream<TcpStream>>> {
-    let (versao_local, k_rede_local) = identidade.k_rede_atual()?;
-
-    let tcp = tokio::time::timeout(opcoes.timeout_auth, TcpStream::connect(endereco))
-        .await
-        .map_err(|_| ErroRede::Timeout(format!("tempo esgotado ao conectar TCP em {endereco}")))?
-        .map_err(|e| ErroRede::Transporte(format!("falha ao conectar TCP em {endereco}: {e}")))?;
-
-    let nodelay = matches!(canal, CanalTransporte::Urgente | CanalTransporte::Tela);
-    tcp.set_nodelay(nodelay)
-        .map_err(|e| ErroRede::Io(format!("falha ao configurar TCP_NODELAY={nodelay}: {e}")))?;
-
+    let candidatas = selecionar_chaves_fallback_cliente(&identidade.k_rede_vigentes)?;
     let cfg = configurar_cliente_tls(ALPN_REDE, None)?;
     let connector = TlsConnector::from(cfg);
     let server_name = ServerName::IpAddress(endereco.ip().into());
+    let nodelay = matches!(canal, CanalTransporte::Urgente | CanalTransporte::Tela);
+    let msg_cli_base = identidade.device_pub();
 
-    let mut stream = tokio::time::timeout(opcoes.timeout_auth, connector.connect(server_name, tcp))
+    for &(versao_local, k_rede_local) in &candidatas {
+        let tcp = tokio::time::timeout(opcoes.timeout_auth, TcpStream::connect(endereco))
+            .await
+            .map_err(|_| {
+                ErroRede::Timeout(format!("tempo esgotado ao conectar TCP em {endereco}"))
+            })?
+            .map_err(|e| {
+                ErroRede::Transporte(format!("falha ao conectar TCP em {endereco}: {e}"))
+            })?;
+
+        tcp.set_nodelay(nodelay).map_err(|e| {
+            ErroRede::Io(format!("falha ao configurar TCP_NODELAY={nodelay}: {e}"))
+        })?;
+
+        let mut stream = tokio::time::timeout(
+            opcoes.timeout_auth,
+            connector.connect(server_name.clone(), tcp),
+        )
         .await
         .map_err(|_| ErroRede::Timeout("tempo esgotado no handshake TLS do cliente".into()))?
         .map_err(|e| ErroRede::Transporte(format!("falha no handshake TLS do cliente: {e}")))?;
 
-    let tls_exporter = extrair_exporter_cliente(stream.get_ref().1)?;
+        let tls_exporter = extrair_exporter_cliente(stream.get_ref().1)?;
 
-    // 1. Cliente prova posse de K_rede e envia payload cifrado (protegendo dono_id e device_pub).
-    let msg_cli = mensagem_auth_cliente(&tls_exporter, canal);
-    let payload_cli = PayloadAuthCliente {
-        device_pub: identidade.device_pub(),
-        assinatura_exporter: assinar_ed25519(&identidade.chave_privada, &msg_cli),
-        atestado: identidade.atestado.clone(),
-        canal,
-    };
-    let auth_cli = cifrar_auth_cliente(k_rede_local.as_bytes(), &tls_exporter, &payload_cli)?;
-    escrever_json(&mut stream, &auth_cli, LIMITE_FRAME_CONTROLE).await?;
+        // 1. Cliente prova posse de K_rede e envia payload cifrado (protegendo dono_id e device_pub).
+        let msg_cli = mensagem_auth_cliente(&tls_exporter, canal);
+        let payload_cli = PayloadAuthCliente {
+            device_pub: msg_cli_base,
+            assinatura_exporter: assinar_ed25519(&identidade.chave_privada, &msg_cli),
+            atestado: identidade.atestado.clone(),
+            canal,
+        };
+        let auth_cli = cifrar_auth_cliente(k_rede_local.as_bytes(), &tls_exporter, &payload_cli)?;
+        escrever_json(&mut stream, &auth_cli, LIMITE_FRAME_CONTROLE).await?;
 
-    // 2. Aguardar resposta autenticada do servidor.
-    let auth_srv: AuthServidor = tokio::time::timeout(
-        opcoes.timeout_auth,
-        ler_json(&mut stream, LIMITE_FRAME_CONTROLE),
-    )
-    .await
-    .map_err(|_| ErroRede::Timeout("tempo esgotado aguardando autenticação do servidor".into()))??;
+        // 2. Aguardar resposta autenticada do servidor; EOF de 0 bytes dispara fallback para a próxima K_rede.
+        let auth_srv = match tokio::time::timeout(
+            opcoes.timeout_auth,
+            ler_auth_servidor(&mut stream),
+        )
+        .await
+        {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(ErroLeituraAuthServidor::EofZeroBytes)) => {
+                drop(stream);
+                continue;
+            }
+            Ok(Err(ErroLeituraAuthServidor::Outro(e))) => return Err(e),
+            Err(_) => {
+                return Err(ErroRede::Timeout(
+                    "tempo esgotado aguardando autenticação do servidor".into(),
+                ));
+            }
+        };
 
-    // 3. Validar HMAC(K_rede, tls_exporter || "servidor"), assinatura Ed25519 e atestado.
-    let hmac_esperado = calcular_hmac_rede(k_rede_local.as_bytes(), &tls_exporter, b"servidor");
-    if !igual_tempo_constante(&auth_srv.hmac_rede, &hmac_esperado) {
-        return Err(ErroRede::NaoAutorizado(
-            "HMAC do servidor inválido na prova mútua".into(),
-        ));
+        // 3. Validar HMAC(K_rede, tls_exporter || "servidor"), assinatura Ed25519 e atestado.
+        let hmac_esperado = calcular_hmac_rede(k_rede_local.as_bytes(), &tls_exporter, b"servidor");
+        if !igual_tempo_constante(&auth_srv.hmac_rede, &hmac_esperado) {
+            return Err(ErroRede::NaoAutorizado(
+                "HMAC do servidor inválido na prova mútua".into(),
+            ));
+        }
+        if auth_srv.device_pub != auth_srv.atestado.device_pub {
+            return Err(ErroRede::NaoAutorizado(
+                "device_pub do servidor diverge do atestado apresentado".into(),
+            ));
+        }
+        let msg_srv = mensagem_auth_servidor(&tls_exporter);
+        verificar_ed25519(
+            &auth_srv.device_pub,
+            &msg_srv,
+            &auth_srv.assinatura_exporter,
+        )?;
+        let modo_cli = validador.validar_par_com_versao_rede(
+            &auth_srv.device_pub,
+            &auth_srv.atestado,
+            canal,
+            versao_local,
+        )?;
+        let bootstrap_catalogo = match modo_cli {
+            ModoValidacaoPar::Completo => false,
+            ModoValidacaoPar::BootstrapCatalogo => {
+                if canal != CanalTransporte::Urgente {
+                    return Err(ErroRede::VigenciaInvalida(
+                        "modo bootstrap_catalogo só é permitido no canal Urgente".into(),
+                    ));
+                }
+                true
+            }
+            ModoValidacaoPar::SomenteRenovacao => {
+                return Err(ErroRede::VigenciaInvalida(
+                    "atestado do servidor está expirado".into(),
+                ));
+            }
+        };
+
+        return Ok(ConexaoAutenticada {
+            stream,
+            canal,
+            par_pub: auth_srv.device_pub,
+            par_atestado: auth_srv.atestado,
+            tls_exporter,
+            limite_frame: opcoes.limite_frame,
+            k_rede_versao_negociada: versao_local,
+            somente_renovacao: auth_srv.somente_renovacao,
+            bootstrap_catalogo,
+        });
     }
-    if auth_srv.device_pub != auth_srv.atestado.device_pub {
-        return Err(ErroRede::NaoAutorizado(
-            "device_pub do servidor diverge do atestado apresentado".into(),
-        ));
-    }
-    let msg_srv = mensagem_auth_servidor(&tls_exporter);
-    verificar_ed25519(
-        &auth_srv.device_pub,
-        &msg_srv,
-        &auth_srv.assinatura_exporter,
-    )?;
-    validador.validar_par(&auth_srv.device_pub, &auth_srv.atestado)?;
 
-    Ok(ConexaoAutenticada {
-        stream,
-        canal,
-        par_pub: auth_srv.device_pub,
-        par_atestado: auth_srv.atestado,
-        tls_exporter,
-        limite_frame: opcoes.limite_frame,
-        k_rede_versao_negociada: versao_local,
-        somente_renovacao: auth_srv.somente_renovacao,
-    })
+    Err(ErroRede::AutenticacaoRecusada(format!(
+        "servidor em {endereco} recusou autenticação (0 bytes) para todas as {} versões de K_rede tentadas",
+        candidatas.len()
+    )))
 }
 
 /// Abre um túnel TLS 1.3 cru com `ALPN_PAREAMENTO` (e fingerprint opcional no modo QR).
@@ -2197,5 +2390,249 @@ mod testes {
             assert!(matches!(res, Err(ErroRede::Timeout(_))));
             srv.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn fallback_ordenado_k_rede_cliente_v4_para_v1_e_autenticacao_recusada_com_zero_bytes() {
+        let cert = gerar_certificado_anonimo().unwrap();
+        let cfg_srv = ConfigServidorTransporte::novo(&cert).unwrap();
+
+        let sk_srv = SigningKey::from_bytes(&[0x31u8; 32]);
+        let sk_cli = SigningKey::from_bytes(&[0x32u8; 32]);
+        let at_srv = AtestadoVigencia {
+            device_pub: sk_srv.verifying_key().to_bytes(),
+            dono_id: "dono-fb".into(),
+            papel: PapelDispositivo::Par,
+            capacidades: vec!["admin".into()],
+            emitido_em: 1_760_000_000,
+            expira_em: 1_775_000_000,
+            cabeca_log: CabecaLog { seq: 1, hash: [1; 32] },
+            assinaturas: vec![],
+        };
+        let at_cli = AtestadoVigencia {
+            device_pub: sk_cli.verifying_key().to_bytes(),
+            dono_id: "dono-fb".into(),
+            papel: PapelDispositivo::Par,
+            capacidades: vec!["admin".into()],
+            emitido_em: 1_760_000_000,
+            expira_em: 1_775_000_000,
+            cabeca_log: CabecaLog { seq: 4, hash: [4; 32] },
+            assinaturas: vec![],
+        };
+
+        let k1 = ChaveSimetrica::de_bytes([0x11u8; 32]);
+        let k2 = ChaveSimetrica::de_bytes([0x22u8; 32]);
+        let k3 = ChaveSimetrica::de_bytes([0x33u8; 32]);
+        let k4 = ChaveSimetrica::de_bytes([0x44u8; 32]);
+
+        // Caso A: servidor só conhece v1; cliente tem [v4, v3, v2, v1] -> faz fallback ordenado v4->v3->v2->v1 e autentica em v1!
+        {
+            let id_srv = IdentidadeTransporte {
+                k_rede_vigentes: vec![(1, k1.clone())],
+                chave_privada: sk_srv.clone(),
+                atestado: at_srv.clone(),
+            };
+            let id_cli = IdentidadeTransporte {
+                k_rede_vigentes: vec![(4, k4.clone()), (3, k3.clone()), (2, k2.clone()), (1, k1.clone())],
+                chave_privada: sk_cli.clone(),
+                atestado: at_cli.clone(),
+            };
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let cfg_c = cfg_srv.clone();
+            let tentativas_srv = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let tent_c = Arc::clone(&tentativas_srv);
+
+            let srv = tokio::spawn(async move {
+                loop {
+                    let (tcp, peer) = listener.accept().await.unwrap();
+                    tent_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if let Ok(ConexaoEntrada::Rede(conn)) = aceitar_conexao_entrada(
+                        tcp,
+                        peer,
+                        &cfg_c,
+                        false,
+                        &id_srv,
+                        &ValidadorSempreAceita,
+                        OpcoesTransporte::default(),
+                    )
+                    .await
+                    {
+                        return conn.k_rede_versao_negociada;
+                    }
+                }
+            });
+
+            let conn_cli = conectar_canal_rede(
+                addr,
+                CanalTransporte::Urgente,
+                &id_cli,
+                &ValidadorSempreAceita,
+                OpcoesTransporte::default(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(conn_cli.k_rede_versao_negociada, 1);
+            let versao_srv = srv.await.unwrap();
+            assert_eq!(versao_srv, 1);
+            assert_eq!(
+                tentativas_srv.load(std::sync::atomic::Ordering::SeqCst),
+                4,
+                "deve tentar v4, v3, v2 (0 bytes cada) e casar na 4ª tentativa (v1)"
+            );
+        }
+
+        // Caso B: servidor rejeita todas (ou dispositivo revogado) fechando com 0 bytes -> ErroRede::AutenticacaoRecusada!
+        {
+            let id_srv = IdentidadeTransporte {
+                k_rede_vigentes: vec![(4, k4.clone()), (3, k3.clone()), (2, k2.clone()), (1, k1.clone())],
+                chave_privada: sk_srv.clone(),
+                atestado: at_srv.clone(),
+            };
+            let id_cli = IdentidadeTransporte {
+                k_rede_vigentes: vec![(4, k4.clone()), (3, k3.clone()), (2, k2.clone()), (1, k1.clone())],
+                chave_privada: sk_cli.clone(),
+                atestado: at_cli.clone(),
+            };
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let cfg_c = cfg_srv.clone();
+            let srv = tokio::spawn(async move {
+                for _ in 0..4 {
+                    let (tcp, peer) = listener.accept().await.unwrap();
+                    let res = aceitar_conexao_entrada(
+                        tcp,
+                        peer,
+                        &cfg_c,
+                        false,
+                        &id_srv,
+                        &ValidadorSempreRejeita,
+                        OpcoesTransporte::default(),
+                    )
+                    .await;
+                    assert!(matches!(res, Err(ErroRede::DispositivoRevogado(_))));
+                }
+            });
+
+            let err = conectar_canal_rede(
+                addr,
+                CanalTransporte::Urgente,
+                &id_cli,
+                &ValidadorSempreAceita,
+                OpcoesTransporte::default(),
+            )
+            .await
+            .err()
+            .expect("deve falhar com AutenticacaoRecusada");
+            assert!(
+                matches!(err, ErroRede::AutenticacaoRecusada(_)),
+                "esperado AutenticacaoRecusada, veio: {err:?}"
+            );
+            srv.await.unwrap();
+        }
+
+        // Caso C: selecionar_chaves_fallback_cliente limita em MAX_FALLBACK_K_REDE_CLIENTE e inclui sempre a mais antiga.
+        let mut anel_grande = Vec::new();
+        for v in 1u32..=30 {
+            anel_grande.push((v, ChaveSimetrica::de_bytes([v as u8; 32])));
+        }
+        let sel = selecionar_chaves_fallback_cliente(&anel_grande).unwrap();
+        assert_eq!(sel.len(), MAX_FALLBACK_K_REDE_CLIENTE);
+        assert_eq!(sel.first().unwrap().0, 30);
+        assert_eq!(sel.last().unwrap().0, 1);
+
+        // Caso D: anti-enumeração 0 bytes com anel histórico quando revogado (verificação direta de 0 bytes lidos no cliente).
+        {
+            let id_srv = IdentidadeTransporte {
+                k_rede_vigentes: vec![(4, k4), (3, k3), (2, k2), (1, k1.clone())],
+                chave_privada: sk_srv,
+                atestado: at_srv,
+            };
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let cfg_c = cfg_srv.clone();
+            let srv = tokio::spawn(async move {
+                let (tcp, peer) = listener.accept().await.unwrap();
+                let _ = aceitar_conexao_entrada(
+                    tcp,
+                    peer,
+                    &cfg_c,
+                    false,
+                    &id_srv,
+                    &ValidadorSempreRejeita,
+                    OpcoesTransporte::default(),
+                )
+                .await;
+            });
+
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let cfg_cli = configurar_cliente_tls(ALPN_REDE, None).unwrap();
+            let connector = TlsConnector::from(cfg_cli);
+            let mut tls = connector
+                .connect(ServerName::IpAddress(addr.ip().into()), tcp)
+                .await
+                .unwrap();
+            let exporter = extrair_exporter_cliente(tls.get_ref().1).unwrap();
+            let msg_cli = mensagem_auth_cliente(&exporter, CanalTransporte::Urgente);
+            let payload_cli = PayloadAuthCliente {
+                device_pub: sk_cli.verifying_key().to_bytes(),
+                assinatura_exporter: assinar_ed25519(&sk_cli, &msg_cli),
+                atestado: at_cli,
+                canal: CanalTransporte::Urgente,
+            };
+            let auth_cli = cifrar_auth_cliente(k1.as_bytes(), &exporter, &payload_cli).unwrap();
+            escrever_json(&mut tls, &auth_cli, LIMITE_FRAME_CONTROLE)
+                .await
+                .unwrap();
+            let mut buf = [0u8; 64];
+            let lidos = match tls.read(&mut buf).await {
+                Ok(n) => n,
+                Err(_) => 0,
+            };
+            assert_eq!(lidos, 0, "servidor com anel histórico deve fechar enviando 0 bytes para revogado");
+            srv.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn ler_auth_servidor_connection_reset_retorna_transporte_nao_recusa() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        struct LeitorErro(std::io::ErrorKind);
+        impl AsyncRead for LeitorErro {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Err(std::io::Error::new(self.0, "erro simulado")))
+            }
+        }
+
+        // ConnectionReset e BrokenPipe DEVEM virar ErroRede::Transporte (nunca EofZeroBytes / AutenticacaoRecusada).
+        for kind in [
+            std::io::ErrorKind::ConnectionReset,
+            std::io::ErrorKind::BrokenPipe,
+        ] {
+            let mut r = LeitorErro(kind);
+            let res = ler_auth_servidor(&mut r).await;
+            assert!(
+                matches!(res, Err(ErroLeituraAuthServidor::Outro(ErroRede::Transporte(_)))),
+                "{kind:?} deve retornar Transporte, não EofZeroBytes"
+            );
+        }
+
+        // Apenas UnexpectedEof (e Ok(0) limpo) conta como EofZeroBytes.
+        let mut r_eof = LeitorErro(std::io::ErrorKind::UnexpectedEof);
+        assert!(matches!(
+            ler_auth_servidor(&mut r_eof).await,
+            Err(ErroLeituraAuthServidor::EofZeroBytes)
+        ));
+        let mut vazio: &[u8] = &[];
+        assert!(matches!(
+            ler_auth_servidor(&mut vazio).await,
+            Err(ErroLeituraAuthServidor::EofZeroBytes)
+        ));
     }
 }

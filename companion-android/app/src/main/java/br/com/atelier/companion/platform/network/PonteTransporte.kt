@@ -20,6 +20,14 @@ fun interface PonteTransporte : TransporteCompanion {
     val conectado: StateFlow<Boolean>
         get() = SEMPRE_CONECTADO
 
+    /** A última falha exige que o usuário refaça o pareamento (exclusivo de revogação confirmada). */
+    val precisaReparear: Boolean
+        get() = false
+
+    /** Código do último erro de transporte (usado para escolher backoff longo em recusa de autenticação). */
+    val ultimoCodigoErro: CodigoErroTransporte?
+        get() = null
+
     /** Confere se o transporte ainda está conectado (incluindo o socket nativo, quando houver). */
     fun estaConectado(): Boolean = conectado.value
 

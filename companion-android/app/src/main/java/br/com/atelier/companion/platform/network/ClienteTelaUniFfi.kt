@@ -150,38 +150,7 @@ class ClienteTelaUniFfi(private val sessao: SessaoTransporteFfi) : ClienteTelaNa
             try {
                 bloco()
             } catch (e: ErroCompanionFfi) {
-                val codigo =
-                    when (e) {
-                        is ErroCompanionFfi.FalhaLocal -> CodigoErroTransporte.FALHA_LOCAL
-                        is ErroCompanionFfi.QrInvalido -> CodigoErroTransporte.QR_INVALIDO
-                        is ErroCompanionFfi.EnderecoInvalido ->
-                            CodigoErroTransporte.ENDERECO_INVALIDO
-                        is ErroCompanionFfi.IdentidadeInvalida ->
-                            CodigoErroTransporte.IDENTIDADE_INVALIDA
-                        is ErroCompanionFfi.EstadoInvalido -> CodigoErroTransporte.ESTADO_INVALIDO
-                        is ErroCompanionFfi.PareamentoRecusado ->
-                            CodigoErroTransporte.PAREAMENTO_RECUSADO
-                        is ErroCompanionFfi.ConexaoIndisponivel ->
-                            CodigoErroTransporte.CONEXAO_INDISPONIVEL
-                        is ErroCompanionFfi.Desconectado -> CodigoErroTransporte.DESCONECTADO
-                        is ErroCompanionFfi.PrazoEsgotado -> CodigoErroTransporte.PRAZO_ESGOTADO
-                        is ErroCompanionFfi.QuadroInvalido -> CodigoErroTransporte.QUADRO_INVALIDO
-                        is ErroCompanionFfi.TransferenciaInvalida ->
-                            CodigoErroTransporte.TRANSFERENCIA_INVALIDA
-                        is ErroCompanionFfi.TransferenciaRecusada ->
-                            CodigoErroTransporte.TRANSFERENCIA_RECUSADA
-                        is ErroCompanionFfi.TransferenciaEmAndamento ->
-                            CodigoErroTransporte.TRANSFERENCIA_EM_ANDAMENTO
-                        is ErroCompanionFfi.IngressoRecusado ->
-                            CodigoErroTransporte.INGRESSO_RECUSADO
-                        is ErroCompanionFfi.IngressoCancelado ->
-                            CodigoErroTransporte.INGRESSO_CANCELADO
-                        is ErroCompanionFfi.IngressoInexistente ->
-                            CodigoErroTransporte.INGRESSO_INEXISTENTE
-                        is ErroCompanionFfi.TelaRecusada -> CodigoErroTransporte.TELA_RECUSADA
-                        is ErroCompanionFfi.UploadInvalido -> CodigoErroTransporte.UPLOAD_INVALIDO
-                        is ErroCompanionFfi.UploadRecusado -> CodigoErroTransporte.UPLOAD_RECUSADO
-                    }
+                val codigo = TransporteNativoUniFfi.codigoDe(e)
                 throw ErroTransporte(codigo, e.message ?: "Falha no canal de tela.", e)
             } catch (e: UnsatisfiedLinkError) {
                 throw ErroTransporte(

@@ -16,13 +16,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use atelier_core::rede::log_dispositivos::EstadoConfianca;
 use atelier_core::rede::semente::verificar_assinatura_ed25519;
 use atelier_core::rede::transporte::{
-    IdentidadeTransporte, LIMITE_FRAME_CONTROLE, OpcoesTransporte, ValidadorConexao, autenticar_servidor_rede,
-    configurar_servidor_tls_com_alpns, escrever_frame, escrever_json, extrair_exporter_servidor,
-    gerar_certificado_anonimo, ler_json,
+    IdentidadeTransporte, LIMITE_FRAME_CONTROLE, ModoValidacaoPar, OpcoesTransporte,
+    ValidadorConexao, autenticar_servidor_rede, configurar_servidor_tls_com_alpns, escrever_frame,
+    escrever_json, extrair_exporter_servidor, gerar_certificado_anonimo, ler_json,
 };
 use atelier_core::rede::vigencia::verificar_atestado;
 use atelier_core::rede::{
-    ALPN_REDE, AtestadoVigencia, EnvelopeChave, ErroRede, EstadoDispositivo, PapelDispositivo, ResRede, TipoChave,
+    ALPN_REDE, AtestadoVigencia, CanalTransporte, EnvelopeChave, ErroRede, EstadoDispositivo,
+    PapelDispositivo, ResRede, TipoChave,
 };
 use ed25519_dalek::Signer;
 use rustls::ServerConfig;
@@ -34,7 +35,7 @@ use tokio_rustls::LazyConfigAcceptor;
 
 use crate::armazenamento::{ArmazenamentoLibrarian, ArmazenoDono, ResultadoIngestao};
 use crate::escalonador::EscalonadorIo;
-use crate::identidade::{CARENCIA_K_REDE_SEGS, IdentidadeLibrarian, Membro};
+use crate::identidade::{IdentidadeLibrarian, Membro};
 use crate::protocolo::{
     ALPN_RESTORE, LIMITE_FRAME, Mensagem, RestoreAuth, RestoreAuthServidor, mensagem_restore_cliente,
     mensagem_restore_servidor,
@@ -130,7 +131,7 @@ pub struct Locatario {
     pub store: Arc<ArmazenoDono>,
     pub identidade: Arc<IdentidadeLibrarian>,
     dados_dir: PathBuf,
-    membro: RwLock<Membro>,
+    membro: Arc<RwLock<Membro>>,
     escalonador: Arc<EscalonadorIo>,
     cfg_tls: Arc<ServerConfig>,
     sem_sessoes: Arc<Semaphore>,
@@ -182,12 +183,7 @@ impl Locatario {
             return Ok(false);
         }
         let nova_chave = self.identidade.abrir_envelope_k_rede(env)?;
-        let carencia = if env.chave_versao == versao_atual.saturating_add(1) {
-            Some(agora_unix().saturating_add(CARENCIA_K_REDE_SEGS))
-        } else {
-            None
-        };
-        if m.rotacionar_k_rede(env.chave_versao, *nova_chave.as_bytes(), carencia)? {
+        if m.rotacionar_k_rede(env.chave_versao, *nova_chave.as_bytes(), None)? {
             m.salvar(&self.dados_dir)?;
             return Ok(true);
         }
@@ -195,16 +191,19 @@ impl Locatario {
     }
 }
 
-/// Validador de pares do lado servidor: confere o atestado contra o log guardado do dono.
+/// Validador de pares do lado servidor: confere o atestado contra o log guardado do dono
+/// e aplica o piso anti-downgrade de `K_rede` por dispositivo.
 pub struct ValidadorLibrarian {
     pub store: Arc<ArmazenoDono>,
     pub dono_id: String,
+    pub membro: Option<Arc<RwLock<Membro>>>,
+    pub dados_dir: Option<PathBuf>,
 }
 
 impl ValidadorConexao for ValidadorLibrarian {
     fn validar_par(&self, device_pub: &[u8; 32], atestado: &AtestadoVigencia) -> ResRede<()> {
         if atestado.dono_id != self.dono_id {
-            return Err(ErroRede::NaoAutorizado("dono_id fora deste namespace (ACL)".into()));
+            return Err(ErroRede::DonoDivergente("dono_id fora deste namespace (ACL)".into()));
         }
         if atestado.device_pub != *device_pub {
             return Err(ErroRede::NaoAutorizado("device_pub diverge do atestado".into()));
@@ -237,6 +236,52 @@ impl ValidadorConexao for ValidadorLibrarian {
             return verificar_assinatura_ed25519(device_pub, &atestado.bytes_para_assinar(), &sig);
         }
         verificar_atestado(atestado, &estado, &self.dono_id, &estado.raiz_pub, agora)
+    }
+
+    fn validar_par_com_versao_rede(
+        &self,
+        device_pub: &[u8; 32],
+        atestado: &AtestadoVigencia,
+        _canal: CanalTransporte,
+        k_rede_versao: u32,
+    ) -> ResRede<ModoValidacaoPar> {
+        self.validar_par(device_pub, atestado)?;
+        if k_rede_versao > 0 {
+            let estado = self.store.estado_confianca()?;
+            let piso_log = if estado.cabeca_log.seq > 0 {
+                estado
+                    .piso_k_rede_dispositivo
+                    .get(device_pub)
+                    .copied()
+                    .unwrap_or(1)
+            } else {
+                1
+            };
+            let piso_membro = self
+                .membro
+                .as_ref()
+                .map(|m| {
+                    m.read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .obter_min_k_rede(device_pub)
+                })
+                .unwrap_or(0);
+            let piso = piso_log.max(piso_membro);
+            if k_rede_versao < piso {
+                return Err(ErroRede::NaoAutorizado(format!(
+                    "downgrade de K_rede recusado no Librarian: v{k_rede_versao} < piso v{piso}"
+                )));
+            }
+            if let Some(membro_lock) = &self.membro {
+                let mut m = membro_lock.write().unwrap_or_else(|e| e.into_inner());
+                if m.registrar_min_k_rede(device_pub, k_rede_versao)
+                    && let Some(dir) = &self.dados_dir
+                {
+                    let _ = m.salvar(dir);
+                }
+            }
+        }
+        Ok(ModoValidacaoPar::Completo)
     }
 }
 
@@ -299,7 +344,7 @@ impl ServidorLibrarian {
             store,
             identidade: Arc::clone(&self.identidade),
             dados_dir: self.armazenamento.raiz().to_path_buf(),
-            membro: RwLock::new(membro),
+            membro: Arc::new(RwLock::new(membro)),
             escalonador: Arc::clone(&self.escalonador),
             cfg_tls,
             sem_sessoes: Arc::new(Semaphore::new(MAX_CONEXOES)),
@@ -395,6 +440,8 @@ async fn atender_conexao(
             let validador = ValidadorLibrarian {
                 store: Arc::clone(&loc.store),
                 dono_id: loc.dono_id.clone(),
+                membro: Some(Arc::clone(&loc.membro)),
+                dados_dir: Some(loc.dados_dir.clone()),
             };
             let transporte = loc.transporte_atual()?;
             let restante = prazo.saturating_duration_since(tokio::time::Instant::now());
@@ -626,7 +673,10 @@ async fn despachar(loc: &Arc<Locatario>, quem: Quem, r_pub: Option<[u8; 32]>, ms
 
 fn codigo_do_erro(e: &ErroRede) -> &'static str {
     match e {
-        ErroRede::NaoAutorizado(_) | ErroRede::DispositivoRevogado(_) => "nao_autorizado",
+        ErroRede::NaoAutorizado(_)
+        | ErroRede::DispositivoRevogado(_)
+        | ErroRede::DonoDivergente(_)
+        | ErroRede::AutenticacaoRecusada(_) => "nao_autorizado",
         ErroRede::AssinaturaInvalida(_) => "assinatura_invalida",
         ErroRede::VigenciaInvalida(_) => "vigencia_invalida",
         ErroRede::ConflitoLog(_) => "conflito_log",

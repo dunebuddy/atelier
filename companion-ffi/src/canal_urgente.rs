@@ -3,7 +3,8 @@ use std::sync::{Arc, Mutex as MutexSync, MutexGuard};
 use std::time::Duration;
 
 use atelier_rede_protocolo::rede::transporte::{
-    ConexaoAutenticada, ConfigHeartbeat, LIMITE_FRAME_PADRAO, executar_loop_heartbeat,
+    ConexaoAutenticada, ConfigHeartbeat, LIMITE_FRAME_PADRAO, MensagemControleRede,
+    executar_loop_heartbeat,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -12,6 +13,7 @@ use tokio::sync::{Mutex, Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::ErroCompanionFfi;
+use crate::parear::EstadoLocal;
 
 const CAPACIDADE_CANAL_REDE: usize = 256;
 const CAPACIDADE_FILA_QUADROS: usize = 512;
@@ -435,9 +437,23 @@ pub(crate) struct CanalUrgente {
     pub transferencia: Mutex<()>,
 }
 
+pub(crate) struct ContextoCredenciaisVivo {
+    pub estado_local: MutexSync<EstadoLocal>,
+    pub estado_atualizado_json: Arc<MutexSync<Option<String>>>,
+}
+
 impl CanalUrgente {
+    #[cfg(test)]
     pub(crate) fn abrir<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         conexao: ConexaoAutenticada<S>,
+    ) -> (Arc<Self>, JoinHandle<()>) {
+        Self::abrir_com_credenciais(conexao, None, Vec::new())
+    }
+
+    pub(crate) fn abrir_com_credenciais<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+        conexao: ConexaoAutenticada<S>,
+        credenciais: Option<Arc<ContextoCredenciaisVivo>>,
+        quadros_iniciais: Vec<String>,
     ) -> (Arc<Self>, JoinHandle<()>) {
         let (tx, tx_rede) = mpsc::channel(CAPACIDADE_CANAL_REDE);
         let (rx_rede, rx) = mpsc::channel(CAPACIDADE_CANAL_REDE);
@@ -460,7 +476,24 @@ impl CanalUrgente {
             let _fechar = FecharAoSair(Arc::clone(&fila));
             let _vida = vida_tx;
             let _uploads = AcordarUploadsAoSair(Arc::clone(&respostas_upload));
-            let mut dist = std::pin::pin!(distribuir_quadros(rx, fila, resposta_p0, respostas_upload));
+            for json_init in quadros_iniciais {
+                if let Ok(cab) = serde_json::from_str::<Cabecalho>(&json_init)
+                    && !cab.tipo.is_empty()
+                    && cab.tipo != "credenciais_sync_resposta"
+                {
+                    let entrada = EntradaFila::nova(&cab.tipo, json_init);
+                    if !fila.enfileirar(entrada).await {
+                        return;
+                    }
+                }
+            }
+            let mut dist = std::pin::pin!(distribuir_quadros(
+                rx,
+                fila,
+                resposta_p0,
+                respostas_upload,
+                credenciais,
+            ));
             let mut hb = std::pin::pin!(executar_loop_heartbeat(
                 conexao.into_inner(),
                 limite,
@@ -610,6 +643,7 @@ async fn distribuir_quadros(
     fila: Arc<FilaQuadros>,
     resposta_p0: RespostaP0,
     respostas_upload: RespostasUpload,
+    credenciais: Option<Arc<ContextoCredenciaisVivo>>,
 ) {
     while let Some(bytes) = rx.recv().await {
         let Ok(json) = String::from_utf8(bytes) else {
@@ -619,6 +653,45 @@ async fn distribuir_quadros(
             continue;
         };
         if cabecalho.tipo.is_empty() {
+            continue;
+        }
+        if cabecalho.tipo == "credenciais_sync_resposta" {
+            // Push ao vivo (ex.: revogação de terceiro): atualiza estado/K_rede sem expor
+            // quadro desconhecido para o Kotlin.
+            if let Some(ctx) = &credenciais
+                && let Ok(MensagemControleRede::CredenciaisSyncResposta {
+                    eventos_log,
+                    envelope_k_rede,
+                    atestado_renovado,
+                    ..
+                }) = serde_json::from_str::<MensagemControleRede>(&json)
+            {
+                let mut est = ctx.estado_local.lock().unwrap_or_else(|e| e.into_inner());
+                match est.aplicar_credenciais_sync(
+                    &eventos_log,
+                    envelope_k_rede.as_ref(),
+                    atestado_renovado.as_ref(),
+                    None,
+                ) {
+                    Ok(true) => {
+                        if let Ok(novo_json) = est.to_json() {
+                            *ctx.estado_atualizado_json
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) = Some(novo_json);
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(ErroCompanionFfi::DispositivoRevogado) => {
+                        if let Ok(novo_json) = est.to_json() {
+                            *ctx.estado_atualizado_json
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) = Some(novo_json);
+                        }
+                        return;
+                    }
+                    Err(_) => {}
+                }
+            }
             continue;
         }
         if cabecalho.tipo == "conversa_arquivo_chunk_resp" {
@@ -692,6 +765,7 @@ pub(crate) mod apoio_teste {
             limite_frame: LIMITE_FRAME_PADRAO,
             k_rede_versao_negociada: 1,
             somente_renovacao: false,
+            bootstrap_catalogo: false,
         };
         let (canal, tarefa) = CanalUrgente::abrir(conexao);
         (canal, tarefa, servidor)
@@ -1149,6 +1223,184 @@ mod tests {
         assert!(up.await.unwrap().is_ok());
         assert!(p0.await.unwrap().is_ok());
         assert!(drenar_disponiveis(&canal).await.is_empty());
+        tarefa.abort();
+    }
+
+    #[tokio::test]
+    async fn push_credenciais_sync_auto_revogacao_persiste_estado_antes_de_encerrar() {
+        use atelier_rede_protocolo::rede::log_dispositivos::{
+            EventoLogDispositivos, PayloadDelegar, PayloadRevogar,
+        };
+        use atelier_rede_protocolo::rede::tipos::{
+            AtestadoVigencia, CabecaLog, CanalTransporte, EstadoWorker, PapelDispositivo,
+        };
+        use atelier_rede_protocolo::rede::vigencia::criar_atestado_inicial;
+        use ed25519_dalek::SigningKey;
+        use std::collections::BTreeMap;
+
+        let sk_raiz = SigningKey::from_bytes(&[0x11; 32]);
+        let sk_pc = SigningKey::from_bytes(&[0x31; 32]);
+        let sk_comp = SigningKey::from_bytes(&[0x42; 32]);
+        let pc_pub = sk_pc.verifying_key().to_bytes();
+        let comp_pub = sk_comp.verifying_key().to_bytes();
+        let dono_id = "dono-teste".to_string();
+
+        let e1 = EventoLogDispositivos::criar_delegar(
+            1,
+            [0u8; 32],
+            pc_pub,
+            &PayloadDelegar {
+                device_id: "pc-1".into(),
+                nome: "PC".into(),
+                os: "linux".into(),
+                papel: PapelDispositivo::Par,
+                capacidades: vec!["admin".into()],
+                x25519_pub: [0x32; 32],
+                chaves_versao: BTreeMap::new(),
+                envelopes_hashes: vec![],
+                agentes_disponiveis: vec![],
+                aceita_worker: false,
+                max_slots: 0,
+                estado_worker: EstadoWorker::default(),
+            },
+            "2026-12-30T10:00:00Z",
+            &sk_raiz,
+        )
+        .unwrap();
+        let e2 = EventoLogDispositivos::criar_delegar(
+            2,
+            e1.hash,
+            comp_pub,
+            &PayloadDelegar {
+                device_id: "comp-1".into(),
+                nome: "Celular".into(),
+                os: "android".into(),
+                papel: PapelDispositivo::Companion,
+                capacidades: vec!["assinar".into()],
+                x25519_pub: [0x43; 32],
+                chaves_versao: BTreeMap::new(),
+                envelopes_hashes: vec![],
+                agentes_disponiveis: vec![],
+                aceita_worker: false,
+                max_slots: 0,
+                estado_worker: EstadoWorker::default(),
+            },
+            "2026-12-30T10:01:00Z",
+            &sk_pc,
+        )
+        .unwrap();
+        let e3_rev = EventoLogDispositivos::criar_revogar(
+            3,
+            e2.hash,
+            comp_pub,
+            &PayloadRevogar {
+                motivo: Some("perdido".into()),
+                envelopes_hashes: vec![[0x77; 32]],
+                ..Default::default()
+            },
+            "2026-12-30T10:02:00Z",
+            &sk_pc,
+        )
+        .unwrap();
+
+        let agora = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let at_comp = criar_atestado_inicial(
+            dono_id.clone(),
+            PapelDispositivo::Companion,
+            vec!["assinar".into()],
+            CabecaLog {
+                seq: e2.seq,
+                hash: e2.hash,
+            },
+            agora - 10,
+            &sk_comp,
+            &sk_pc,
+        )
+        .unwrap();
+
+        let x25519_bytes: Vec<u8> = vec![0x43u8; 32];
+        let k_rede_bytes: Vec<u8> = vec![0x55u8; 32];
+        let estado_json = json!({
+            "v": 1,
+            "ed25519": sk_comp.to_bytes().to_vec(),
+            "x25519": x25519_bytes,
+            "atestado": at_comp,
+            "k_rede": [1, k_rede_bytes],
+            "identidade_rede": {
+                "dono_id": dono_id,
+                "raiz_pub": sk_raiz.verifying_key().to_bytes().to_vec(),
+            },
+            "mandatario_pub": pc_pub.to_vec(),
+            "log_eventos": [e1, e2],
+            "enderecos": ["127.0.0.1:7478"],
+        })
+        .to_string();
+        let estado_local = EstadoLocal::de_json(&estado_json).unwrap();
+        let slot_atualizado = Arc::new(std::sync::Mutex::new(None::<String>));
+        let ctx = Arc::new(ContextoCredenciaisVivo {
+            estado_local: std::sync::Mutex::new(estado_local),
+            estado_atualizado_json: Arc::clone(&slot_atualizado),
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (cliente, servidor) = tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+        let cliente = cliente.unwrap();
+        let (mut servidor, _) = servidor.unwrap();
+        let conexao = ConexaoAutenticada {
+            stream: cliente,
+            canal: CanalTransporte::Urgente,
+            par_pub: pc_pub,
+            par_atestado: AtestadoVigencia {
+                device_pub: pc_pub,
+                dono_id: "dono-teste".into(),
+                papel: PapelDispositivo::Par,
+                capacidades: vec![],
+                emitido_em: 1,
+                expira_em: i64::MAX,
+                cabeca_log: CabecaLog {
+                    seq: 2,
+                    hash: [0u8; 32],
+                },
+                assinaturas: vec![],
+            },
+            tls_exporter: [2u8; 32],
+            limite_frame: LIMITE_FRAME_PADRAO,
+            k_rede_versao_negociada: 1,
+            somente_renovacao: false,
+            bootstrap_catalogo: false,
+        };
+        let (_canal, tarefa) = CanalUrgente::abrir_com_credenciais(conexao, Some(ctx), Vec::new());
+
+        let push = MensagemControleRede::CredenciaisSyncResposta {
+            eventos_log: vec![e3_rev],
+            envelope_k_rede: None,
+            atestado_renovado: None,
+            atestados_pares: Vec::new(),
+        };
+        enviar_dados_servidor(&mut servidor, serde_json::to_vec(&push).unwrap()).await;
+
+        let prazo = tokio::time::Instant::now() + Duration::from_secs(3);
+        let salvo = loop {
+            if let Some(s) = slot_atualizado.lock().unwrap().clone() {
+                break s;
+            }
+            assert!(
+                tokio::time::Instant::now() < prazo,
+                "estado_atualizado_json não foi persistido antes de encerrar o canal"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        };
+        let est_pos = EstadoLocal::de_json(&salvo).unwrap();
+        assert_eq!(
+            est_pos.validar_para_conexao(None).err(),
+            Some(ErroCompanionFfi::DispositivoRevogado),
+            "estado salvo deve conter a prova da própria revogação"
+        );
+        drop(servidor);
         tarefa.abort();
     }
 }

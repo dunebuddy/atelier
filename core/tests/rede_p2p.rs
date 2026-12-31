@@ -636,8 +636,8 @@ async fn c3_a_c7_fluxo_completo_pake_qr_conflitos_mtls_offline_carencia_a2_e_rev
             .is_err()
     );
 
-    // A2: Nó C (HONESTAMENTE ainda na K_rede v2!) consegue autenticar em Nó A durante a carência
-    // das últimas 2 versões (`[v3, v2]`), enquanto v1 já foi descartada da carência!
+    // Pilar 1: anel de transporte retém histórico de `K_rede` em ordem decrescente (até 128 versões),
+    // protegido por piso anti-downgrade por dispositivo.
     let id_a_carencia = no_a.identidade_transporte().unwrap();
     let versoes_a: Vec<u32> = id_a_carencia
         .k_rede_vigentes
@@ -646,8 +646,8 @@ async fn c3_a_c7_fluxo_completo_pake_qr_conflitos_mtls_offline_carencia_a2_e_rev
         .collect();
     assert_eq!(
         versoes_a,
-        vec![v_rede_nova, v_rede_pos_comp],
-        "carência de K_rede deve manter exatamente as últimas 2 versões"
+        vec![v_rede_nova, v_rede_pos_comp, 1],
+        "anel de transporte deve reter o histórico de K_rede em ordem decrescente"
     );
 
     let anel_c_antes = ch_c.carregar_anel(&criado_a.dono_id).unwrap().unwrap();
@@ -2891,6 +2891,693 @@ async fn e2e_autoconexao_pos_pareamento_e_reconexao_automatica() {
     )
     .await;
 
+    no_b.pausar_rede().await.unwrap();
+    no_a.pausar_rede().await.unwrap();
+}
+
+/// Helper: pareia um nó `Par` (cliente) no `servidor` via QR com aprovação humana.
+async fn parear_par_por_qr(
+    servidor: &Arc<RedeGerente>,
+    rx_srv: &mut broadcast::Receiver<Value>,
+    cliente: &Arc<RedeGerente>,
+    nome: &str,
+) -> String {
+    let dados_qr = servidor
+        .iniciar_pareamento(PapelDispositivo::Par, Vec::new())
+        .await
+        .unwrap();
+    let cli_c = Arc::clone(cliente);
+    let nome_s = nome.to_string();
+    let h_entrar = tokio::spawn(async move {
+        cli_c
+            .entrar_na_rede(ReqEntrarRede {
+                qr_payload: Some(dados_qr.qr_payload),
+                papel: Some(PapelDispositivo::Par),
+                nome_dispositivo: Some(nome_s),
+                ..Default::default()
+            })
+            .await
+    });
+    let pedido = esperar_evento_aprovacao_servidor(rx_srv).await;
+    servidor.confirmar_sas(&pedido.sessao_id, true).unwrap();
+    let res = h_entrar.await.unwrap().unwrap();
+    match res {
+        ResultadoEntrarRede::Concluido { device_id, .. } => device_id,
+        outro => panic!("esperava Concluido no pareamento QR de {nome}, veio {outro:?}"),
+    }
+}
+
+/// Helper: executa uma rotação de `K_rede` + `K_catalogo` em `admin` pareando e revogando
+/// um dispositivo temporário `Companion` (gera um evento `Revogar` real assinado no log).
+async fn rotacionar_rede_via_revogacao_temp(
+    admin: &Arc<RedeGerente>,
+    rx_admin: &mut broadcast::Receiver<Value>,
+    rotulo: &str,
+) {
+    let dados_qr = admin
+        .iniciar_pareamento(PapelDispositivo::Companion, Vec::new())
+        .await
+        .unwrap();
+    let qr = PayloadQrPareamento::from_json(&dados_qr.qr_payload).unwrap();
+    let addr = admin.enderecos_ouvintes()[0];
+
+    let sk_tmp = SigningKey::from_bytes(&[blake3::hash(rotulo.as_bytes()).as_bytes()[0].wrapping_add(7); 32]);
+    let x_priv = x25519_dalek::StaticSecret::from([blake3::hash(rotulo.as_bytes()).as_bytes()[1]; 32]);
+    let x_pub = x25519_dalek::PublicKey::from(&x_priv).to_bytes();
+    let dev_id = format!("tmp-{rotulo}-{}", Uuid::new_v4());
+    let sol = SolicitacaoDelegacao {
+        device_id: dev_id.clone(),
+        device_pub: sk_tmp.verifying_key().to_bytes(),
+        x25519_pub: x_pub,
+        nome: format!("Temp {rotulo}"),
+        papel: PapelDispositivo::Companion,
+        os: "linux".into(),
+        agentes_disponiveis: Vec::new(),
+    };
+    let h_pair = tokio::spawn(async move {
+        parear_cliente_por_qr_com_confirmacao(
+            addr,
+            &qr,
+            sol,
+            Duration::from_secs(5),
+            |_bv| async { Ok(()) },
+        )
+        .await
+    });
+    let pedido = esperar_evento_aprovacao_servidor(rx_admin).await;
+    admin.confirmar_sas(&pedido.sessao_id, true).unwrap();
+    h_pair.await.unwrap().unwrap();
+
+    admin
+        .revogar_dispositivo(&dev_id, Some(format!("rotacao-{rotulo}")))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn par_offline_sobrevive_5_rotacoes_e_reinicio_em_ambas_direcoes_de_discagem() {
+    let tmp_a = PastaTemp::nova("p1-5rot-a");
+    let tmp_b = PastaTemp::nova("p1-5rot-b");
+    let tmp_c = PastaTemp::nova("p1-5rot-c");
+    tmp_a.garantir();
+    tmp_b.garantir();
+    tmp_c.garantir();
+
+    let ch_a = Arc::new(ChaveiroMemoria::novo());
+    let ch_b = Arc::new(ChaveiroMemoria::novo());
+    let ch_c = Arc::new(ChaveiroMemoria::novo());
+
+    let mut cfg_a = Config::default();
+    let banc_a = criar_workspace_local(tmp_a.path(), "Geral", "geral");
+    cfg_a.workspaces.push(banc_a);
+
+    let (no_a, mut rx_a) = novo_gerente_sem_autoconexao(tmp_a.path(), ch_a.clone(), cfg_a);
+    let (no_b, _) = novo_gerente_sem_autoconexao(tmp_b.path(), ch_b.clone(), Config::default());
+    let (no_c, _) = novo_gerente_sem_autoconexao(tmp_c.path(), ch_c.clone(), Config::default());
+
+    let criado_a = no_a
+        .criar_rede_pessoal("paulo".into(), vec!["127.0.0.1".into()], 0)
+        .await
+        .unwrap();
+    let dono_id = criado_a.dono_id.clone();
+
+    let _id_b = parear_par_por_qr(&no_a, &mut rx_a, &no_b, "PC-B").await;
+    let _id_c = parear_par_por_qr(&no_a, &mut rx_a, &no_c, "PC-C").await;
+
+    // Coloca B e C offline enquanto estão em K_rede v1 / K_catalogo v1.
+    no_b.pausar_rede().await.unwrap();
+    no_c.pausar_rede().await.unwrap();
+
+    // A executa 5 rotações reais (v1 -> v6)!
+    for i in 1..=5 {
+        rotacionar_rede_via_revogacao_temp(&no_a, &mut rx_a, &format!("r{i}")).await;
+    }
+    let anel_a_v6 = ch_a.carregar_anel(&dono_id).unwrap().unwrap();
+    assert_eq!(anel_a_v6.k_rede_vigente().unwrap().0, 6);
+    assert_eq!(anel_a_v6.k_catalogo_vigente().unwrap().0, 6);
+
+    // Simula reinício de B: cria nova instância de `RedeGerente` sobre o mesmo diretório e chaveiro.
+    drop(no_b);
+    let cfg_b_re = workspace::carregar_de(&tmp_b.path().join("config.toml")).unwrap_or_default();
+    let (no_b2, _) = novo_gerente_sem_autoconexao(tmp_b.path(), ch_b.clone(), cfg_b_re);
+    no_b2.retomar_rede().await.unwrap();
+    let addr_a = no_a.enderecos_ouvintes()[0];
+
+    // Direção 1: B (v1) disca para A (v6) -> A aceita v1, entrega catálogo em K_catalogo v1, B atualiza para v6 e reconecta em v6!
+    let info_b_a = no_b2
+        .conectar_e_registrar_par(addr_a, CanalTransporte::Urgente)
+        .await
+        .unwrap();
+    assert_eq!(info_b_a.k_rede_versao_negociada, 1);
+
+    let b_pub = ch_b.carregar_anel(&dono_id).unwrap().unwrap().device_ed25519_pub();
+    let cat_a_path = tmp_a.path().join("catalogo_dono.db");
+    aguardar_ate(
+        Duration::from_secs(10),
+        || {
+            let v_b = ch_b
+                .carregar_anel(&dono_id)
+                .ok()
+                .flatten()
+                .and_then(|a| a.k_rede_vigente().map(|(v, _)| v))
+                .unwrap_or(0);
+            let piso_em_a = CatalogoDono::abrir(&cat_a_path)
+                .ok()
+                .and_then(|c| c.obter_min_k_rede_versao(&b_pub).ok())
+                .unwrap_or(0);
+            v_b == 6 && piso_em_a == 6
+        },
+        "B convergir para K_rede v6 e elevar seu piso min_k_rede_versao em A para 6",
+    )
+    .await;
+
+    // Anti-downgrade: após B convergir para v6, qualquer tentativa de B usando v1..v5 deve ser RECUSADA por A!
+    let anel_b_v6 = ch_b.carregar_anel(&dono_id).unwrap().unwrap();
+    let id_b_full = no_b2.identidade_transporte().unwrap();
+    for v_antiga in 1u32..=5 {
+        let k_old = atelier_core::rede::cripto::ChaveSimetrica::de_bytes(
+            *anel_b_v6.k_rede.get(&v_antiga).unwrap_or_else(|| anel_a_v6.k_rede.get(&v_antiga).unwrap()),
+        );
+        let id_downgrade = atelier_core::rede::transporte::IdentidadeTransporte {
+            k_rede_vigentes: vec![(v_antiga, k_old)],
+            chave_privada: SigningKey::from_bytes(&anel_b_v6.device_ed25519_priv),
+            atestado: id_b_full.atestado.clone(),
+        };
+        let err = atelier_core::rede::transporte::conectar_canal_rede(
+            addr_a,
+            CanalTransporte::Urgente,
+            &id_downgrade,
+            &no_b2.validador_catalogo(),
+            atelier_core::rede::transporte::OpcoesTransporte::default(),
+        )
+        .await
+        .err()
+        .expect("downgrade de K_rede deve ser recusado");
+        assert!(
+            matches!(err, ErroRede::AutenticacaoRecusada(_)),
+            "esperado AutenticacaoRecusada em downgrade v{v_antiga}, veio: {err:?}"
+        );
+    }
+
+    // Direção 2: A (v6) disca para C (v1) -> A faz fallback v6..v1, conecta em C em v1,
+    // C recebe catálogo + K_rede v6 e reconecta em A em v6 elevando o piso de C em A!
+    no_c.retomar_rede().await.unwrap();
+    let addr_c = no_c.enderecos_ouvintes()[0];
+    let info_a_c = no_a
+        .conectar_e_registrar_par(addr_c, CanalTransporte::Urgente)
+        .await
+        .unwrap();
+    assert_eq!(info_a_c.k_rede_versao_negociada, 1);
+
+    let c_pub = ch_c.carregar_anel(&dono_id).unwrap().unwrap().device_ed25519_pub();
+    aguardar_ate(
+        Duration::from_secs(10),
+        || {
+            let v_c = ch_c
+                .carregar_anel(&dono_id)
+                .ok()
+                .flatten()
+                .and_then(|a| a.k_rede_vigente().map(|(v, _)| v))
+                .unwrap_or(0);
+            let piso_c_em_a = CatalogoDono::abrir(&cat_a_path)
+                .ok()
+                .and_then(|c| c.obter_min_k_rede_versao(&c_pub).ok())
+                .unwrap_or(0);
+            v_c == 6 && piso_c_em_a == 6
+        },
+        "C convergir para K_rede v6 após discagem A -> C e elevar seu piso em A para 6",
+    )
+    .await;
+
+    no_c.pausar_rede().await.unwrap();
+    no_b2.pausar_rede().await.unwrap();
+    no_a.pausar_rede().await.unwrap();
+}
+
+#[tokio::test]
+async fn par_offline_reconecta_apos_testemunha_nova_e_terceiro_pc_com_fundador_desligado() {
+    let tmp_a = PastaTemp::nova("p1-3pc-a");
+    let tmp_b = PastaTemp::nova("p1-3pc-b");
+    let tmp_c = PastaTemp::nova("p1-3pc-c");
+    tmp_a.garantir();
+    tmp_b.garantir();
+    tmp_c.garantir();
+
+    let ch_a = Arc::new(ChaveiroMemoria::novo());
+    let ch_b = Arc::new(ChaveiroMemoria::novo());
+    let ch_c = Arc::new(ChaveiroMemoria::novo());
+
+    let (no_a, mut rx_a) = novo_gerente_sem_autoconexao(tmp_a.path(), ch_a.clone(), Config::default());
+    let (no_b, _) = novo_gerente_sem_autoconexao(tmp_b.path(), ch_b.clone(), Config::default());
+    let (no_c, _) = novo_gerente_sem_autoconexao(tmp_c.path(), ch_c.clone(), Config::default());
+
+    let criado_a = no_a
+        .criar_rede_pessoal("paulo".into(), vec!["127.0.0.1".into()], 0)
+        .await
+        .unwrap();
+    let dono_id = criado_a.dono_id.clone();
+
+    // Pareia B em v1 e coloca B offline antes de C existir!
+    let _id_b = parear_par_por_qr(&no_a, &mut rx_a, &no_b, "PC-B").await;
+    no_b.pausar_rede().await.unwrap();
+
+    // A faz 3 rotações (v1 -> v4) e então pareia o 3º PC (C) — C recebe histórico K_rede v1..v4 e K_catalogo v1..v4!
+    for i in 1..=3 {
+        rotacionar_rede_via_revogacao_temp(&no_a, &mut rx_a, &format!("3pc-{i}")).await;
+    }
+    let _id_c = parear_par_por_qr(&no_a, &mut rx_a, &no_c, "PC-C").await;
+
+    let anel_c = ch_c.carregar_anel(&dono_id).unwrap().unwrap();
+    assert_eq!(anel_c.k_rede_vigente().unwrap().0, 4);
+    assert!(anel_c.k_rede.contains_key(&1), "PC-C deve ter recebido K_rede v1 histórica");
+    assert!(anel_c.k_catalogo.contains_key(&1), "PC-C deve ter recebido K_catalogo v1 histórica");
+
+    // Fundador A renova seu próprio atestado usando C (desconhecido para B!) como testemunha,
+    // e depois A é DESLIGADO!
+    let addr_c = no_c.enderecos_ouvintes()[0];
+    let _ = no_a
+        .conectar_e_registrar_par(addr_c, CanalTransporte::Urgente)
+        .await
+        .unwrap();
+    {
+        let anel_a = ch_a.carregar_anel(&dono_id).unwrap().unwrap();
+        let sk_a = SigningKey::from_bytes(&anel_a.device_ed25519_priv);
+        let a_pub = anel_a.device_ed25519_pub();
+        let cat_a = CatalogoDono::abrir(&tmp_a.path().join("catalogo_dono.db")).unwrap();
+        let st_a = cat_a.reconstruir_estado_atual().unwrap();
+        let agora = agora_unix();
+        let at_parcial = criar_atestado_renovacao(
+            dono_id.clone(),
+            PapelDispositivo::Par,
+            vec!["admin".into()],
+            st_a.cabeca_log,
+            agora + 10,
+            &sk_a,
+        )
+        .unwrap();
+        let renovado_por_c = no_c
+            .coassinar_renovacao_par(at_parcial, &a_pub, agora + 10)
+            .unwrap();
+        no_a.aplicar_atestado_renovado(renovado_por_c, agora + 10)
+            .await
+            .unwrap();
+    }
+
+    // Desliga completamente o fundador A!
+    no_a.pausar_rede().await.unwrap();
+
+    // B volta do offline (ainda em v1 e SEM conhecer PC-C no seu catálogo!) e conecta em C!
+    no_b.retomar_rede().await.unwrap();
+    let info_b_c = no_b
+        .conectar_e_registrar_par(addr_c, CanalTransporte::Urgente)
+        .await
+        .unwrap();
+    assert_eq!(info_b_c.k_rede_versao_negociada, 1);
+
+    let c_pub = ch_c.carregar_anel(&dono_id).unwrap().unwrap().device_ed25519_pub();
+    let cat_b_path = tmp_b.path().join("catalogo_dono.db");
+    aguardar_ate(
+        Duration::from_secs(10),
+        || {
+            let v_b = ch_b
+                .carregar_anel(&dono_id)
+                .ok()
+                .flatten()
+                .and_then(|a| a.k_rede_vigente().map(|(v, _)| v))
+                .unwrap_or(0);
+            let conhece_c = CatalogoDono::abrir(&cat_b_path)
+                .ok()
+                .and_then(|c| c.reconstruir_estado_atual().ok())
+                .is_some_and(|st| st.dispositivos.contains_key(&c_pub));
+            v_b == 4 && conhece_c
+        },
+        "B recuperar K_rede v4 e aprender PC-C via bootstrap com fundador A desligado",
+    )
+    .await;
+
+    no_b.pausar_rede().await.unwrap();
+    no_c.pausar_rede().await.unwrap();
+}
+
+#[tokio::test]
+async fn dispositivo_revogado_jamais_recebe_envelope_novo_e_para_reconexao_ao_detectar_revogacao() {
+    let tmp_a = PastaTemp::nova("p1-rev-a");
+    let tmp_b = PastaTemp::nova("p1-rev-b");
+    let tmp_c = PastaTemp::nova("p1-rev-c");
+    tmp_a.garantir();
+    tmp_b.garantir();
+    tmp_c.garantir();
+
+    let ch_a = Arc::new(ChaveiroMemoria::novo());
+    let ch_b = Arc::new(ChaveiroMemoria::novo());
+    let ch_c = Arc::new(ChaveiroMemoria::novo());
+
+    let (no_a, mut rx_a) = novo_gerente_sem_autoconexao(tmp_a.path(), ch_a.clone(), Config::default());
+    let (no_b, _) = novo_gerente_sem_autoconexao(tmp_b.path(), ch_b.clone(), Config::default());
+    let (no_c, _) = novo_gerente_sem_autoconexao(tmp_c.path(), ch_c.clone(), Config::default());
+
+    let criado_a = no_a
+        .criar_rede_pessoal("paulo".into(), vec!["127.0.0.1".into()], 0)
+        .await
+        .unwrap();
+    let dono_id = criado_a.dono_id.clone();
+
+    let _id_b = parear_par_por_qr(&no_a, &mut rx_a, &no_b, "PC-B").await;
+    let id_c = parear_par_por_qr(&no_a, &mut rx_a, &no_c, "PC-C-revogado").await;
+
+    let anel_c_antes = ch_c.carregar_anel(&dono_id).unwrap().unwrap();
+    let c_x25519 = anel_c_antes.device_x25519_pub();
+
+    // Conecta B em A para B receber a revogação de C também.
+    let addr_a = no_a.enderecos_ouvintes()[0];
+    no_b.conectar_e_registrar_par(addr_a, CanalTransporte::Urgente)
+        .await
+        .unwrap();
+
+    // A revoga C (rotaciona v1 -> v2).
+    no_a.revogar_dispositivo(&id_c, Some("perdido".into()))
+        .await
+        .unwrap();
+
+    // 1. Confirma que NENHUM envelope v2 foi selado para o X25519 de C.
+    let cat_a = CatalogoDono::abrir(&tmp_a.path().join("catalogo_dono.db")).unwrap();
+    let envs_c_v2 = cat_a
+        .listar_envelopes(Some(&c_x25519), Some("rede"), Some(2))
+        .unwrap();
+    assert!(
+        envs_c_v2.is_empty(),
+        "dispositivo revogado jamais pode receber envelope da nova K_rede v2"
+    );
+
+    // 2. C tenta conectar em A usando sua K_rede v1 -> A recusa com 0 bytes (AutenticacaoRecusada).
+    let err = no_c
+        .conectar_par(addr_a, CanalTransporte::Urgente)
+        .await
+        .err()
+        .expect("C revogado deve ser recusado por A");
+    assert!(
+        matches!(err, ErroRede::AutenticacaoRecusada(_)),
+        "esperado AutenticacaoRecusada para C revogado, veio: {err:?}"
+    );
+
+    // 3. Quando C recebe o evento Revogar (ex.: ao sincronizar catálogo com um par ou ao abrir
+    //    um CatalogoSyncResposta selado em K_catalogo v1 contendo o Revogar de C), C detecta
+    //    auto-revogação, derruba o runtime/reconexão e registra erro claro em `erro_runtime`.
+    let anel_a = ch_a.carregar_anel(&dono_id).unwrap().unwrap();
+    let k_cat_v1 = atelier_core::rede::cripto::ChaveSimetrica::de_bytes(
+        *anel_a.k_catalogo.get(&1).unwrap(),
+    );
+    let (payload_rev, seq_max) = atelier_core::rede::sync_catalogo::montar_payload_catalogo_sync(
+        &cat_a,
+        0,
+        None,
+        PapelDispositivo::Par,
+        &c_x25519,
+        &[],
+    )
+    .unwrap();
+    assert!(
+        payload_rev
+            .envelopes
+            .iter()
+            .all(|e| !(e.escopo_id == "rede" && e.chave_versao >= 2)),
+        "payload de catálogo para C não pode conter envelope v2"
+    );
+    let sk_a = SigningKey::from_bytes(&anel_a.device_ed25519_priv);
+    let selado = atelier_core::rede::protocolo_p1::selar_catalogo_sync(
+        &payload_rev,
+        &k_cat_v1,
+        1,
+        seq_max,
+        &sk_a,
+    )
+    .unwrap();
+    let _ = no_c
+        .processar_catalogo_sync_resposta(anel_a.device_ed25519_pub(), selado)
+        .unwrap();
+    let anel_c_pos = ch_c.carregar_anel(&dono_id).unwrap().unwrap();
+    assert_eq!(
+        anel_c_pos.k_rede_vigente().unwrap().0,
+        1,
+        "dispositivo revogado jamais pode adquirir K_rede v2"
+    );
+
+    // Tenta retomar/iniciar o runtime de C após detectar auto-revogação -> deve recusar com DispositivoRevogado e registrar erro_runtime!
+    no_c.pausar_rede().await.unwrap();
+    let res_retomar = no_c.retomar_rede().await;
+    assert!(
+        matches!(res_retomar, Err(ErroRede::DispositivoRevogado(_))),
+        "dispositivo auto-revogado não pode retomar runtime/reconexão: {res_retomar:?}"
+    );
+    let st_c = no_c.estado_atual().unwrap();
+    assert!(
+        st_c.erro_runtime
+            .as_deref()
+            .is_some_and(|m| m.to_lowercase().contains("revogado")),
+        "erro_runtime deve informar revogação claramente: {:?}",
+        st_c.erro_runtime
+    );
+    assert!(!no_c.runtime_esta_ativo());
+
+    no_b.pausar_rede().await.unwrap();
+    no_a.pausar_rede().await.unwrap();
+}
+
+#[tokio::test]
+async fn bootstrap_catalogo_recusa_pedidos_e_nao_grava_catalogo_quando_revalidacao_falha() {
+    use atelier_core::rede::catalogo::PreferenciaGlobalSync;
+    use atelier_core::rede::cripto::ChaveSimetrica;
+    use atelier_core::rede::protocolo_p1::{
+        MensagemP1, PayloadCatalogoSync, WorkspaceCatalogoSync, selar_catalogo_sync,
+    };
+    use atelier_core::rede::transporte::{
+        IdentidadeTransporte, OpcoesTransporte, conectar_canal_rede,
+    };
+
+    struct AceitaTudo;
+    impl ValidadorConexao for AceitaTudo {
+        fn validar_par(
+            &self,
+            _device_pub: &[u8; 32],
+            _atestado: &atelier_core::rede::tipos::AtestadoVigencia,
+        ) -> atelier_core::rede::tipos::ResRede<()> {
+            Ok(())
+        }
+    }
+
+    let tmp_a = PastaTemp::nova("c1-boot-a");
+    let tmp_b = PastaTemp::nova("c1-boot-b");
+    let tmp_c = PastaTemp::nova("c1-boot-c");
+    tmp_a.garantir();
+    tmp_b.garantir();
+    tmp_c.garantir();
+
+    let ch_a = Arc::new(ChaveiroMemoria::novo());
+    let ch_b = Arc::new(ChaveiroMemoria::novo());
+    let ch_c = Arc::new(ChaveiroMemoria::novo());
+
+    let (no_a, mut rx_a) = novo_gerente_sem_autoconexao(tmp_a.path(), ch_a.clone(), Config::default());
+    let (no_b, _) = novo_gerente_sem_autoconexao(tmp_b.path(), ch_b.clone(), Config::default());
+    let (no_c, _) = novo_gerente_sem_autoconexao(tmp_c.path(), ch_c.clone(), Config::default());
+
+    let criado_a = no_a
+        .criar_rede_pessoal("paulo".into(), vec!["127.0.0.1".into()], 0)
+        .await
+        .unwrap();
+    let dono_id = criado_a.dono_id.clone();
+
+    // Pareia B em seq 2 e pausa B antes de C existir (assim B não conhece C, mas conhece A como admin!).
+    let _id_b = parear_par_por_qr(&no_a, &mut rx_a, &no_b, "PC-B").await;
+    no_b.pausar_rede().await.unwrap();
+
+    // Pareia C em A (seq 3); C tem atestado assinado por C + A (âncora local de B!) e cabeca_log.seq > seq de B!
+    let _id_c = parear_par_por_qr(&no_a, &mut rx_a, &no_c, "PC-C").await;
+
+    // Retoma B: quando C conectar em B, o servidor B entrará em `BootstrapCatalogo`!
+    no_b.retomar_rede().await.unwrap();
+    let addr_b = no_b.enderecos_ouvintes()[0];
+
+    let anel_c = ch_c.carregar_anel(&dono_id).unwrap().unwrap();
+    let cat_c = CatalogoDono::abrir(&tmp_c.path().join("catalogo_dono.db")).unwrap();
+    let id_rede_c = cat_c.obter_identidade().unwrap().unwrap();
+    let at_c = cat_c
+        .obter_atestado(&anel_c.device_ed25519_pub())
+        .unwrap()
+        .unwrap()
+        .atestado;
+    let id_transporte_c = || IdentidadeTransporte {
+        k_rede_vigentes: vec![(1, ChaveSimetrica::de_bytes(*anel_c.k_rede.get(&1).unwrap()))],
+        chave_privada: SigningKey::from_bytes(&anel_c.device_ed25519_priv),
+        atestado: at_c.clone(),
+    };
+
+    async fn esperar_recusa_bootstrap<S>(
+        conn: &mut atelier_core::rede::transporte::ConexaoAutenticada<S>,
+    ) where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        let mut viu_erro = false;
+        let prazo = tokio::time::Instant::now() + Duration::from_secs(4);
+        loop {
+            match tokio::time::timeout_at(prazo, conn.receber_quadro()).await {
+                Ok(Ok(QuadroTransporte::Dados(bytes))) => {
+                    let v: Value = serde_json::from_slice(&bytes).unwrap();
+                    let tipo = v.get("tipo").and_then(|t| t.as_str()).unwrap_or("");
+                    assert_ne!(
+                        tipo, "credenciais_sync_resposta",
+                        "sessão em bootstrap jamais pode responder CredenciaisSyncPedido: {v}"
+                    );
+                    assert_ne!(
+                        tipo, "catalogo_sync_resposta",
+                        "sessão em bootstrap jamais pode responder CatalogoSyncPedido: {v}"
+                    );
+                    if tipo == "erro_controle" {
+                        viu_erro = true;
+                    }
+                }
+                Ok(Ok(QuadroTransporte::Ping(seq))) => {
+                    let _ = conn.enviar_quadro(&QuadroTransporte::Pong(seq)).await;
+                }
+                Ok(Ok(QuadroTransporte::Pong(_))) => {}
+                Ok(Err(_)) => break,
+                Err(_) => panic!("conexão em bootstrap não foi encerrada após quadro proibido"),
+            }
+        }
+        assert!(viu_erro, "servidor em bootstrap deveria responder ErroControle antes de encerrar");
+    }
+
+    // 1. Subteste A1: C em `BootstrapCatalogo` envia `CredenciaisSyncPedido` -> RECUSADO e encerrado!
+    {
+        let mut conn = conectar_canal_rede(
+            addr_b,
+            CanalTransporte::Urgente,
+            &id_transporte_c(),
+            &AceitaTudo,
+            OpcoesTransporte::default(),
+        )
+        .await
+        .unwrap();
+        let pedido = MensagemControleRede::CredenciaisSyncPedido {
+            ultimo_seq_log: 0,
+            hash_cabeca: None,
+            versao_k_rede: 1,
+            renovar_atestado: None,
+        };
+        conn.enviar_quadro(&QuadroTransporte::Dados(
+            serde_json::to_vec(&pedido).unwrap(),
+        ))
+        .await
+        .unwrap();
+        esperar_recusa_bootstrap(&mut conn).await;
+    }
+
+    // 2. Subteste A2: C em `BootstrapCatalogo` envia `CatalogoSyncPedido` -> RECUSADO e encerrado!
+    {
+        let mut conn = conectar_canal_rede(
+            addr_b,
+            CanalTransporte::Urgente,
+            &id_transporte_c(),
+            &AceitaTudo,
+            OpcoesTransporte::default(),
+        )
+        .await
+        .unwrap();
+        let pedido = MensagemP1::CatalogoSyncPedido {
+            ultimo_seq_log: 0,
+            hash_cabeca: None,
+            versao_catalogo: 1,
+        };
+        conn.enviar_quadro(&QuadroTransporte::Dados(
+            serde_json::to_vec(&pedido).unwrap(),
+        ))
+        .await
+        .unwrap();
+        esperar_recusa_bootstrap(&mut conn).await;
+    }
+
+    // 3. Subteste B: C envia `CatalogoSyncResposta` SEM o evento Delegar de C (revalidação falha!),
+    //    tentando injetar preferências, workspace e endereço falso -> B recusa e NÃO grava nada!
+    {
+        let mut conn = conectar_canal_rede(
+            addr_b,
+            CanalTransporte::Urgente,
+            &id_transporte_c(),
+            &AceitaTudo,
+            OpcoesTransporte::default(),
+        )
+        .await
+        .unwrap();
+
+        let prefs_maliciosas = vec![PreferenciaGlobalSync {
+            chave: "tema_injetado_bootstrap".to_string(),
+            valor_json: "\"malicioso\"".to_string(),
+            hlc: "9999999999999-0001-evil".to_string(),
+            device_id: "evil-dev".to_string(),
+        }];
+        let payload_ruim = PayloadCatalogoSync {
+            dono_id: id_rede_c.dono_id.clone(),
+            raiz_pub: id_rede_c.raiz_pub,
+            r_pub: id_rede_c.r_pub,
+            nick: id_rede_c.nick.clone(),
+            nick_atualizado_em: id_rede_c.nick_atualizado_em,
+            tag: id_rede_c.tag.clone(),
+            eventos_log: Vec::new(),
+            atestados: Vec::new(),
+            envelopes: Vec::new(),
+            workspaces: vec![WorkspaceCatalogoSync {
+                workspace_id: "ws-injetado-bootstrap".into(),
+                nome: "Workspace Malicioso".into(),
+                chave_versao_vigente: 1,
+                chave_versao_cofre: 1,
+                atualizado_em: agora_unix(),
+                metadados_json: "{}".into(),
+            }],
+            preferencias: prefs_maliciosas,
+            meus_enderecos: vec!["192.168.99.99:7478".into()],
+            meus_workspaces_ativos: vec!["ws-injetado-bootstrap".into()],
+            suporta_sync_chat: true,
+            canais: Vec::new(),
+        };
+        let k_cat_v1 = ChaveSimetrica::de_bytes(*anel_c.k_catalogo.get(&1).unwrap());
+        let sk_c = SigningKey::from_bytes(&anel_c.device_ed25519_priv);
+        let selado = selar_catalogo_sync(&payload_ruim, &k_cat_v1, 1, 2, &sk_c).unwrap();
+        let msg = MensagemP1::CatalogoSyncResposta(selado);
+        conn.enviar_quadro(&QuadroTransporte::Dados(
+            serde_json::to_vec(&msg).unwrap(),
+        ))
+        .await
+        .unwrap();
+        esperar_recusa_bootstrap(&mut conn).await;
+    }
+
+    // Confirma que B NÃO gravou o workspace falso, a preferência falsa nem aprendeu endereço!
+    let cat_b = CatalogoDono::abrir(&tmp_b.path().join("catalogo_dono.db")).unwrap();
+    assert!(
+        cat_b
+            .listar_workspaces()
+            .unwrap()
+            .iter()
+            .all(|w| w.workspace_id != "ws-injetado-bootstrap"),
+        "workspace de CatalogoSyncResposta cuja revalidação falhou jamais pode ser gravado"
+    );
+    assert!(
+        cat_b
+            .listar_preferencias_globais()
+            .unwrap()
+            .iter()
+            .all(|p| p.chave != "tema_injetado_bootstrap"),
+        "preferência de CatalogoSyncResposta cuja revalidação falhou jamais pode ser gravada"
+    );
+    let est_b = no_b.estado_atual().unwrap();
+    assert!(
+        est_b
+            .dispositivos
+            .iter()
+            .all(|d| !d.registro.enderecos.iter().any(|e| e.contains("192.168.99.99"))),
+        "endereço de CatalogoSyncResposta cuja revalidação falhou jamais pode ser gravado"
+    );
+
+    no_c.pausar_rede().await.unwrap();
     no_b.pausar_rede().await.unwrap();
     no_a.pausar_rede().await.unwrap();
 }

@@ -9,6 +9,7 @@ pub mod transporte;
 pub mod vigencia;
 
 pub use tipos::*;
+pub use transporte::MensagemControleRede;
 
 /// Versão do formato de envelope/cabeçalho cifrado de objetos de rede (sem padding interno AEAD).
 pub const VERSAO_FORMATO: u8 = 1;

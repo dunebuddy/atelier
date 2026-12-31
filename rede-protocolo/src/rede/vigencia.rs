@@ -147,7 +147,7 @@ pub fn verificar_atestado(
 ) -> ResRede<()> {
     // 1. Confere dono_id.
     if atestado.dono_id != dono_id_esperado {
-        return Err(ErroRede::VigenciaInvalida(format!(
+        return Err(ErroRede::DonoDivergente(format!(
             "dono_id divergente no atestado: esperado '{dono_id_esperado}', recebido '{}'",
             atestado.dono_id
         )));
@@ -436,6 +436,127 @@ pub fn pode_admin_renovar_vencido(
 
     verificar_assinatura_bytes(&sig_propria.assinante_pub, &sig_propria.assinatura, &mensagem)
         .is_ok()
+}
+
+/// Avalia se um `AtestadoVigencia` pode ser aceito em modo restrito `BootstrapCatalogo` no canal
+/// `Urgente` quando o catálogo local está atrasado (ex.: testemunha recém-delegada ou novo `Par`
+/// delegado por um `admin` já conhecido enquanto este nó estava offline).
+///
+/// Retorna `true` **somente** se:
+/// 1. `atestado.dono_id == dono_id_esperado`;
+/// 2. Janela de tempo válida (`emitido_em <= agora_secs + 5min`, `expira_em > agora_secs`,
+///    duração `> 0` e `<= papel.teto_vigencia_segs()`);
+/// 3. `estado_local.cabeca_log.seq > 0` e `atestado.cabeca_log.seq > estado_local.cabeca_log.seq`;
+/// 4. Nem `atestado.device_pub` nem qualquer `assinante_pub` está em `estado_local.revogados` ou
+///    com status `Suspenso`/`Aposentado` em `estado_local`;
+/// 5. Assinatura Ed25519 própria de `atestado.device_pub` é válida + há ao menos outra assinatura
+///    Ed25519 matematicamente válida (todas válidas e sem duplicatas), **e** (`atestado.device_pub`
+///    já é `Par`/`Librarian` `Ativo` em `estado_local` **ou** uma das assinaturas é de um `admin`
+///    `Ativo` / `raiz_pub` em `estado_local`).
+pub fn pode_aceitar_para_bootstrap_catalogo(
+    atestado: &AtestadoVigencia,
+    estado_local: &EstadoConfianca,
+    dono_id_esperado: &str,
+    agora_secs: i64,
+) -> bool {
+    // 1. Mesmo dono_id.
+    if atestado.dono_id != dono_id_esperado {
+        return false;
+    }
+
+    // 2. Janela temporal válida.
+    if atestado.emitido_em > agora_secs.saturating_add(TOLERANCIA_RELOGIO_SEGS) {
+        return false;
+    }
+    if atestado.expira_em <= agora_secs {
+        return false;
+    }
+    let Some(duracao) = atestado.expira_em.checked_sub(atestado.emitido_em) else {
+        return false;
+    };
+    if duracao <= 0 || duracao > atestado.papel.teto_vigencia_segs() {
+        return false;
+    }
+
+    // 3. Log local inicializado e cabeça remota estritamente mais nova.
+    if estado_local.cabeca_log.seq <= 0 || atestado.cabeca_log.seq <= estado_local.cabeca_log.seq {
+        return false;
+    }
+
+    // 4. Nem o dispositivo nem qualquer assinante está revogado/suspenso/aposentado localmente.
+    let bloqueado_local = |pk: &[u8; 32]| -> bool {
+        if *pk == estado_local.raiz_pub {
+            return false;
+        }
+        if estado_local.revogados.contains(pk) {
+            return true;
+        }
+        estado_local.dispositivos.get(pk).is_some_and(|r| {
+            matches!(
+                r.status,
+                EstadoDispositivo::Revogado
+                    | EstadoDispositivo::Suspenso
+                    | EstadoDispositivo::Aposentado
+            )
+        })
+    };
+
+    if bloqueado_local(&atestado.device_pub) {
+        return false;
+    }
+
+    // Se o dispositivo já consta no estado local, o papel apresentado no atestado não pode
+    // divergir do papel registrado (impede que Companion/Librarian finja papel Par no bootstrap).
+    if let Some(reg) = estado_local.dispositivos.get(&atestado.device_pub)
+        && atestado.papel != reg.papel
+    {
+        return false;
+    }
+
+    // 5. Assinatura própria + ao menos outra assinatura Ed25519 matematicamente válida,
+    //    e ancoragem local (device_pub já é Par/Librarian Ativo OU algum assinante é admin Ativo/raiz_pub).
+    if atestado.assinaturas.len() < 2 {
+        return false;
+    }
+
+    let mensagem = atestado.bytes_para_assinar();
+    let mut vistos: BTreeSet<[u8; 32]> = BTreeSet::new();
+    let mut tem_propria = false;
+    let mut tem_outra_valida = false;
+    let mut tem_ancora_assinante = false;
+
+    for sig in &atestado.assinaturas {
+        if !vistos.insert(sig.assinante_pub) {
+            return false;
+        }
+        if bloqueado_local(&sig.assinante_pub) {
+            return false;
+        }
+        if verificar_assinatura_bytes(&sig.assinante_pub, &sig.assinatura, &mensagem).is_err() {
+            return false;
+        }
+        if sig.assinante_pub == atestado.device_pub {
+            tem_propria = true;
+        } else {
+            tem_outra_valida = true;
+            if sig.assinante_pub == estado_local.raiz_pub
+                || estado_local.eh_admin_ativo(&sig.assinante_pub)
+            {
+                tem_ancora_assinante = true;
+            }
+        }
+    }
+
+    if !tem_propria || !tem_outra_valida {
+        return false;
+    }
+
+    let dev_conhecido_par_ou_lib = estado_local.dispositivos.get(&atestado.device_pub).is_some_and(|r| {
+        r.status == EstadoDispositivo::Ativo
+            && matches!(r.papel, PapelDispositivo::Par | PapelDispositivo::Librarian)
+    });
+
+    dev_conhecido_par_ou_lib || tem_ancora_assinante
 }
 
 fn eh_testemunha_valida(
@@ -1169,5 +1290,207 @@ mod testes {
             verificar_atestado_com_testemunhas(&at_b, &estado, &ativos, t_a_expirado),
             Err(ErroRede::VigenciaInvalida(_))
         ));
+    }
+
+    #[test]
+    fn verificar_atestado_retorna_dono_divergente_e_bootstrap_catalogo_respeita_todas_as_regras() {
+        let raiz = chave(101);
+        let par_a = chave(102);
+        let par_b = chave(103);
+        let par_c = chave(104);
+        let intruso = chave(105);
+        let raiz_pub = raiz.verifying_key().to_bytes();
+        let a_pub = par_a.verifying_key().to_bytes();
+        let b_pub = par_b.verifying_key().to_bytes();
+
+        let e1 = EventoLogDispositivos::criar_delegar(
+            1,
+            [0u8; 32],
+            a_pub,
+            &payload("a", "PC A", PapelDispositivo::Par, &["admin"]),
+            "2026-12-18T10:00:00Z",
+            &raiz,
+        )
+        .unwrap();
+        let e2 = EventoLogDispositivos::criar_delegar(
+            2,
+            e1.hash,
+            b_pub,
+            &payload("b", "PC B", PapelDispositivo::Par, &["admin"]),
+            "2026-12-18T10:01:00Z",
+            &par_a,
+        )
+        .unwrap();
+        let estado_local = reconstruir_estado(&raiz_pub, &[e1.clone(), e2.clone()]).unwrap();
+
+        // Dono divergente -> ErroRede::DonoDivergente
+        let at_outro_dono = criar_atestado_inicial(
+            "outro-dono",
+            PapelDispositivo::Par,
+            vec!["admin".into()],
+            estado_local.cabeca_log,
+            T0,
+            &par_a,
+            &raiz,
+        )
+        .unwrap();
+        assert!(matches!(
+            verificar_atestado(&at_outro_dono, &estado_local, DONO, &raiz_pub, T0 + 10),
+            Err(ErroRede::DonoDivergente(_))
+        ));
+        assert!(!pode_aceitar_para_bootstrap_catalogo(
+            &at_outro_dono,
+            &estado_local,
+            DONO,
+            T0 + 10
+        ));
+
+        let cabeca_nova = CabecaLog {
+            seq: 5,
+            hash: [0xEE; 32],
+        };
+
+        // Caso 1: Par A (já conhecido ativo) testemunhado por Par C (novo, desconhecido em estado_local) -> ACEITO!
+        let mut at_a_por_c = criar_atestado_renovacao(
+            DONO,
+            PapelDispositivo::Par,
+            vec!["admin".into()],
+            cabeca_nova,
+            T0 + 100,
+            &par_a,
+        )
+        .unwrap();
+        assinar_atestado(&mut at_a_por_c, &par_c);
+        assert!(pode_aceitar_para_bootstrap_catalogo(
+            &at_a_por_c,
+            &estado_local,
+            DONO,
+            T0 + 110
+        ));
+
+        // Caso 2: Par C (novo, desconhecido em estado_local) assinado por Par A (admin ativo local) -> ACEITO!
+        let mut at_c_por_a = criar_atestado_renovacao(
+            DONO,
+            PapelDispositivo::Par,
+            vec!["admin".into()],
+            cabeca_nova,
+            T0 + 100,
+            &par_c,
+        )
+        .unwrap();
+        assinar_atestado(&mut at_c_por_a, &par_a);
+        assert!(pode_aceitar_para_bootstrap_catalogo(
+            &at_c_por_a,
+            &estado_local,
+            DONO,
+            T0 + 110
+        ));
+
+        // Negativo: seq <= estado_local.cabeca_log.seq -> RECUSADO
+        let mut at_seq_igual = at_a_por_c.clone();
+        at_seq_igual.cabeca_log = estado_local.cabeca_log;
+        at_seq_igual.assinaturas.clear();
+        assinar_atestado(&mut at_seq_igual, &par_a);
+        assinar_atestado(&mut at_seq_igual, &par_c);
+        assert!(!pode_aceitar_para_bootstrap_catalogo(
+            &at_seq_igual,
+            &estado_local,
+            DONO,
+            T0 + 110
+        ));
+
+        // Negativo: expirado -> RECUSADO
+        assert!(!pode_aceitar_para_bootstrap_catalogo(
+            &at_a_por_c,
+            &estado_local,
+            DONO,
+            at_a_por_c.expira_em + 1
+        ));
+
+        // Negativo: sem âncora local (dois desconhecidos: par_c + intruso) -> RECUSADO
+        let mut at_sem_ancora = criar_atestado_renovacao(
+            DONO,
+            PapelDispositivo::Par,
+            vec!["admin".into()],
+            cabeca_nova,
+            T0 + 100,
+            &par_c,
+        )
+        .unwrap();
+        assinar_atestado(&mut at_sem_ancora, &intruso);
+        assert!(!pode_aceitar_para_bootstrap_catalogo(
+            &at_sem_ancora,
+            &estado_local,
+            DONO,
+            T0 + 110
+        ));
+
+        // Negativo: assinante revogado localmente -> RECUSADO
+        let e3_rev_b = EventoLogDispositivos::criar_revogar(
+            3,
+            e2.hash,
+            b_pub,
+            &PayloadRevogar {
+                envelopes_hashes: vec![[0x77; 32]],
+                ..Default::default()
+            },
+            "2026-12-18T10:02:00Z",
+            &par_a,
+        )
+        .unwrap();
+        let estado_rev =
+            reconstruir_estado(&raiz_pub, &[e1.clone(), e2.clone(), e3_rev_b]).unwrap();
+        let mut at_c_por_b_rev = criar_atestado_renovacao(
+            DONO,
+            PapelDispositivo::Par,
+            vec!["admin".into()],
+            cabeca_nova,
+            T0 + 100,
+            &par_c,
+        )
+        .unwrap();
+        assinar_atestado(&mut at_c_por_b_rev, &par_b);
+        assert!(!pode_aceitar_para_bootstrap_catalogo(
+            &at_c_por_b_rev,
+            &estado_rev,
+            DONO,
+            T0 + 110
+        ));
+
+        // Negativo (C1.5): dispositivo já conhecido como Companion tentando apresentar atestado com papel Par -> RECUSADO
+        let comp = SigningKey::from_bytes(&[0xC5; 32]);
+        let comp_pub = comp.verifying_key().to_bytes();
+        let e_comp = EventoLogDispositivos::criar_delegar(
+            3,
+            e2.hash,
+            comp_pub,
+            &payload("comp-1", "Celular", PapelDispositivo::Companion, &["assinar"]),
+            "2026-12-18T10:02:00Z",
+            &par_a,
+        )
+        .unwrap();
+        let estado_com_comp = reconstruir_estado(&raiz_pub, &[e1, e2, e_comp]).unwrap();
+        let mut at_comp_fingindo_par = criar_atestado_renovacao(
+            DONO,
+            PapelDispositivo::Par,
+            vec!["admin".into()],
+            CabecaLog {
+                seq: 10,
+                hash: [0xDD; 32],
+            },
+            T0 + 100,
+            &comp,
+        )
+        .unwrap();
+        assinar_atestado(&mut at_comp_fingindo_par, &par_a);
+        assert!(
+            !pode_aceitar_para_bootstrap_catalogo(
+                &at_comp_fingindo_par,
+                &estado_com_comp,
+                DONO,
+                T0 + 110
+            ),
+            "dispositivo conhecido com papel diferente não pode ser aceito no bootstrap_catalogo"
+        );
     }
 }

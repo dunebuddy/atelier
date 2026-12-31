@@ -1,5 +1,6 @@
 package br.com.atelier.companion.platform.network
 
+import br.com.atelier.companion.data.wire.registrarLogCompanion
 import br.com.atelier.companion.model.DesafioIngresso
 import br.com.atelier.companion.platform.security.CofreEstadoTransporte
 import kotlinx.coroutines.CancellationException
@@ -97,7 +98,17 @@ class PonteTransporteUniFfi(
     private val _ultimoErro = MutableStateFlow<ErroTransporte?>(null)
     val ultimoErro: StateFlow<ErroTransporte?> = _ultimoErro
 
+    private val _falhasAutenticacaoConsecutivas = MutableStateFlow(0)
+    val falhasAutenticacaoConsecutivas: StateFlow<Int> = _falhasAutenticacaoConsecutivas
+
+    override val ultimoCodigoErro: CodigoErroTransporte?
+        get() = _ultimoErro.value?.codigo
+
+    override val precisaReparear: Boolean
+        get() = _ultimoErro.value?.codigo?.exigeNovoPareamento() == true
+
     private val discagem = Mutex()
+    private var identidadeInformada = false
 
     /** Computador escolhido à mão (Multi-PC): reconexões tentam ele primeiro e, se falhar, qualquer um. */
     @Volatile private var parPreferido: String? = null
@@ -238,7 +249,14 @@ class PonteTransporteUniFfi(
                     _conectado.first { it }
                     val quadro =
                         try {
-                            nativo.receberQuadroUrgente(esperaEscutaMs)
+                            try {
+                                nativo.receberQuadroUrgente(esperaEscutaMs)
+                            } finally {
+                                discagem.withLock {
+                                    // O canal pode cair junto com o push. Só o despareamento invalida o cofre.
+                                    if (identidadeInformada) persistirEstadoAtualizado()
+                                }
+                            }
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: ErroTransporte) {
@@ -304,9 +322,15 @@ class PonteTransporteUniFfi(
     }
 
     /** Desconecta e apaga identidade, estado e a chave do Keystore. */
-    fun desparear() {
-        desconectar()
-        cofre.apagarTudo()
+    suspend fun desparear() = withContext(io) {
+        discagem.withLock {
+            desconectar()
+            nativo.tomarEstadoAtualizadoJson()
+            cofre.apagarTudo()
+            identidadeInformada = false
+            _ultimoErro.value = null
+            _falhasAutenticacaoConsecutivas.value = 0
+        }
     }
 
     /**
@@ -318,6 +342,18 @@ class PonteTransporteUniFfi(
         par: String? = parPreferido,
         recuarParaQualquer: Boolean = true,
     ) {
+        if (!identidadeInformada) {
+            try {
+                cofre.lerIdentidade()?.let { nativo.informarIdentidadeJson(it) }
+                identidadeInformada = true
+            } catch (t: Throwable) {
+                registrarLogCompanion(
+                    "informar_identidade",
+                    "estado=falha erro=${t.javaClass.simpleName}",
+                    falha = true,
+                )
+            }
+        }
         val info =
             try {
                 nativo.conectarPar(estadoJson, par, emptyList())
@@ -325,14 +361,35 @@ class PonteTransporteUniFfi(
                 if (par == null || !recuarParaQualquer) throw e
                 parPreferido = null
                 nativo.conectarPar(estadoJson, null, emptyList())
+            } finally {
+                persistirEstadoAtualizado()
             }
         _conexao.value = info
         _ultimoErro.value = null
+        _falhasAutenticacaoConsecutivas.value = 0
         _conectado.value = true
     }
 
+    private fun persistirEstadoAtualizado() {
+        val atualizado = runCatching { nativo.tomarEstadoAtualizadoJson() }.getOrNull() ?: return
+        try {
+            cofre.salvarEstado(atualizado)
+        } catch (t: Throwable) {
+            registrarLogCompanion(
+                "salvar_estado",
+                "estado=falha erro=${t.javaClass.simpleName}",
+                falha = true,
+            )
+        }
+    }
+
     private fun registrarFalha(e: ErroTransporte) {
-        _ultimoErro.value = e
+        if (!precisaReparear) _ultimoErro.value = e
+        if (e.codigo == CodigoErroTransporte.AUTENTICACAO_RECUSADA) {
+            _falhasAutenticacaoConsecutivas.value += 1
+        } else if (e.codigo != CodigoErroTransporte.DESCONECTADO) {
+            _falhasAutenticacaoConsecutivas.value = 0
+        }
         if (e.codigo == CodigoErroTransporte.DESCONECTADO || !nativo.estaConectado()) {
             // Uma queda atrasada de uma conexão antiga não pode derrubar a nova.
             _conectado.value = nativo.estaConectado()
@@ -347,6 +404,11 @@ class PonteTransporteUniFfi(
             _conectado.value = false
             _conexao.value = null
             _ultimoErro.value = e
+            if (e.codigo == CodigoErroTransporte.AUTENTICACAO_RECUSADA) {
+                _falhasAutenticacaoConsecutivas.value += 1
+            } else {
+                _falhasAutenticacaoConsecutivas.value = 0
+            }
             false
         }
 }

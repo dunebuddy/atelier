@@ -3044,6 +3044,14 @@ impl RedeGerente {
                 ),
             ));
         }
+        // M1: O Companion só envia `CompanionHello` depois de `abrirConexao` ter persistido o
+        // estado atualizado no Keystore; só aqui elevamos `min_k_rede_versao` deste celular.
+        if let Some(v_rede) = self.k_rede_versao_conexao_urgente(&par_pub)
+            && v_rede > 0
+            && let Ok(cat) = super::catalogo::CatalogoDono::abrir(&self.caminho_catalogo())
+        {
+            let _ = cat.registrar_versao_k_rede_confirmada(&par_pub, v_rede);
+        }
         let escopos_detalhe = self.escopos_detalhe(&bancs);
         let dev = DeviceLocal::carregar_ou_criar_em(&self.pasta_atelier).map_err(erro_interno)?;
         let ids_visiveis: Vec<String> = escopos_detalhe.iter().map(|e| e.id.clone()).collect();

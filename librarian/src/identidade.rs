@@ -9,13 +9,14 @@
 //! No volume (`0o700`): `identidade/device.ed25519`, `identidade/device.x25519` (`0o600`) e
 //! `donos/<dono_id>/membro.json` (`0o600`).
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use atelier_core::rede::cripto::{ChaveSimetrica, abrir_envelope_chave};
 use atelier_core::rede::log_dispositivos::{EventoLogDispositivos, reconstruir_estado};
 use atelier_core::rede::pareamento::{PacoteBoasVindas, SolicitacaoDelegacao};
-use atelier_core::rede::transporte::IdentidadeTransporte;
+use atelier_core::rede::transporte::{IdentidadeTransporte, MAX_HISTORICO_K_REDE_TRANSPORTE};
 use atelier_core::rede::vigencia::assinar_atestado;
 use atelier_core::rede::{
     AtestadoVigencia, EnvelopeChave, ErroRede, EstadoDispositivo, PapelDispositivo, ResRede, TipoChave,
@@ -267,6 +268,7 @@ impl IdentidadeLibrarian {
                 })
                 .collect(),
             piso_seq_log,
+            min_k_rede_por_dispositivo: BTreeMap::new(),
         })
     }
 }
@@ -309,6 +311,9 @@ pub struct Membro {
     k_rede: Vec<ChaveRedeArquivada>,
     #[serde(default)]
     pub piso_seq_log: i64,
+    /// Piso anti-downgrade de versão `K_rede` confirmada por dispositivo (`hex(device_pub) -> versao`).
+    #[serde(default)]
+    pub min_k_rede_por_dispositivo: BTreeMap<String, u32>,
 }
 
 impl std::fmt::Debug for Membro {
@@ -375,67 +380,79 @@ impl Membro {
         self.k_rede.iter().map(|k| k.versao).max().unwrap_or(0)
     }
 
-    /// Rotaciona `K_rede` para uma versão estritamente superior.
-    ///
-    /// Se `carencia_anterior_ate` for `Some(ts)`, mantém apenas a versão vigente anterior até `ts`
-    /// (carência curta para conexões em trânsito); caso contrário, substitui imediatamente.
+    /// Piso anti-downgrade de `K_rede` já confirmado para `device_pub` (`0` se nunca autenticou).
+    pub fn obter_min_k_rede(&self, device_pub: &[u8; 32]) -> u32 {
+        self.min_k_rede_por_dispositivo
+            .get(&hex(device_pub))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Registra monotonicamente (`MAX`) a versão de `K_rede` confirmada por `device_pub`.
+    /// Retorna `true` se o piso efetivamente subiu (e precisa ser salvo em `membro.json`).
+    pub fn registrar_min_k_rede(&mut self, device_pub: &[u8; 32], versao: u32) -> bool {
+        if versao == 0 {
+            return false;
+        }
+        let chave = hex(device_pub);
+        let atual = self.min_k_rede_por_dispositivo.get(&chave).copied().unwrap_or(0);
+        if versao > atual {
+            self.min_k_rede_por_dispositivo.insert(chave, versao);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Rotaciona `K_rede` para uma versão estritamente superior, retendo até
+    /// [`MAX_HISTORICO_K_REDE_TRANSPORTE`] (128) versões históricas sem expirar por tempo
+    /// (protegido pelo piso anti-downgrade por dispositivo).
     /// Retorna `Ok(true)` se houve atualização ou `Ok(false)` se `nova_versao <= atual`.
     pub fn rotacionar_k_rede(
         &mut self,
         nova_versao: u32,
         nova_chave: [u8; 32],
-        carencia_anterior_ate: Option<i64>,
+        _carencia_anterior_ate: Option<i64>,
     ) -> ResRede<bool> {
         let atual = self.versao_k_rede_atual();
         if nova_versao <= atual {
             return Ok(false);
         }
-        let anterior = if let Some(ate) = carencia_anterior_ate {
-            self.k_rede
-                .iter()
-                .max_by_key(|k| k.versao)
-                .cloned()
-                .map(|mut prev| {
-                    prev.carencia_ate = Some(ate);
-                    prev
-                })
-        } else {
-            None
-        };
-        self.k_rede.clear();
-        if let Some(prev) = anterior {
-            self.k_rede.push(prev);
+        // Limpa eventual carencia_ate legada das chaves históricas retidas.
+        for k in &mut self.k_rede {
+            k.carencia_ate = None;
         }
         self.k_rede.push(ChaveRedeArquivada {
             versao: nova_versao,
             chave_hex: hex(&nova_chave),
             carencia_ate: None,
         });
+        self.k_rede.sort_by(|a, b| b.versao.cmp(&a.versao));
+        self.k_rede.dedup_by_key(|k| k.versao);
+        self.k_rede.truncate(MAX_HISTORICO_K_REDE_TRANSPORTE);
         Ok(true)
     }
 
-    /// Identidade pronta para o transporte mTLS (anel de `K_rede` vigente + chave de assinatura + atestado).
+    /// Identidade pronta para o transporte mTLS (anel histórico de até 128 versões de `K_rede`
+    /// em ordem decrescente + chave de assinatura + atestado).
     pub fn para_transporte(&self, identidade: &IdentidadeLibrarian) -> ResRede<IdentidadeTransporte> {
         self.para_transporte_em(identidade, agora_unix())
     }
 
-    /// Variante de [`Membro::para_transporte`] com relógio explícito (filtra chaves fora da carência).
+    /// Variante de [`Membro::para_transporte`] com relógio explícito (retém todas as versões
+    /// históricas até [`MAX_HISTORICO_K_REDE_TRANSPORTE`] em ordem decrescente).
     pub fn para_transporte_em(
         &self,
         identidade: &IdentidadeLibrarian,
-        agora_secs: i64,
+        _agora_secs: i64,
     ) -> ResRede<IdentidadeTransporte> {
-        let mut anel = Vec::new();
-        for k in &self.k_rede {
-            if k.carencia_ate.is_some_and(|ate| agora_secs > ate) {
-                continue;
-            }
+        let mut ordenadas = self.k_rede.clone();
+        ordenadas.sort_by(|a, b| b.versao.cmp(&a.versao));
+        ordenadas.dedup_by_key(|k| k.versao);
+        ordenadas.truncate(MAX_HISTORICO_K_REDE_TRANSPORTE);
+        let mut anel = Vec::with_capacity(ordenadas.len());
+        for k in &ordenadas {
             anel.push((k.versao, ChaveSimetrica::de_bytes(de_hex_32(&k.chave_hex)?)));
-        }
-        if anel.is_empty()
-            && let Some(ultima) = self.k_rede.iter().max_by_key(|k| k.versao)
-        {
-            anel.push((ultima.versao, ChaveSimetrica::de_bytes(de_hex_32(&ultima.chave_hex)?)));
         }
         Ok(IdentidadeTransporte {
             k_rede_vigentes: anel,

@@ -338,6 +338,9 @@ pub struct EstadoConfianca {
     pub historico_hashes: BTreeMap<i64, [u8; 32]>,
     /// Mapa `{ dispositivo -> conjunto de endossantes (raiz ou admins que assinaram Delegar) }`.
     pub endossantes: BTreeMap<[u8; 32], BTreeSet<[u8; 32]>>,
+    /// Piso mínimo de versão de `K_rede` comprovadamente alcançado por cada dispositivo no log
+    /// (anti-downgrade: atualizado em `Delegar` para o alvo e em qualquer evento assinado por `ator_pub != raiz_pub`).
+    pub piso_k_rede_dispositivo: BTreeMap<[u8; 32], u32>,
     /// Conjunto de `admin`s removidos por `Revogar` assinado por outro `admin` (não pela raiz).
     /// Enquanto não vazio, bloqueia permanentemente o modo solo até intervenção da `raiz_pub`.
     pub admins_revogados_por_admin: BTreeSet<[u8; 32]>,
@@ -364,6 +367,7 @@ impl EstadoConfianca {
             revogados: BTreeSet::new(),
             historico_hashes: BTreeMap::new(),
             endossantes: BTreeMap::new(),
+            piso_k_rede_dispositivo: BTreeMap::new(),
             admins_revogados_por_admin: BTreeSet::new(),
             ultimo_arbitrar_seq: None,
             sinal_atencao: false,
@@ -1012,6 +1016,13 @@ fn aplicar_evento(
                 eh_genese,
                 evento.seq,
             )?;
+
+            let v_rede_delegar = estado.chave_versao_vigente.get("rede").copied().unwrap_or(1);
+            estado
+                .piso_k_rede_dispositivo
+                .entry(alvo_pub)
+                .and_modify(|v| *v = (*v).max(v_rede_delegar))
+                .or_insert(v_rede_delegar);
         }
 
         TipoEventoLog::Aposentar => {
@@ -1280,6 +1291,15 @@ fn aplicar_evento(
                 evento.seq,
             )?;
         }
+    }
+
+    if !eh_raiz {
+        let v_rede_apos_evento = estado.chave_versao_vigente.get("rede").copied().unwrap_or(1);
+        estado
+            .piso_k_rede_dispositivo
+            .entry(evento.ator_pub)
+            .and_modify(|v| *v = (*v).max(v_rede_apos_evento))
+            .or_insert(v_rede_apos_evento);
     }
 
     Ok(())
@@ -3077,5 +3097,90 @@ mod testes {
             mesclar_cadeias(&raiz_pub, &cadeia_b, &cadeia_rev_b).unwrap(),
             ResultadoMescla::Conflito { .. }
         ));
+    }
+
+    #[test]
+    fn piso_k_rede_dispositivo_atualiza_em_delegar_e_em_eventos_de_atores_nao_raiz() {
+        let raiz = chave(120);
+        let par_a = chave(121);
+        let par_b = chave(122);
+        let par_c = chave(123);
+        let raiz_pub = raiz.verifying_key().to_bytes();
+        let a_pub = par_a.verifying_key().to_bytes();
+        let b_pub = par_b.verifying_key().to_bytes();
+        let c_pub = par_c.verifying_key().to_bytes();
+
+        let mut p_a = payload_dispositivo("a", "PC A", PapelDispositivo::Par, &["admin"]);
+        p_a.chaves_versao.insert("rede".into(), 1);
+        let e1 = EventoLogDispositivos::criar_delegar(
+            1,
+            [0u8; 32],
+            a_pub,
+            &p_a,
+            "2026-12-18T10:00:00Z",
+            &raiz,
+        )
+        .unwrap();
+
+        let e2 = EventoLogDispositivos::criar_delegar(
+            2,
+            e1.hash,
+            b_pub,
+            &payload_dispositivo("b", "PC B", PapelDispositivo::Par, &["admin"]),
+            "2026-12-18T10:01:00Z",
+            &par_a,
+        )
+        .unwrap();
+
+        // Rotacionar `rede` para v4 assinado por A -> piso de A sobe para 4, piso de B continua 1.
+        let mut nv = BTreeMap::new();
+        nv.insert("rede".into(), 4);
+        let e3 = EventoLogDispositivos::criar_rotacionar(
+            3,
+            e2.hash,
+            &PayloadRotacionar {
+                nova_chave_versao: nv,
+                envelopes_hashes: vec![[0x44; 32]],
+                ..PayloadRotacionar::default()
+            },
+            "2026-12-18T10:02:00Z",
+            &par_a,
+        )
+        .unwrap();
+
+        // A delega C já com rede em v4 -> piso de C nasce >= 4!
+        let e4 = EventoLogDispositivos::criar_delegar(
+            4,
+            e3.hash,
+            c_pub,
+            &payload_dispositivo("c", "PC C", PapelDispositivo::Par, &["admin"]),
+            "2026-12-18T10:03:00Z",
+            &par_a,
+        )
+        .unwrap();
+
+        let estado = reconstruir_estado(&raiz_pub, &[e1.clone(), e2.clone(), e3.clone(), e4.clone()]).unwrap();
+        assert_eq!(estado.piso_k_rede_dispositivo.get(&a_pub).copied(), Some(4));
+        assert_eq!(estado.piso_k_rede_dispositivo.get(&b_pub).copied(), Some(1));
+        assert_eq!(estado.piso_k_rede_dispositivo.get(&c_pub).copied(), Some(4));
+        assert!(!estado.piso_k_rede_dispositivo.contains_key(&raiz_pub));
+
+        // B assina um Rotacionar de outro escopo depois de convergir -> piso de B sobe para 4.
+        let mut nv_b = BTreeMap::new();
+        nv_b.insert("bancada:ws1".into(), 1);
+        let e5 = EventoLogDispositivos::criar_rotacionar(
+            5,
+            e4.hash,
+            &PayloadRotacionar {
+                nova_chave_versao: nv_b,
+                envelopes_hashes: vec![[0x55; 32]],
+                ..PayloadRotacionar::default()
+            },
+            "2026-12-18T10:04:00Z",
+            &par_b,
+        )
+        .unwrap();
+        let estado2 = reconstruir_estado(&raiz_pub, &[e1, e2, e3, e4, e5]).unwrap();
+        assert_eq!(estado2.piso_k_rede_dispositivo.get(&b_pub).copied(), Some(4));
     }
 }

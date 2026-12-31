@@ -20,11 +20,13 @@ import br.com.atelier.companion.platform.network.UploadIniciadoTransporte
 import br.com.atelier.companion.platform.security.ArmazemBlobs
 import br.com.atelier.companion.platform.security.CifraTransporte
 import java.security.GeneralSecurityException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 /** Cifra reversível de teste (XOR com chave); `apagar` torna os blobs antigos ilegíveis. */
 class CifraFalsa : CifraTransporte {
@@ -46,7 +48,7 @@ class CifraFalsa : CifraTransporte {
 }
 
 class ArmazemMemoria : ArmazemBlobs {
-    val blobs = LinkedHashMap<String, ByteArray>()
+    val blobs = ConcurrentHashMap<String, ByteArray>()
 
     override fun ler(nome: String) = blobs[nome]
 
@@ -66,12 +68,15 @@ class ArmazemMemoria : ArmazemBlobs {
 class NativoFalso : TransporteNativo {
     val recebidos = LinkedBlockingQueue<String>()
     val enviados = CopyOnWriteArrayList<String>()
-    val chamadasConectar = mutableListOf<String>()
+    val chamadasConectar = CopyOnWriteArrayList<String>()
+    val identidadesInformadas = mutableListOf<String>()
+    val estadoAtualizado = AtomicReference<String?>()
+    var aoConectar: () -> Unit = {}
     val chamadasReceber = AtomicInteger()
     val conectado = AtomicBoolean(false)
     var identidadesGeradas = 0
     var erroParear: ErroTransporte? = null
-    var erroConectar: ErroTransporte? = null
+    @Volatile var erroConectar: ErroTransporte? = null
     var erroEnviar: ErroTransporte? = null
     var arquivoP0: ByteArray = ByteArray(0)
     var desparearChamado = false
@@ -104,6 +109,12 @@ class NativoFalso : TransporteNativo {
         return """{"identidade":"segredo-$identidadesGeradas","nome":"$nomeDispositivo"}"""
     }
 
+    override fun informarIdentidadeJson(identidadeJson: String) {
+        identidadesInformadas += identidadeJson
+    }
+
+    override fun tomarEstadoAtualizadoJson(): String? = estadoAtualizado.getAndSet(null)
+
     override fun parearComQr(identidadeJson: String, qrTexto: String, nomeDispositivo: String): EstadoPareado {
         erroParear?.let { throw it }
         return EstadoPareado(
@@ -119,6 +130,7 @@ class NativoFalso : TransporteNativo {
     override fun conectar(estadoJson: String, enderecosOverride: List<String>): InfoConexao {
         chamadasConectar += estadoJson
         erroConectar?.let { throw it }
+        aoConectar()
         conectado.set(true)
         return InfoConexao("127.0.0.1:1", RotaConexao.LAN, "celular-1", "PC do Paulo", "pc-1", 1_900_000_000)
     }
@@ -134,6 +146,7 @@ class NativoFalso : TransporteNativo {
         }
         chamadasConectar += estadoJson
         erroConectar?.let { throw it }
+        aoConectar()
         pcConectado = parDeviceId ?: "pc-1"
         conectado.set(true)
         return InfoConexao(

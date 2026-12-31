@@ -166,6 +166,21 @@ pub fn validar_pacote_descoberta(
     None
 }
 
+/// Valida um pacote UDP de descoberta contra uma lista ordenada de chaves `K_rede`
+/// (da mais nova para a mais antiga), retornando o primeiro anúncio válido.
+pub fn validar_pacote_descoberta_multi(
+    chaves: &[ChaveSimetrica],
+    epoch_atual: u64,
+    pacote: &[u8],
+) -> Option<AnuncioValidado> {
+    for chave in chaves {
+        if let Some(anuncio) = validar_pacote_descoberta(chave.as_bytes(), epoch_atual, pacote) {
+            return Some(anuncio);
+        }
+    }
+    None
+}
+
 /// Filtro anti-replay em memória para nonces recentes de descoberta.
 #[derive(Debug)]
 pub struct FiltroAntiReplay {
@@ -240,7 +255,11 @@ pub struct ParDescoberto {
 /// Mantém `k_rede` em [`ChaveSimetrica`] (`ZeroizeOnDrop` e `Debug` mascarado como `"<oculto>"`).
 #[derive(Clone, Debug)]
 pub struct ConfigDescoberta {
+    /// Chave `K_rede` vigente (usada exclusivamente pelo emissor de anúncios UDP).
     pub k_rede: ChaveSimetrica,
+    /// Conjunto de chaves `K_rede` aceitas pelo receptor (da mais nova para a mais antiga).
+    /// Quando vazio, utiliza apenas `[k_rede]`.
+    pub k_rede_recepcao: Vec<ChaveSimetrica>,
     pub porta_tcp_anunciada: u16,
     pub grupo_multicast: Ipv4Addr,
     pub porta_multicast: u16,
@@ -258,6 +277,7 @@ impl ConfigDescoberta {
         interfaces_ipv4: Vec<Ipv4Addr>,
     ) -> Self {
         Self {
+            k_rede_recepcao: vec![k_rede.clone()],
             k_rede,
             porta_tcp_anunciada,
             grupo_multicast: MULTICAST_IPV4_PADRAO,
@@ -266,6 +286,15 @@ impl ConfigDescoberta {
             intervalo_anuncio: Duration::from_secs(INTERVALO_ANUNCIO_PADRAO_SEGS),
             permitir_loopback: false,
         }
+    }
+
+    /// Configura o anel de chaves `K_rede` aceitas na recepção (ordenadas da mais nova para a mais antiga).
+    /// O emissor continua anunciando exclusivamente com `self.k_rede`.
+    pub fn com_chaves_recepcao(mut self, chaves: Vec<ChaveSimetrica>) -> Self {
+        if !chaves.is_empty() {
+            self.k_rede_recepcao = chaves;
+        }
+        self
     }
 
     fn validar(&self) -> ResRede<()> {
@@ -389,11 +418,16 @@ impl ServicoDescoberta {
         let (tx_descobertos, rx_descobertos) = mpsc::channel(64);
 
         let ips_locais: HashSet<Ipv4Addr> = cfg.interfaces_ipv4.iter().copied().collect();
-        let k_rede_recv = cfg.k_rede.clone();
+        let k_rede_recv_lista: Vec<ChaveSimetrica> = if cfg.k_rede_recepcao.is_empty() {
+            vec![cfg.k_rede.clone()]
+        } else {
+            cfg.k_rede_recepcao.clone()
+        };
         let porta_local = cfg.porta_tcp_anunciada;
         let permitir_loopback = cfg.permitir_loopback;
 
-        // Tarefa receptora: valida tag/época ±1, anti-replay e ignora próprios pacotes.
+        // Tarefa receptora: valida tag/época ±1 (testando da mais nova para a mais antiga),
+        // aplica anti-replay e ignora próprios pacotes.
         let tarefa_recv = tokio::spawn(async move {
             let mut parar = parar_rx_recv;
             let mut buf = [0u8; 128];
@@ -418,8 +452,8 @@ impl ServicoDescoberta {
                         {
                             continue;
                         }
-                        let Some(anuncio) = validar_pacote_descoberta(
-                            k_rede_recv.as_bytes(),
+                        let Some(anuncio) = validar_pacote_descoberta_multi(
+                            &k_rede_recv_lista,
                             epoch_hora_atual(),
                             &buf[..n],
                         ) else {
@@ -644,5 +678,27 @@ mod testes {
         let dbg = format!("{cfg_ok:?}");
         assert!(dbg.contains("<oculto>"));
         assert!(!dbg.contains("170, 170"));
+    }
+
+    #[test]
+    fn descoberta_multi_chave_valida_chaves_historicas_em_ordem_e_rejeita_desconhecida() {
+        let k1 = ChaveSimetrica::de_bytes([0x11u8; 32]);
+        let k2 = ChaveSimetrica::de_bytes([0x22u8; 32]);
+        let k3 = ChaveSimetrica::de_bytes([0x33u8; 32]);
+        let k_intruso = ChaveSimetrica::de_bytes([0x99u8; 32]);
+        let epoch = 500_000u64;
+
+        let chaves_receptor = vec![k3.clone(), k2.clone(), k1.clone()];
+        let pkt_v3 = gerar_pacote_descoberta(k3.as_bytes(), epoch, 7478).unwrap();
+        let pkt_v1 = gerar_pacote_descoberta(k1.as_bytes(), epoch, 7480).unwrap();
+        let pkt_intruso = gerar_pacote_descoberta(k_intruso.as_bytes(), epoch, 7481).unwrap();
+
+        let a3 = validar_pacote_descoberta_multi(&chaves_receptor, epoch, &pkt_v3).unwrap();
+        assert_eq!(a3.porta_tcp, 7478);
+
+        let a1 = validar_pacote_descoberta_multi(&chaves_receptor, epoch, &pkt_v1).unwrap();
+        assert_eq!(a1.porta_tcp, 7480);
+
+        assert!(validar_pacote_descoberta_multi(&chaves_receptor, epoch, &pkt_intruso).is_none());
     }
 }

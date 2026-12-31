@@ -61,6 +61,7 @@ class GerenciadorTransporte(
     private val io: CoroutineDispatcher = Dispatchers.IO,
     private val escopo: CoroutineScope? = null,
     private val backoffColdStart: BackoffReconexao = BackoffReconexao(baseMs = 1_000L, tetoMs = 15_000L),
+    private val backoffAutenticacaoRecusada: BackoffReconexao = BackoffReconexao(baseMs = 15_000L, tetoMs = 120_000L),
 ) {
     private val _repositorio = MutableStateFlow<RpcCompanionRepository?>(null)
     val repositorio: StateFlow<RpcCompanionRepository?> = _repositorio
@@ -71,6 +72,7 @@ class GerenciadorTransporte(
     private var ponte: PonteTransporteUniFfi? = null
     @Volatile private var nativoAtual: TransporteNativo? = null
     private var jobColdStart: Job? = null
+    private var jobErrosTransporte: Job? = null
 
     /** Transporte nativo atualmente instanciado (reaproveitado pelo canal dedicado de tela). */
     fun obterNativoAtual(): TransporteNativo? = nativoAtual
@@ -109,7 +111,7 @@ class GerenciadorTransporte(
         } catch (e: ErroTransporte) {
             _estado.value = EstadoPareamento.Erro(mensagemParaUsuario(e))
             val repo = _repositorio.value
-            if (repo != null && e.codigo != CodigoErroTransporte.ESTADO_INVALIDO) {
+            if (repo != null && e.codigo != CodigoErroTransporte.ESTADO_INVALIDO && !e.codigo.exigeNovoPareamento()) {
                 agendarReconexaoColdStart(repo)
             }
             false
@@ -125,9 +127,7 @@ class GerenciadorTransporte(
             val pareado = nova.parearComQr(qrTexto.trim())
             withContext(io) { cofre.salvarDeviceId(pareado.deviceId) }
             descartarAtual(apagarCofre = false)
-            ponte = nova
-            val repo = criarRepositorio(nova, pareado.deviceId).also { _repositorio.value = it }
-            conectarRepositorio(repo)
+            conectarRepositorio(instalar(nova, pareado.deviceId))
         } catch (e: ErroTransporte) {
             falha(mensagemParaUsuario(e))
         }
@@ -167,10 +167,7 @@ class GerenciadorTransporte(
             ingresso = null
             withContext(io) { cofre.salvarDeviceId(pareado.deviceId) }
             descartarAtual(apagarCofre = false)
-            ponte = pendente.ponte
-            val repo =
-                criarRepositorio(pendente.ponte, pareado.deviceId).also { _repositorio.value = it }
-            conectarRepositorio(repo)
+            conectarRepositorio(instalar(pendente.ponte, pareado.deviceId))
         } catch (e: ErroTransporte) {
             ingresso = null
             if (cancelados.remove(sessaoId) || e.codigo == CodigoErroTransporte.INGRESSO_CANCELADO) {
@@ -235,6 +232,7 @@ class GerenciadorTransporte(
             return
         }
         val p = ponte
+        if (p?.precisaReparear == true) return
         if (repo.conexao.value == null) {
             jobColdStart?.cancel()
             val res = conectarRepositorio(repo)
@@ -253,6 +251,7 @@ class GerenciadorTransporte(
     /** Reage a trocas de rede (Wi-Fi ↔ dados móveis ↔ VPN/Tailscale). */
     suspend fun aoMudarRota(rota: RotaRede) {
         val repo = _repositorio.value ?: return
+        if (ponte?.precisaReparear == true) return
         if (rota == RotaRede.NENHUMA) {
             if (repo.conexao.value != null) repo.marcarReconectando(true)
             return
@@ -280,7 +279,9 @@ class GerenciadorTransporte(
     }
 
     private fun deveRetentarAutomaticamente(): Boolean =
-        ponte?.ultimoErro?.value?.codigo != CodigoErroTransporte.ESTADO_INVALIDO
+        ponte?.ultimoErro?.value?.codigo?.let { codigo ->
+            codigo != CodigoErroTransporte.ESTADO_INVALIDO && !codigo.exigeNovoPareamento()
+        } ?: true
 
     private fun agendarReconexaoColdStart(
         repo: RpcCompanionRepository,
@@ -289,11 +290,20 @@ class GerenciadorTransporte(
         val alvo = escopo ?: return
         jobColdStart?.cancel()
         backoffColdStart.reiniciar()
+        backoffAutenticacaoRecusada.reiniciar()
         jobColdStart =
             alvo.launch {
                 while (isActive && _repositorio.value === repo && repo.conexao.value == null) {
-                    delay(backoffColdStart.proximo())
-                    if (_repositorio.value !== repo || repo.conexao.value != null) return@launch
+                    val esperaMs =
+                        if (ponte?.ultimoCodigoErro == CodigoErroTransporte.AUTENTICACAO_RECUSADA) {
+                            backoffAutenticacaoRecusada.proximo()
+                        } else {
+                            backoffColdStart.proximo()
+                        }
+                    delay(esperaMs)
+                    if (_repositorio.value !== repo || repo.conexao.value != null || !deveRetentarAutomaticamente()) {
+                        return@launch
+                    }
                     val res = conectarRepositorio(repo, rota)
                     if (res is ResultadoPareamento.Sucesso || !deveRetentarAutomaticamente()) {
                         return@launch
@@ -305,7 +315,40 @@ class GerenciadorTransporte(
     private suspend fun instalar(deviceId: String): RpcCompanionRepository {
         val nativo = withContext(io) { criarNativo().also { nativoAtual = it } }
         val nova = withContext(io) { criarPonte(nativo) }
+        return instalar(nova, deviceId)
+    }
+
+    private fun instalar(nova: PonteTransporteUniFfi, deviceId: String): RpcCompanionRepository {
         ponte = nova
+        jobErrosTransporte?.cancel()
+        jobErrosTransporte = escopo?.launch {
+            launch {
+                nova.ultimoErro.collect { erro ->
+                    if (erro != null && erro.codigo.exigeNovoPareamento() && nova.ultimoErro.value === erro) {
+                        falha(mensagemParaUsuario(erro))
+                    }
+                }
+            }
+            launch {
+                nova.falhasAutenticacaoConsecutivas.collect { falhas ->
+                    if (falhas >= LIMITE_AVISO_AUTENTICACAO_RECUSADA) {
+                        val erro = nova.ultimoErro.value
+                        if (erro != null && erro.codigo == CodigoErroTransporte.AUTENTICACAO_RECUSADA) {
+                            _estado.value = EstadoPareamento.Erro(mensagemParaUsuario(erro))
+                        }
+                    } else if (falhas == 0 && nova.conectado.value && _estado.value is EstadoPareamento.Erro) {
+                        _estado.value = EstadoPareamento.Ocioso
+                    }
+                }
+            }
+            launch {
+                nova.conectado.collect { vivo ->
+                    if (vivo && _estado.value is EstadoPareamento.Erro) {
+                        _estado.value = EstadoPareamento.Ocioso
+                    }
+                }
+            }
+        }
         return criarRepositorio(nova, deviceId).also { _repositorio.value = it }
     }
 
@@ -318,7 +361,17 @@ class GerenciadorTransporte(
             _estado.value = EstadoPareamento.Ocioso
             ResultadoPareamento.Sucesso
         } else {
-            val motivo = ponte?.ultimoErro?.value?.let(::mensagemParaUsuario)
+            val erro = ponte?.ultimoErro?.value
+            if (erro?.codigo == CodigoErroTransporte.AUTENTICACAO_RECUSADA) {
+                val falhas = ponte?.falhasAutenticacaoConsecutivas?.value ?: 0
+                val mensagem = mensagemParaUsuario(erro)
+                if (falhas >= LIMITE_AVISO_AUTENTICACAO_RECUSADA) {
+                    return falha(mensagem)
+                }
+                _estado.value = EstadoPareamento.Reconectando
+                return ResultadoPareamento.Falha(mensagem)
+            }
+            val motivo = erro?.let(::mensagemParaUsuario)
             falha(
                 motivo
                     ?: repo.ultimoErroRpc.value?.mensagem
@@ -330,6 +383,8 @@ class GerenciadorTransporte(
     private suspend fun descartarAtual(apagarCofre: Boolean) {
         jobColdStart?.cancel()
         jobColdStart = null
+        jobErrosTransporte?.cancel()
+        jobErrosTransporte = null
         _repositorio.value?.encerrar()
         _repositorio.value = null
         val atual = ponte
@@ -345,6 +400,8 @@ class GerenciadorTransporte(
     }
 
     companion object {
+        const val LIMITE_AVISO_AUTENTICACAO_RECUSADA = 3
+
         fun mensagemParaUsuario(e: ErroTransporte): String =
             when (e.codigo) {
                 CodigoErroTransporte.QR_INVALIDO ->
@@ -359,6 +416,10 @@ class GerenciadorTransporte(
                     "A Rede Pessoal demorou demais para responder. Tente de novo."
                 CodigoErroTransporte.ESTADO_INVALIDO ->
                     "O pareamento deste celular com a Rede Pessoal venceu ou foi revogado. Desparear e parear de novo resolve."
+                CodigoErroTransporte.DISPOSITIVO_REVOGADO ->
+                    "Este celular foi revogado na Rede Pessoal. Despareie e pareie novamente na Rede Pessoal."
+                CodigoErroTransporte.AUTENTICACAO_RECUSADA ->
+                    "A Rede Pessoal recusou a autenticação deste celular nas últimas tentativas. O app continuará tentando reconectar automaticamente; se persistir, confira o PC."
                 else -> e.message ?: "Falha na conexão com a Rede Pessoal."
             }
     }

@@ -1545,3 +1545,212 @@ fn upload_anexo_ffi_multi_chunk_finaliza_envia_na_conversa_e_recusa_com_codigo()
     ffi.desconectar();
     desktop.block_on(pc.gerente.pausar_rede()).unwrap();
 }
+
+#[test]
+fn companion_offline_3_rotacoes_legado_sem_x25519_push_vivo_e_revogacao() {
+    let _trava = TRAVA_AMBIENTE.lock().unwrap_or_else(|e| e.into_inner());
+    let desktop = construir_desktop();
+    let mut pc = NoDesktop::novo();
+    // SAFETY: `TRAVA_AMBIENTE` serializa os testes deste binário.
+    unsafe { std::env::set_var("ATELIER_HOME", &pc.pasta) };
+    let ws_id = pc.criar_workspace("ws-pilar1");
+    desktop
+        .block_on(pc.gerente.criar_rede_pessoal("pc-pilar1".into(), vec!["127.0.0.1".into()], 0))
+        .unwrap();
+
+    // 1. Pareia o Companion principal em K_rede v1.
+    let qr = desktop
+        .block_on(pc.gerente.iniciar_pareamento(PapelDispositivo::Companion, vec![ws_id.clone()]))
+        .unwrap();
+    let ffi = SessaoTransporteFfi::nova().unwrap();
+    let identidade = ffi.gerar_identidade_json("Pixel Pilar1".into()).unwrap();
+    let pareado = std::thread::scope(|threads| {
+        let id_c = identidade.clone();
+        let ffi_c = Arc::clone(&ffi);
+        let pareia = threads.spawn(move || ffi_c.parear_com_qr(id_c, qr.qr_payload, "Pixel Pilar1".into()));
+        let ev = pc.esperar_pop_up(&desktop);
+        pc.decidir(ev["sessao_id"].as_str().unwrap(), true);
+        pareia.join().unwrap().unwrap()
+    });
+    let comp_device_id = pareado.device_id.clone();
+
+    // Simula celular legado pareado na rc.7: remove o campo `x25519` do estado_pareado JSON!
+    let mut estado_legado_val: Value = serde_json::from_str(&pareado.estado_json).unwrap();
+    assert!(estado_legado_val.as_object_mut().unwrap().remove("x25519").is_some());
+    assert_eq!(estado_legado_val["k_rede"][0], json!(1));
+    let estado_legado_json = estado_legado_val.to_string();
+
+    // 2. Com o Companion offline, PC faz 3 rotações reais (pareia + revoga 3 celulares temporários -> K_rede v4).
+    let mut rotacionar_com_terceiro = |rotulo: &str| {
+        let qr_t = desktop
+            .block_on(pc.gerente.iniciar_pareamento(PapelDispositivo::Companion, vec![ws_id.clone()]))
+            .unwrap();
+        let ffi_t = SessaoTransporteFfi::nova().unwrap();
+        let id_t = ffi_t.gerar_identidade_json(rotulo.into()).unwrap();
+        let par_t = std::thread::scope(|threads| {
+            let pareia = threads.spawn(|| ffi_t.parear_com_qr(id_t, qr_t.qr_payload, rotulo.into()));
+            let ev = pc.esperar_pop_up(&desktop);
+            pc.decidir(ev["sessao_id"].as_str().unwrap(), true);
+            pareia.join().unwrap().unwrap()
+        });
+        desktop
+            .block_on(pc.gerente.revogar_dispositivo(&par_t.device_id, Some(rotulo.into())))
+            .unwrap();
+    };
+    rotacionar_com_terceiro("temp-1");
+    rotacionar_com_terceiro("temp-2");
+    rotacionar_com_terceiro("temp-3");
+
+    // 3. Companion legado informa sua identidade (preenchimento retroativo de x25519) e conecta em PC:
+    //    autentica via K_rede v1 histórica, executa CredenciaisSyncPedido -> CredenciaisSyncResposta,
+    //    abre o envelope v4, reabre conexão normal em v4 e disponibiliza novo estado!
+    ffi.informar_identidade_json(identidade).unwrap();
+    let info = ffi.conectar(estado_legado_json, Vec::new()).unwrap();
+    assert_eq!(info.device_id, comp_device_id);
+    let estado_v4_json = ffi
+        .tomar_estado_atualizado_json()
+        .expect("deve devolver estado atualizado com x25519 + K_rede v4");
+    let estado_v4_val: Value = serde_json::from_str(&estado_v4_json).unwrap();
+    assert_eq!(estado_v4_val["k_rede"][0], json!(4));
+    assert!(estado_v4_val.get("x25519").is_some());
+    assert!(ffi.tomar_estado_atualizado_json().is_none(), "segunda leitura deve retornar None");
+
+    // Confirma RPC funcional sobre a sessão normal em v4.
+    let hello = hello_ffi(&ffi, &comp_device_id);
+    assert_eq!(hello["ok"], true, "{hello}");
+
+    // 4. Push ao vivo durante revogação de terceiro (v4 -> v5):
+    //    canal_urgente intercepta `credenciais_sync_resposta`, atualiza o estado para v5 e NÃO vaza o quadro para o Kotlin!
+    rotacionar_com_terceiro("temp-4-vivo");
+    let fim = Instant::now() + Duration::from_secs(6);
+    let estado_v5_json = loop {
+        if let Some(novo) = ffi.tomar_estado_atualizado_json() {
+            break novo;
+        }
+        // Drena eventuais quadros legítimos (ex.: companion_estado_rede), garantindo que NENHUM seja credenciais_sync_resposta.
+        if let Ok(Some(q)) = ffi.receber_quadro_urgente(100) {
+            let v: Value = serde_json::from_str(&q).unwrap();
+            assert_ne!(
+                v["tipo"], "credenciais_sync_resposta",
+                "credenciais_sync_resposta jamais pode vazar para a fila do Kotlin"
+            );
+        }
+        assert!(Instant::now() < fim, "push ao vivo credenciais_sync_resposta não atualizou estado para v5");
+    };
+    let estado_v5_val: Value = serde_json::from_str(&estado_v5_json).unwrap();
+    assert_eq!(estado_v5_val["k_rede"][0], json!(5));
+
+    // Reconecta usando o estado v5 atualizado e confirma que tudo funciona!
+    ffi.desconectar();
+    let info_v5 = ffi.conectar(estado_v5_json.clone(), Vec::new()).unwrap();
+    assert_eq!(info_v5.device_id, comp_device_id);
+    assert_eq!(hello_ffi(&ffi, &comp_device_id)["ok"], true);
+    ffi.desconectar();
+
+    // 5. Revogação do próprio Companion (v5 -> v6):
+    //    tentar conectar com estado v5 resulta em AutenticacaoRecusada (0 bytes do servidor).
+    desktop
+        .block_on(pc.gerente.revogar_dispositivo(&comp_device_id, Some("celular-perdido".into())))
+        .unwrap();
+    let err_rev = ffi.conectar(estado_v5_json, Vec::new()).err();
+    assert_eq!(err_rev, Some(ErroCompanionFfi::AutenticacaoRecusada));
+
+    // E se o estado local do Companion receber o log com a própria revogação, validar/conectar devolve DispositivoRevogado!
+    let cat = atelier_core::rede::catalogo::CatalogoDono::abrir(&pc.pasta.join("catalogo_dono.db")).unwrap();
+    let eventos_rev = cat.listar_log_dispositivos().unwrap();
+    let mut estado_com_rev = estado_v5_val;
+    estado_com_rev["log_eventos"] = serde_json::to_value(&eventos_rev).unwrap();
+    assert_eq!(
+        ffi.conectar(estado_com_rev.to_string(), Vec::new()).err(),
+        Some(ErroCompanionFfi::DispositivoRevogado)
+    );
+
+    desktop.block_on(pc.gerente.pausar_rede()).unwrap();
+}
+
+#[test]
+fn companion_ignora_pc_revogado_e_conecta_no_segundo_pc_valido() {
+    let _trava = TRAVA_AMBIENTE.lock().unwrap_or_else(|e| e.into_inner());
+    let desktop = construir_desktop();
+    let mut pc_a = NoDesktop::novo();
+    let pc_b = NoDesktop::novo();
+    // SAFETY: `TRAVA_AMBIENTE` serializa os testes deste binário.
+    unsafe { std::env::set_var("ATELIER_HOME", &pc_a.pasta) };
+    let ws_id = pc_a.criar_workspace("ws-c2");
+
+    // 1. PC-A cria a Rede Pessoal (K_rede v1) e pareia PC-B (Par) e o Companion (ambos em v1).
+    desktop
+        .block_on(pc_a.gerente.criar_rede_pessoal("pc-a".into(), vec!["127.0.0.1".into()], 0))
+        .unwrap();
+
+    // Pareia PC-B em PC-A.
+    let qr_b = desktop
+        .block_on(pc_a.gerente.iniciar_pareamento(PapelDispositivo::Par, Vec::new()))
+        .unwrap();
+    let gb = Arc::clone(&pc_b.gerente);
+    let entrada_b = desktop.spawn(async move {
+        gb.entrar_na_rede(ReqEntrarRede {
+            qr_payload: Some(qr_b.qr_payload),
+            papel: Some(PapelDispositivo::Par),
+            nome_dispositivo: Some("pc-b-revogado".into()),
+            ..Default::default()
+        })
+        .await
+    });
+    let ev_b = pc_a.esperar_pop_up(&desktop);
+    pc_a.decidir(ev_b["sessao_id"].as_str().unwrap(), true);
+    assert!(matches!(
+        desktop.block_on(entrada_b).unwrap().unwrap(),
+        ResultadoEntrarRede::Concluido { .. }
+    ));
+    let id_b = pc_b.dev.device_id.clone();
+    let addr_b = pc_b.gerente.enderecos_ouvintes()[0].to_string();
+    let addr_a = pc_a.gerente.enderecos_ouvintes()[0].to_string();
+
+    // Pareia o Companion em PC-A (em K_rede v1).
+    let qr_comp = desktop
+        .block_on(pc_a.gerente.iniciar_pareamento(PapelDispositivo::Companion, vec![ws_id]))
+        .unwrap();
+    let ffi = SessaoTransporteFfi::nova().unwrap();
+    let identidade = ffi.gerar_identidade_json("Pixel C2".into()).unwrap();
+    let pareado = std::thread::scope(|threads| {
+        let id_c = identidade.clone();
+        let ffi_c = Arc::clone(&ffi);
+        let pareia = threads.spawn(move || ffi_c.parear_com_qr(id_c, qr_comp.qr_payload, "Pixel C2".into()));
+        let ev = pc_a.esperar_pop_up(&desktop);
+        pc_a.decidir(ev["sessao_id"].as_str().unwrap(), true);
+        pareia.join().unwrap().unwrap()
+    });
+    let comp_device_id = pareado.device_id.clone();
+
+    // 2. PC-A revoga PC-B (log avança com Revogar(PC-B) e K_rede v1 -> v2; PC-A guarda histórico {1, 2},
+    //    enquanto PC-B continua ouvindo com K_rede v1!).
+    desktop
+        .block_on(pc_a.gerente.revogar_dispositivo(&id_b, Some("pc-b-substituido".into())))
+        .unwrap();
+
+    // Atualiza o log no estado local do Companion para conter a revogação de PC-B (enquanto o
+    // próprio Companion continua ATIVO e com K_rede v1, de modo que PC-B aceita o handshake mTLS+HMAC
+    // e o validador cliente do Companion rejeita PC-B com `ErroRede::DispositivoRevogado`!).
+    let cat_a = atelier_core::rede::catalogo::CatalogoDono::abrir(&pc_a.pasta.join("catalogo_dono.db")).unwrap();
+    let eventos_com_rev_b = cat_a.listar_log_dispositivos().unwrap();
+    let mut estado_val: Value = serde_json::from_str(&pareado.estado_json).unwrap();
+    estado_val["log_eventos"] = serde_json::to_value(&eventos_com_rev_b).unwrap();
+    // Lista explícita com o PC revogado PRIMEIRO e o PC válido em SEGUNDO!
+    estado_val["enderecos"] = json!([addr_b, addr_a]);
+    estado_val["pares"] = json!([]);
+
+    // 3. Companion tenta conectar: PC-B dispara `ErroRede::DispositivoRevogado` no validador do cliente,
+    //    mas o Companion ignora PC-B (`continue`) e conecta normalmente em PC-A (atualizando K_rede para v2)!
+    ffi.informar_identidade_json(identidade).unwrap();
+    let info = ffi
+        .conectar(estado_val.to_string(), vec![addr_b, addr_a.clone()])
+        .expect("Companion deve ignorar PC-B revogado e conectar em PC-A sem disparar DispositivoRevogado");
+    assert_eq!(info.device_id, comp_device_id);
+    assert_eq!(info.endereco, addr_a);
+    assert_eq!(hello_ffi(&ffi, &comp_device_id)["ok"], true);
+
+    ffi.desconectar();
+    desktop.block_on(pc_b.gerente.pausar_rede()).unwrap();
+    desktop.block_on(pc_a.gerente.pausar_rede()).unwrap();
+}

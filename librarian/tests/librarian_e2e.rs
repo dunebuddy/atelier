@@ -1959,3 +1959,173 @@ fn m1_padding_aead_oculta_tamanho_real_em_disco_e_sqlite() {
     let err = dono2.guardar_chunk(&[0xEE; 32], &ct_v1).unwrap_err();
     assert!(matches!(err, ErroRede::FormatoInvalido(_)), "v1 sem padding AEAD deve ser recusado: {err:?}");
 }
+
+#[tokio::test]
+async fn librarian_recupera_k_rede_apos_multiplas_rotacoes_e_aplica_anti_downgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rede = montar_rede();
+
+    // Delega também um segundo Par B em K_rede v1 (vai ficar offline durante 4 rotações!).
+    let par_b = chave(0xB2);
+    let par_b_pub = par_b.verifying_key().to_bytes();
+    let par_b_x = x25519_pub(0xB2);
+    let ultimo_ev = rede.eventos.last().unwrap().clone();
+    let ev_del_b = EventoLogDispositivos::criar_delegar(
+        ultimo_ev.seq + 1,
+        ultimo_ev.hash,
+        par_b_pub,
+        &payload_delegar("par-b", "PC B", PapelDispositivo::Par, &["admin"], par_b_x),
+        atelier_core::db::agora(),
+        &rede.par_a,
+    )
+    .unwrap();
+    rede.eventos.push(ev_del_b);
+    let est_inicial = reconstruir_estado(&rede.raiz.dono_pub(), &rede.eventos).unwrap();
+    let atestado_b = criar_atestado_inicial(
+        rede.dono_id.clone(),
+        PapelDispositivo::Par,
+        vec!["admin".into()],
+        est_inicial.cabeca_log,
+        agora_secs() - 60,
+        &par_b,
+        &rede.par_a,
+    )
+    .unwrap();
+
+    let arm = Arc::new(
+        ArmazenamentoLibrarian::abrir(dir.path(), Some(BTreeSet::from([rede.dono_id.clone()])))
+            .unwrap(),
+    );
+    let membro = rede.membro_do_librarian();
+    membro.salvar(dir.path()).unwrap();
+    arm.dono(&rede.dono_id)
+        .unwrap()
+        .anexar_eventos_log(&rede.eventos)
+        .unwrap();
+
+    let esc = EscalonadorIo::novo(4);
+    let srv = ServidorLibrarian::novo(Arc::clone(&arm), esc, Arc::clone(&rede.lib));
+    let (tx_desligar, rx_desligar) = watch::channel(false);
+    let listener = srv
+        .iniciar_locatario(membro, "127.0.0.1:0".parse().unwrap(), rx_desligar)
+        .await
+        .unwrap();
+
+    // Par A conecta em v1 e executa 4 rotações consecutivas de K_rede (v1 -> v5),
+    // entregando log + envelopes ao Librarian.
+    let mut chaves_rede = vec![(1u32, rede.k_rede.clone())];
+    let mut k_atual = rede.k_rede.clone();
+    for v_nova in 2u32..=5 {
+        let nova_k = ChaveSimetrica::gerar_aleatoria().unwrap();
+        let env_lib = criar_envelope_chave(
+            "rede",
+            v_nova,
+            TipoChave::Rede,
+            &rede.lib.x25519_pub(),
+            nova_k.as_bytes(),
+        )
+        .unwrap();
+        let mut nv = BTreeMap::new();
+        nv.insert("rede".into(), v_nova);
+        let ult = rede.eventos.last().unwrap().clone();
+        let ev_rot = EventoLogDispositivos::criar_rotacionar(
+            ult.seq + 1,
+            ult.hash,
+            &PayloadRotacionar {
+                motivo: Some(format!("rot-{v_nova}")),
+                nova_chave_versao: nv,
+                envelopes_hashes: vec![env_lib.hash_blake3],
+                ..Default::default()
+            },
+            atelier_core::db::agora(),
+            &rede.par_a,
+        )
+        .unwrap();
+        rede.eventos.push(ev_rot.clone());
+
+        let est_cur = reconstruir_estado(&rede.raiz.dono_pub(), &rede.eventos).unwrap();
+        let id_a = IdentidadeTransporte {
+            k_rede_vigentes: vec![(v_nova - 1, k_atual.clone())],
+            chave_privada: rede.par_a.clone(),
+            atestado: rede.atestado_a.clone(),
+        };
+        let val_a = ValidadorPorEstado {
+            estado: Arc::new(est_cur),
+            dono_id: rede.dono_id.clone(),
+        };
+        let mut sess_a = conectar_rede(listener.endereco, &id_a, &val_a).await.unwrap();
+        let _ = sess_a.anexar_log(vec![ev_rot]).await.unwrap();
+        let _ = sess_a.enviar_envelopes(vec![env_lib]).await.unwrap();
+        drop(sess_a);
+
+        k_atual = nova_k.clone();
+        chaves_rede.push((v_nova, nova_k));
+    }
+
+    // Confirma que `membro.json` persistiu todas as 5 versões e não expira após 1 hora!
+    let membro_salvo = Membro::carregar(dir.path(), &rede.dono_id).unwrap().unwrap();
+    let transp_futuro = membro_salvo
+        .para_transporte_em(&rede.lib, agora_secs() + 3600)
+        .unwrap();
+    assert_eq!(transp_futuro.k_rede_vigentes.len(), 5);
+    assert_eq!(transp_futuro.k_rede_vigentes[0].0, 5);
+    assert_eq!(transp_futuro.k_rede_vigentes[4].0, 1);
+
+    // 1. Par B (que ficou offline desde v1) ainda autentica no Librarian usando K_rede v1!
+    let est_final = reconstruir_estado(&rede.raiz.dono_pub(), &rede.eventos).unwrap();
+    let val_b = ValidadorPorEstado {
+        estado: Arc::new(est_final),
+        dono_id: rede.dono_id.clone(),
+    };
+    let id_b_v1 = IdentidadeTransporte {
+        k_rede_vigentes: vec![(1, chaves_rede[0].1.clone())],
+        chave_privada: par_b.clone(),
+        atestado: atestado_b.clone(),
+    };
+    let mut sess_b_v1 = conectar_rede(listener.endereco, &id_b_v1, &val_b)
+        .await
+        .unwrap();
+    sess_b_v1.ping().await.unwrap();
+    drop(sess_b_v1);
+
+    // 2. Par B agora autentica em v5 -> Librarian eleva e persiste `min_k_rede_por_dispositivo[B] = 5`!
+    let id_b_v5 = IdentidadeTransporte {
+        k_rede_vigentes: vec![(5, chaves_rede[4].1.clone())],
+        chave_privada: par_b.clone(),
+        atestado: atestado_b.clone(),
+    };
+    let mut sess_b_v5 = conectar_rede(listener.endereco, &id_b_v5, &val_b)
+        .await
+        .unwrap();
+    sess_b_v5.ping().await.unwrap();
+    drop(sess_b_v5);
+
+    let membro_pos_v5 = Membro::carregar(dir.path(), &rede.dono_id).unwrap().unwrap();
+    assert_eq!(membro_pos_v5.obter_min_k_rede(&par_b_pub), 5);
+
+    // 3. Anti-downgrade: B tentando voltar a usar v1..v4 é RECUSADO com 0 bytes (AutenticacaoRecusada)!
+    for (v_ant, k_ant) in &chaves_rede[..4] {
+        let id_b_down = IdentidadeTransporte {
+            k_rede_vigentes: vec![(*v_ant, k_ant.clone())],
+            chave_privada: par_b.clone(),
+            atestado: atestado_b.clone(),
+        };
+        let err = conectar_rede(listener.endereco, &id_b_down, &val_b)
+            .await
+            .err()
+            .expect("downgrade no Librarian deve ser recusado");
+        assert!(
+            matches!(err, ErroRede::AutenticacaoRecusada(_)),
+            "esperado AutenticacaoRecusada no downgrade v{v_ant}, veio: {err:?}"
+        );
+    }
+
+    // 4. B em v5 continua aceito normalmente!
+    let mut sess_b_v5_ok = conectar_rede(listener.endereco, &id_b_v5, &val_b)
+        .await
+        .unwrap();
+    sess_b_v5_ok.ping().await.unwrap();
+
+    let _ = tx_desligar.send(true);
+    listener.aguardar().await;
+}

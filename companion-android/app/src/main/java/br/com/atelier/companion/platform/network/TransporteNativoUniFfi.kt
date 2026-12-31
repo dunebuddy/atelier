@@ -22,6 +22,12 @@ class TransporteNativoUniFfi(
     override fun gerarIdentidadeJson(nomeDispositivo: String): String =
         traduzir { sessao.gerarIdentidadeJson(nomeDispositivo) }
 
+    override fun informarIdentidadeJson(identidadeJson: String) =
+        traduzir { sessao.informarIdentidadeJson(identidadeJson) }
+
+    override fun tomarEstadoAtualizadoJson(): String? =
+        traduzir { sessao.tomarEstadoAtualizadoJson() }
+
     override fun parearComQr(
         identidadeJson: String,
         qrTexto: String,
@@ -205,13 +211,15 @@ class TransporteNativoUniFfi(
             return bruto.take(corte) to mensagem.ifEmpty { "A Rede Pessoal recusou o upload." }
         }
 
-        private fun codigoDe(e: ErroCompanionFfi): CodigoErroTransporte =
+        internal fun codigoDe(e: ErroCompanionFfi): CodigoErroTransporte =
             when (e) {
                 is ErroCompanionFfi.FalhaLocal -> CodigoErroTransporte.FALHA_LOCAL
                 is ErroCompanionFfi.QrInvalido -> CodigoErroTransporte.QR_INVALIDO
                 is ErroCompanionFfi.EnderecoInvalido -> CodigoErroTransporte.ENDERECO_INVALIDO
                 is ErroCompanionFfi.IdentidadeInvalida -> CodigoErroTransporte.IDENTIDADE_INVALIDA
                 is ErroCompanionFfi.EstadoInvalido -> CodigoErroTransporte.ESTADO_INVALIDO
+                is ErroCompanionFfi.DispositivoRevogado -> CodigoErroTransporte.DISPOSITIVO_REVOGADO
+                is ErroCompanionFfi.AutenticacaoRecusada -> CodigoErroTransporte.AUTENTICACAO_RECUSADA
                 is ErroCompanionFfi.PareamentoRecusado -> CodigoErroTransporte.PAREAMENTO_RECUSADO
                 is ErroCompanionFfi.ConexaoIndisponivel -> CodigoErroTransporte.CONEXAO_INDISPONIVEL
                 is ErroCompanionFfi.Desconectado -> CodigoErroTransporte.DESCONECTADO

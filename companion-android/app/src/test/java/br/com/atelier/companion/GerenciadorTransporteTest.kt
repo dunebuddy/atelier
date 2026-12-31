@@ -3,12 +3,14 @@ package br.com.atelier.companion
 import br.com.atelier.companion.data.wire.ParRedeWire
 import br.com.atelier.companion.data.wire.RpcCompanionRepository
 import br.com.atelier.companion.platform.network.ResultadoIngresso
+import br.com.atelier.companion.platform.network.BackoffReconexao
 import br.com.atelier.companion.platform.network.CodigoErroTransporte
 import br.com.atelier.companion.platform.network.ErroTransporte
 import br.com.atelier.companion.platform.network.EstadoPareamento
 import br.com.atelier.companion.platform.network.GerenciadorTransporte
 import br.com.atelier.companion.platform.network.PonteTransporteUniFfi
 import br.com.atelier.companion.platform.network.ResultadoPareamento
+import br.com.atelier.companion.platform.network.RotaRede
 import br.com.atelier.companion.platform.security.CofreEstadoTransporte
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -37,7 +39,9 @@ class GerenciadorTransporteTest {
 
     @After fun fechar() = escopo.cancel()
 
-    private fun gerenciador() =
+    private fun backoffRapido() = BackoffReconexao(baseMs = 20, tetoMs = 20, fracaoJitter = 0.0)
+
+    private fun gerenciador(ativarReconexao: Boolean = false) =
         GerenciadorTransporte(
             cofre = cofre,
             nomeDispositivo = "Pixel 7",
@@ -53,8 +57,15 @@ class GerenciadorTransporteTest {
                 )
             },
             criarRepositorio = { ponte, deviceId ->
-                RpcCompanionRepository(ponte, escopo, "", deviceId, timeoutMs = 3_000)
+                RpcCompanionRepository(
+                    ponte, escopo, "", deviceId, timeoutMs = 3_000,
+                    backoffReconexao = if (ativarReconexao) backoffRapido() else BackoffReconexao(),
+                    backoffAutenticacaoRecusada = if (ativarReconexao) backoffRapido() else BackoffReconexao(),
+                )
             },
+            escopo = escopo.takeIf { ativarReconexao },
+            backoffColdStart = backoffRapido(),
+            backoffAutenticacaoRecusada = backoffRapido(),
         )
 
     @Test
@@ -152,6 +163,83 @@ class GerenciadorTransporteTest {
         assertNotNull(g.repositorio.value)
         assertNull(g.repositorio.value!!.conexao.value)
         assertTrue(g.estado.value is EstadoPareamento.Erro)
+    }
+
+    @Test
+    fun `revogacao em cold start avisa e impede novas tentativas automaticas`() = runBlocking {
+        cofre.salvarDeviceId("celular-1")
+        cofre.salvarEstado("""{"estado":"pareado"}""")
+        nativo.erroConectar = ErroTransporte(CodigoErroTransporte.DISPOSITIVO_REVOGADO, "revogado")
+        val g = gerenciador(ativarReconexao = true)
+
+        assertTrue(g.restaurar())
+        assertEquals(
+            EstadoPareamento.Erro("Este celular foi revogado na Rede Pessoal. Despareie e pareie novamente na Rede Pessoal."),
+            g.estado.value,
+        )
+        g.aoEntrarEmPrimeiroPlano()
+        g.aoMudarRota(RotaRede.TAILSCALE)
+        delay(120)
+        assertEquals(1, nativo.chamadasConectar.size)
+        assertTrue(g.temPareamentoSalvo)
+    }
+
+    @Test
+    fun `autenticacao recusada nao trava precisaReparear, avisa apos 3 falhas e recupera sozinho`() = runBlocking {
+        val g = gerenciador(ativarReconexao = true)
+        assertEquals(ResultadoPareamento.Sucesso, g.parear("""{"v":1}"""))
+        val repo = g.repositorio.value!!
+        nativo.chamadasConectar.clear()
+        nativo.erroConectar = ErroTransporte(CodigoErroTransporte.AUTENTICACAO_RECUSADA, "recusada")
+        repo.forcarReconexaoImediata()
+
+        // Na 1ª falha não trava nem exige desparear; após >= 3 falhas consecutivas exibe aviso informativo
+        // não-destrutivo e continua tentando reconectar com backoff.
+        withTimeout(2_000) {
+            while (nativo.chamadasConectar.size < GerenciadorTransporte.LIMITE_AVISO_AUTENTICACAO_RECUSADA ||
+                g.estado.value !is EstadoPareamento.Erro
+            ) {
+                delay(10)
+            }
+        }
+        val erroExibido = (g.estado.value as EstadoPareamento.Erro).mensagem
+        assertTrue(erroExibido.contains("recusou a autenticação"))
+        assertFalse(erroExibido.contains("Despareie"))
+        assertNotNull(repo.conexao.value)
+        assertTrue(repo.conexao.value!!.reconectando)
+        assertTrue(g.temPareamentoSalvo)
+
+        // Quando a rede/PC volta a aceitar, o loop de reconexão recupera sozinho e limpa o aviso!
+        nativo.erroConectar = null
+        withTimeout(2_000) {
+            while (g.estado.value != EstadoPareamento.Ocioso || repo.conexao.value?.reconectando != false) {
+                delay(10)
+            }
+        }
+        assertEquals(EstadoPareamento.Ocioso, g.estado.value)
+        assertEquals("PC do Paulo", repo.conexao.value?.mandatario?.nome)
+    }
+
+    @Test
+    fun `autenticacao recusada em cold start nao exibe erro na primeira falha e recupera`() = runBlocking {
+        cofre.salvarDeviceId("celular-1")
+        cofre.salvarEstado("""{"estado":"pareado"}""")
+        nativo.erroConectar = ErroTransporte(CodigoErroTransporte.AUTENTICACAO_RECUSADA, "recusada")
+        val g = gerenciador(ativarReconexao = false)
+
+        // 1ª falha em cold start: não trava precisaReparear nem exibe EstadoPareamento.Erro.
+        assertTrue(g.restaurar())
+        assertEquals(EstadoPareamento.Reconectando, g.estado.value)
+        // 2ª falha: ainda sem aviso.
+        assertTrue(g.reconectar() is ResultadoPareamento.Falha)
+        assertEquals(EstadoPareamento.Reconectando, g.estado.value)
+        // 3ª falha consecutiva: exibe aviso informativo não-destrutivo.
+        assertTrue(g.reconectar() is ResultadoPareamento.Falha)
+        assertTrue(g.estado.value is EstadoPareamento.Erro)
+        // Recupera e limpa o aviso ao reconectar com sucesso.
+        nativo.erroConectar = null
+        assertEquals(ResultadoPareamento.Sucesso, g.reconectar())
+        assertEquals(EstadoPareamento.Ocioso, g.estado.value)
     }
 
     @Test

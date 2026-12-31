@@ -94,6 +94,28 @@ CREATE TABLE IF NOT EXISTS catalogo_canais (
 );
 "#;
 
+const SCHEMA_DISPOSITIVOS: &str = r#"
+CREATE TABLE IF NOT EXISTS dispositivos (
+    device_id TEXT NOT NULL,
+    device_pub BLOB PRIMARY KEY,
+    x25519_pub BLOB NOT NULL,
+    nome TEXT NOT NULL,
+    papel TEXT NOT NULL,
+    capacidades_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL,
+    delegado_por TEXT,
+    enderecos_json TEXT NOT NULL DEFAULT '[]',
+    visto_em TEXT,
+    os TEXT NOT NULL DEFAULT '',
+    agentes_disponiveis_json TEXT NOT NULL DEFAULT '[]',
+    aceita_worker INTEGER NOT NULL DEFAULT 0,
+    max_slots INTEGER NOT NULL DEFAULT 0,
+    estado_worker TEXT NOT NULL DEFAULT 'desligado',
+    min_k_rede_versao INTEGER NOT NULL DEFAULT 0,
+    min_k_catalogo_versao INTEGER NOT NULL DEFAULT 0
+);
+"#;
+
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS identidade_rede (
     dono_id TEXT PRIMARY KEY,
@@ -115,24 +137,6 @@ CREATE TABLE IF NOT EXISTS log_dispositivos (
     payload_json TEXT NOT NULL,
     assinatura BLOB NOT NULL,
     criado_em TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS dispositivos (
-    device_id TEXT NOT NULL UNIQUE,
-    device_pub BLOB PRIMARY KEY,
-    x25519_pub BLOB NOT NULL,
-    nome TEXT NOT NULL,
-    papel TEXT NOT NULL,
-    capacidades_json TEXT NOT NULL DEFAULT '[]',
-    status TEXT NOT NULL,
-    delegado_por TEXT,
-    enderecos_json TEXT NOT NULL DEFAULT '[]',
-    visto_em TEXT,
-    os TEXT NOT NULL DEFAULT '',
-    agentes_disponiveis_json TEXT NOT NULL DEFAULT '[]',
-    aceita_worker INTEGER NOT NULL DEFAULT 0,
-    max_slots INTEGER NOT NULL DEFAULT 0,
-    estado_worker TEXT NOT NULL DEFAULT 'desligado'
 );
 
 CREATE TABLE IF NOT EXISTS atestados_vigencia (
@@ -276,6 +280,7 @@ impl CatalogoDono {
         if versao == 0 {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute_batch(SCHEMA_SQL)?;
+            tx.execute_batch(SCHEMA_DISPOSITIVOS)?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSAO)?;
             tx.commit()?;
         } else if versao < SCHEMA_VERSAO {
@@ -297,6 +302,7 @@ impl CatalogoDono {
             )));
         }
         conn.execute_batch(SCHEMA_CANAIS)?;
+        migrar_dispositivos(&mut conn)?;
 
         Ok(Self { conn })
     }
@@ -990,6 +996,68 @@ impl CatalogoDono {
         )?;
         tx.commit()?;
         Ok(afetados > 0)
+    }
+
+    /// Retorna o piso anti-downgrade de versão `K_rede` já confirmado para `device_pub` (`0` se ausente).
+    pub fn obter_min_k_rede_versao(&self, device_pub: &[u8; 32]) -> ResRede<u32> {
+        let val: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT min_k_rede_versao FROM dispositivos WHERE device_pub = ?1",
+                [device_pub.as_slice()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(val.unwrap_or(0).max(0) as u32)
+    }
+
+    /// Retorna o piso anti-downgrade de versão `K_catalogo` já confirmado para `device_pub` (`0` se ausente).
+    pub fn obter_min_k_catalogo_versao(&self, device_pub: &[u8; 32]) -> ResRede<u32> {
+        let val: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT min_k_catalogo_versao FROM dispositivos WHERE device_pub = ?1",
+                [device_pub.as_slice()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(val.unwrap_or(0).max(0) as u32)
+    }
+
+    /// Registra monotonicamente (`MAX(atual, versao)`) a versão de `K_rede` confirmada para `device_pub`.
+    pub fn registrar_versao_k_rede_confirmada(
+        &self,
+        device_pub: &[u8; 32],
+        versao: u32,
+    ) -> ResRede<()> {
+        if versao == 0 {
+            return Ok(());
+        }
+        self.conn.execute(
+            "UPDATE dispositivos
+             SET min_k_rede_versao = MAX(min_k_rede_versao, ?1)
+             WHERE device_pub = ?2",
+            params![i64::from(versao), device_pub.as_slice()],
+        )?;
+        Ok(())
+    }
+
+    /// Registra monotonicamente (`MAX(atual, versao)`) a versão de `K_catalogo` confirmada para `device_pub`.
+    pub fn registrar_versao_k_catalogo_confirmada(
+        &self,
+        device_pub: &[u8; 32],
+        versao: u32,
+    ) -> ResRede<()> {
+        if versao == 0 {
+            return Ok(());
+        }
+        self.conn.execute(
+            "UPDATE dispositivos
+             SET min_k_catalogo_versao = MAX(min_k_catalogo_versao, ?1)
+             WHERE device_pub = ?2",
+            params![i64::from(versao), device_pub.as_slice()],
+        )?;
+        Ok(())
     }
 
     /// Salva (upsert) um `AtestadoVigencia` em `atestados_vigencia` em transação `BEGIN IMMEDIATE`.
@@ -1771,6 +1839,77 @@ fn garantir_coluna_nick_atualizado_em_tx(tx: &Transaction<'_>) -> ResRede<()> {
     if !tem_coluna {
         tx.execute_batch(
             "ALTER TABLE identidade_rede ADD COLUMN nick_atualizado_em INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+    Ok(())
+}
+
+fn device_id_tem_indice_unico(conn: &Connection) -> ResRede<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (
+            SELECT 1 FROM pragma_index_list('dispositivos') AS i
+            JOIN pragma_index_info(i.name) AS c
+            WHERE i.\"unique\" = 1
+            GROUP BY i.name
+            HAVING count(*) = 1 AND c.name = 'device_id'
+        )",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+fn migrar_dispositivos(conn: &mut Connection) -> ResRede<()> {
+    let tem_indice = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master
+                        WHERE type = 'index' AND name = 'dispositivos_device_id')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )?;
+    if tem_indice && !device_id_tem_indice_unico(conn)? {
+        return Ok(());
+    }
+
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch(SCHEMA_DISPOSITIVOS)?;
+    garantir_colunas_piso_chaves_conn(&tx)?;
+    if device_id_tem_indice_unico(&tx)? {
+        // O histórico de pareamentos compartilha o device_id e mantém uma linha por device_pub.
+        tx.execute_batch("ALTER TABLE dispositivos RENAME TO dispositivos_anterior;")?;
+        tx.execute_batch(SCHEMA_DISPOSITIVOS)?;
+        tx.execute_batch(
+            "INSERT INTO dispositivos (
+                device_id, device_pub, x25519_pub, nome, papel, capacidades_json, status,
+                delegado_por, enderecos_json, visto_em, os, agentes_disponiveis_json,
+                aceita_worker, max_slots, estado_worker, min_k_rede_versao, min_k_catalogo_versao
+            )
+            SELECT device_id, device_pub, x25519_pub, nome, papel, capacidades_json, status,
+                   delegado_por, enderecos_json, visto_em, os, agentes_disponiveis_json,
+                   aceita_worker, max_slots, estado_worker, min_k_rede_versao, min_k_catalogo_versao
+            FROM dispositivos_anterior;
+            DROP TABLE dispositivos_anterior;",
+        )?;
+    }
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS dispositivos_device_id ON dispositivos (device_id);",
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn garantir_colunas_piso_chaves_conn(conn: &Connection) -> ResRede<()> {
+    let cols: Vec<String> = {
+        let mut stmt = conn.prepare("PRAGMA table_info(dispositivos)")?;
+        stmt.query_map([], |r| r.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    if !cols.iter().any(|c| c == "min_k_rede_versao") {
+        conn.execute_batch(
+            "ALTER TABLE dispositivos ADD COLUMN min_k_rede_versao INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+    if !cols.iter().any(|c| c == "min_k_catalogo_versao") {
+        conn.execute_batch(
+            "ALTER TABLE dispositivos ADD COLUMN min_k_catalogo_versao INTEGER NOT NULL DEFAULT 0;",
         )?;
     }
     Ok(())
@@ -2631,6 +2770,63 @@ mod testes {
             dev_a_reap.enderecos,
             vec!["192.168.1.10:7478", "100.64.0.1:7478"]
         );
+    }
+
+    #[test]
+    fn migracao_de_device_id_preserva_registros_e_permite_nova_chave() {
+        for unicidade_na_tabela in [true, false] {
+            let conn = Connection::open_in_memory().unwrap();
+            if unicidade_na_tabela {
+                conn.execute_batch(
+                    &SCHEMA_DISPOSITIVOS
+                        .replace("device_id TEXT NOT NULL", "device_id TEXT NOT NULL UNIQUE"),
+                )
+                .unwrap();
+            } else {
+                conn.execute_batch(SCHEMA_DISPOSITIVOS).unwrap();
+                conn.execute_batch("CREATE UNIQUE INDEX indice_legado ON dispositivos(device_id);")
+                    .unwrap();
+            }
+            conn.execute_batch(
+                r#"INSERT INTO dispositivos VALUES (
+                    'dev-a', X'01', X'02', 'Aparelho A', 'par', '["worker"]', 'revogado',
+                    'admin', '["127.0.0.1:7478"]', '2026-12-31', 'linux', '["codex"]',
+                    1, 3, 'online', 7, 9
+                );"#,
+            )
+            .unwrap();
+            let ler_antigo = |conn: &Connection| {
+                conn.query_row(
+                    "SELECT * FROM dispositivos WHERE device_pub = X'01'",
+                    [],
+                    |r| {
+                        (0..r.as_ref().column_count())
+                            .map(|i| r.get::<_, rusqlite::types::Value>(i))
+                            .collect::<rusqlite::Result<Vec<_>>>()
+                    },
+                )
+                .unwrap()
+            };
+            let antigo = ler_antigo(&conn);
+            let cat = CatalogoDono::inicializar_conexao(conn).unwrap();
+            assert_eq!(ler_antigo(cat.conexao()), antigo);
+            cat.conexao().execute_batch(
+                "INSERT INTO dispositivos (device_id, device_pub, x25519_pub, nome, papel, status)
+                 VALUES ('dev-a', X'03', X'04', 'Aparelho A', 'par', 'ativo');",
+            ).unwrap();
+            let cat = CatalogoDono::inicializar_conexao(cat.conn).unwrap();
+            assert_eq!(ler_antigo(cat.conexao()), antigo);
+            let linhas = cat
+                .conexao()
+                .query_row(
+                    "SELECT count(*) FROM dispositivos WHERE device_id = 'dev-a'",
+                    [],
+                    |r| r.get::<_, u32>(0),
+                )
+                .unwrap();
+            assert_eq!(linhas, 2);
+            assert!(!device_id_tem_indice_unico(cat.conexao()).unwrap());
+        }
     }
 
     #[test]

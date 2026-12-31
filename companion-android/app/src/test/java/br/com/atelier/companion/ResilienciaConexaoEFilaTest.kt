@@ -3,10 +3,15 @@ package br.com.atelier.companion
 import br.com.atelier.companion.data.wire.AcaoConversaWire
 import br.com.atelier.companion.data.wire.CodecQuadrosRpc
 import br.com.atelier.companion.data.wire.ConversaResumoWire
+import br.com.atelier.companion.data.wire.EstadoTextoPendente
+import br.com.atelier.companion.data.wire.FilaTextoPendente
 import br.com.atelier.companion.data.wire.MesaResumoWire
 import br.com.atelier.companion.data.wire.QuadroRpc
 import br.com.atelier.companion.data.wire.RpcCompanionRepository
+import br.com.atelier.companion.model.AVISO_ANEXOS_INCOMPATIVEIS
+import br.com.atelier.companion.model.AVISO_RECONEXAO
 import br.com.atelier.companion.model.CapacidadesConversa
+import br.com.atelier.companion.model.EstadoEnvioAnexos
 import br.com.atelier.companion.model.AnexoRascunho
 import br.com.atelier.companion.model.EnvioAnexosCancelado
 import br.com.atelier.companion.model.TAMANHO_CHUNK_ANEXO
@@ -31,10 +36,12 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -82,6 +89,11 @@ class ResilienciaConexaoEFilaTest {
                 )
             )
         var antesDeReconectar: suspend () -> Unit = {}
+        var antesDoHello: suspend () -> Unit = {}
+        var responderHello = true
+        var parAtual = "dev-pc"
+        var workspaces = listOf("ws-1")
+        val operacoesConexao = CopyOnWriteArrayList<String>()
         var antesDaListagem: suspend () -> Unit = {}
         var falharAssinatura = false
         var capabilityUpload = false
@@ -147,6 +159,17 @@ class ResilienciaConexaoEFilaTest {
 
         override fun estaConectado(): Boolean = _conectado.value && socketVivo
 
+        override fun desconectar() {
+            operacoesConexao.add("fechar")
+            sinalizarDesconectado()
+        }
+
+        override suspend fun conectarNoPar(deviceId: String): Boolean {
+            desconectar()
+            parAtual = deviceId
+            return reconectar(RotaRede.LAN)
+        }
+
         override fun sinalizarDesconectado() {
             desconexoesSinalizadas.incrementAndGet()
             socketVivo = false
@@ -154,6 +177,7 @@ class ResilienciaConexaoEFilaTest {
         }
 
         override suspend fun reconectar(rota: RotaRede): Boolean {
+            operacoesConexao.add("discar")
             reconexoesTentadas.incrementAndGet()
             antesDeReconectar()
             if (falhasReconexaoRestantes > 0) {
@@ -172,19 +196,21 @@ class ResilienciaConexaoEFilaTest {
             val q = CodecQuadrosRpc.desserializar(json)
             enviadas.add(q)
             when (q) {
-                is QuadroRpc.CompanionHello ->
-                    emitir(
+                is QuadroRpc.CompanionHello -> {
+                    antesDoHello()
+                    if (responderHello) emitir(
                         QuadroRpc.CompanionHelloResp(
                             ok = true,
-                            mandatarioDeviceId = "dev-pc",
+                            mandatarioDeviceId = parAtual,
                             mandatarioNome = "PC",
                             rota = "LAN",
                             vigenciaAte = 1_900_000_000L,
-                            workspacesAutorizados = listOf("ws-1"),
+                            workspacesAutorizados = workspaces,
                             capacidades = listOf("mesas_v2", "documento_listar") +
                                 if (capabilityUpload) listOf("conversa_upload_anexo") else emptyList(),
                         )
                     )
+                }
                 is QuadroRpc.ConversaListarReq ->
                     if (responderListagens) {
                         antesDaListagem()
@@ -232,6 +258,7 @@ class ResilienciaConexaoEFilaTest {
     private fun comRepo(
         timeoutMs: Long = 2_000L,
         capabilityUpload: Boolean = false,
+        prazoPrimeiraFotoMs: Long = 8_000L,
         bloco: suspend (RpcCompanionRepository, PonteControlavel, CoroutineScope) -> Unit,
     ) = runBlocking {
         val escopo = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -244,6 +271,7 @@ class ResilienciaConexaoEFilaTest {
                 workspaceId = "ws-1",
                 deviceId = "cel-1",
                 timeoutMs = timeoutMs,
+                prazoPrimeiraFotoMs = prazoPrimeiraFotoMs,
                 gerarUuid = { "req-${seq.incrementAndGet()}" },
                 agora = { 1_800_000_000L },
                 backoffReconexao = BackoffReconexao(baseMs = 20L, tetoMs = 60L, sorteio = { 0.0 }),
@@ -363,7 +391,7 @@ class ResilienciaConexaoEFilaTest {
             assertTrue(ponte.enviadas.count { it is QuadroRpc.ConversaListarReq } > listarAntes)
             assertTrue(ponte.enviadas.count { it is QuadroRpc.CompanionMesasListarReq } > mesasAntes)
             assertTrue(
-                "Deve forçar re-assinatura mesmo com assinadaId == conversa",
+                "Deve pedir uma nova foto da conversa ativa",
                 ponte.enviadas.count { it is QuadroRpc.ConversaAssinar } > assinarAntes,
             )
             assertEquals(docGatilhoAntes + 1L, repo.gatilhoRefreshDocumento.value)
@@ -371,10 +399,9 @@ class ResilienciaConexaoEFilaTest {
         }
 
     @Test
-    fun `primeiro plano aplica snapshot enquanto as duas listas aguardam resposta`() =
-        comRepo(timeoutMs = 5_000L) { repo, ponte, escopo ->
-            val conv = "conv-ativa"
-            repo.abrirConversa(conv)
+    fun `primeiro plano serializa listas atrasadas e preserva canal e menu de anexos`() =
+        comRepo(timeoutMs = 500L, capabilityUpload = true) { repo, ponte, escopo ->
+            repo.abrirConversa("conv-ativa")
             aguardar { repo.mesas.value.isNotEmpty() }
             val liberarListas = CompletableDeferred<Unit>()
             val listasEmEspera = AtomicInteger()
@@ -382,23 +409,23 @@ class ResilienciaConexaoEFilaTest {
                 listasEmEspera.incrementAndGet()
                 liberarListas.await()
             }
-            ponte.aoAssinar = { q, p ->
-                assertEquals(conv, q.conversaUuid)
-                assertNull(q.ultimoEvento)
-                p.emitirBruto(
-                    """{"tipo":"conversa_streaming","bancada_id":"ws-1","conversa_uuid":"$conv","mandatario_geracao":1,
-                    "evento":{"op":"tudo","eventos":[{"tipo":"texto","texto":"Fio atualizado"}]}}"""
-                )
-            }
-
             val retorno = escopo.async { repo.sincronizarAoVoltarAoPrimeiroPlano() }
             try {
-                aguardar { listasEmEspera.get() == 2 && repo.eventos.value.singleOrNull()?.texto == "Fio atualizado" }
+                aguardar { listasEmEspera.get() == 1 }
                 assertFalse(retorno.isCompleted)
+                assertTrue(estadoAnexos(repo).permiteAnexar)
             } finally {
                 liberarListas.complete(Unit)
             }
             retorno.await()
+            assertEquals(2, listasEmEspera.get())
+
+            // As duas respostas podem expirar na mesma volta da câmera sem invalidar o canal.
+            ponte.responderListagens = false
+            repo.sincronizarAoVoltarAoPrimeiroPlano()
+            assertTrue(repo.helloConfirmado.value)
+            assertEquals(0, ponte.desconexoesSinalizadas.get())
+            assertEquals(EstadoEnvioAnexos.DISPONIVEL, estadoAnexos(repo))
         }
 
     @Test
@@ -448,10 +475,10 @@ class ResilienciaConexaoEFilaTest {
             // Segura o transporte até observar o estado de reconexão.
             val liberarReconexao = CompletableDeferred<Unit>()
             ponte.antesDeReconectar = { liberarReconexao.await() }
-            ponte.responderListagens = false
+            ponte.socketVivo = false
             repo.sincronizarAoVoltarAoPrimeiroPlano()
 
-            assertEquals(1, ponte.desconexoesSinalizadas.get())
+            aguardar { ponte.desconexoesSinalizadas.get() == 1 }
             aguardar { repo.conexao.value?.reconectando == true }
 
             ponte.responderListagens = true
@@ -955,18 +982,21 @@ class ResilienciaConexaoEFilaTest {
         }
 
     @Test
-    fun `hello de PC antigo bloqueia anexos sem impedir mensagem de texto`() =
+    fun `troca para par sem a capability confirma incompatibilidade e permite texto`() =
         comRepo(capabilityUpload = true) { repo, ponte, _ ->
             val conv = "conv-ativa"
             repo.abrirConversa(conv)
             ponte.capabilityUpload = false
-            repo.reconectar()
+            repo.conectarNoPc("par-antigo")
+            repo.abrirConversa("conv-ativa")
             assertFalse(repo.suportaUploadAnexo.value)
+            assertEquals(EstadoEnvioAnexos.INCOMPATIVEL, estadoAnexos(repo))
 
             val arquivo = anexo("nao-enviar.bin", byteArrayOf(1))
             repo.enviarMensagem(conv, "com anexo", listOf(arquivo))
             val falho = repo.fila.value.single()
             assertTrue(falho.falhou)
+            assertEquals(AVISO_ANEXOS_INCOMPATIVEIS, falho.erro)
             assertEquals(listOf(arquivo), falho.anexos)
             assertTrue(ponte.operacoesUpload.isEmpty())
             assertTrue(ponte.enviadas.none { it is QuadroRpc.ConversaCmd })
@@ -1004,4 +1034,310 @@ class ResilienciaConexaoEFilaTest {
             aguardar { repo.eventos.value.any { it.texto == "Coletor vivo" } }
             assertEquals("Coletor vivo", repo.eventos.value.single().texto)
         }
+    private fun estadoAnexos(repo: RpcCompanionRepository) =
+        EstadoEnvioAnexos.daSessao(repo.helloConfirmado.value, repo.suportaUploadAnexo.value)
+
+    @Test
+    fun `queda temporaria mantem o mais e o envio espera o hello do mesmo par`() =
+        comRepo(capabilityUpload = true) { repo, ponte, escopo ->
+            val conversa = "conv-ativa"
+            val arquivo = anexo("camera.png", byteArrayOf(1, 2))
+            val helloIniciado = CompletableDeferred<Unit>()
+            val responder = CompletableDeferred<Unit>()
+            ponte.antesDoHello = {
+                helloIniciado.complete(Unit)
+                responder.await()
+            }
+            ponte.aoComando = { q, p -> p.emitir(QuadroRpc.ConversaCmdResp(q.requestUuid, true)) }
+            ponte.sinalizarDesconectado()
+            withTimeout(3_000L) { helloIniciado.await() }
+            assertTrue(ponte.estaConectado())
+            assertFalse(repo.helloConfirmado.value)
+            assertTrue(repo.suportaUploadAnexo.value)
+            assertTrue(estadoAnexos(repo).permiteAnexar)
+            assertEquals(AVISO_RECONEXAO, estadoAnexos(repo).aviso)
+            val envio = escopo.async(start = CoroutineStart.UNDISPATCHED) { repo.enviarMensagem(conversa, "", listOf(arquivo)) }
+            try {
+                assertFalse(envio.isCompleted)
+                assertTrue(ponte.operacoesUpload.isEmpty())
+                assertTrue(arquivo.arquivoLocal.exists())
+            } finally {
+                responder.complete(Unit)
+            }
+            withTimeout(3_000L) { envio.await() }
+            assertEquals(EstadoEnvioAnexos.DISPONIVEL, estadoAnexos(repo))
+            assertTrue(repo.fila.value.none { it.falhou })
+            assertFalse(arquivo.arquivoLocal.exists())
+        }
+
+    @Test
+    fun `anexo enviado antes do hello novo e preservado com motivo de reconexao`() =
+        comRepo(timeoutMs = 250L) { repo, ponte, escopo ->
+            val arquivo = anexo("galeria.png", byteArrayOf(1))
+            val emHello = CompletableDeferred<Unit>()
+            val liberar = CompletableDeferred<Unit>()
+            ponte.antesDoHello = {
+                emHello.complete(Unit)
+                liberar.await()
+            }
+            val troca = escopo.async { repo.conectarNoPc("par-novo") }
+            withTimeout(2_000L) { emHello.await() }
+            assertTrue(ponte.estaConectado())
+            assertEquals(EstadoEnvioAnexos.AGUARDANDO_REDE, estadoAnexos(repo))
+            repo.enviarMensagem("conv-ativa", "", listOf(arquivo))
+            liberar.complete(Unit)
+            troca.cancelAndJoin()
+            assertEquals(AVISO_RECONEXAO, repo.fila.value.single().erro)
+            assertTrue(arquivo.arquivoLocal.exists())
+            assertTrue(ponte.operacoesUpload.isEmpty())
+        }
+
+    @Test
+    fun `hello vencido fecha o canal antes de rediscar`() =
+        comRepo(timeoutMs = 150L, capabilityUpload = true) { repo, ponte, _ ->
+            ponte.responderHello = false
+            assertFalse(repo.conectar())
+            assertFalse(ponte.estaConectado())
+            assertTrue(repo.suportaUploadAnexo.value)
+            ponte.responderHello = true
+            assertTrue(repo.conectar())
+            assertTrue(repo.helloConfirmado.value)
+            assertTrue(ponte.operacoesConexao.zipWithNext().any { it == ("discar" to "fechar") })
+            assertTrue(ponte.operacoesConexao.zipWithNext().any { it == ("fechar" to "discar") })
+        }
+
+    @Test
+    fun `polling fecha canal zumbi depois de ciclos consecutivos sem resposta`() =
+        comRepo(timeoutMs = 100L) { repo, ponte, _ ->
+            aguardar { repo.mesas.value.isNotEmpty() }
+            ponte.responderListagens = false
+            repeat(2) { repo.atualizarListasEmSegundoPlano() }
+            assertEquals(0, ponte.desconexoesSinalizadas.get())
+            ponte.antesDeReconectar = { ponte.responderListagens = true }
+            repo.atualizarListasEmSegundoPlano()
+            aguardar { ponte.reconexoesTentadas.get() > 1 && repo.helloConfirmado.value }
+            assertEquals(listOf("discar", "fechar", "discar"), ponte.operacoesConexao.toList())
+        }
+
+    @Test
+    fun `assinatura sem foto repete dentro do limite ate aplicar a foto`() =
+        comRepo(prazoPrimeiraFotoMs = 100L) { repo, ponte, _ ->
+            val pedidos = AtomicInteger()
+            ponte.aoAssinar = { q, p ->
+                if (pedidos.incrementAndGet() == 2) {
+                    p.foto(q.conversaUuid, """[{"seq":5,"tipo":"texto","texto":"Fio recuperado"}]""")
+                }
+            }
+            repo.assinarConversa("conv-historica")
+            aguardar { repo.eventos.value.any { it.texto == "Fio recuperado" } }
+            repo.abrirConversa("conv-historica")
+            assertEquals(2, pedidos.get())
+        }
+
+    @Test
+    fun `foto encerra pergunta e espera antigas sem remover a pergunta do historico`() =
+        comRepo { repo, ponte, _ ->
+            val conversa = "conv-ativa"
+            repo.abrirConversa(conversa)
+            ponte.foto(conversa, """[{"seq":2,"tipo":"pergunta","spec":{"pergunta":"Qual cor?"},"resposta":null}]""",
+                ""","estado":{"esperas":[{"o_que":"CI antigo"}]}""")
+            aguardar { repo.pergunta.value.titulo == "Qual cor?" && repo.tarefas.value.isNotEmpty() }
+            ponte.foto(conversa, """[{"seq":70,"tipo":"texto","texto":"Fio atual"}]""")
+            aguardar { repo.eventos.value.any { "Fio atual" in it.texto } }
+            assertTrue(repo.pergunta.value.titulo.isEmpty())
+            assertTrue(repo.tarefas.value.isEmpty())
+            assertTrue(repo.eventos.value.any { "Qual cor?\n(encerrada)" in it.texto })
+            assertFalse(repo.eventos.value.any { "(aguardando resposta)" in it.texto })
+        }
+
+    private suspend fun PonteControlavel.foto(conversa: String, eventos: String, extras: String = "") {
+        emitirBruto(
+            """{"tipo":"conversa_streaming","bancada_id":"ws-1","conversa_uuid":"$conversa","mandatario_geracao":1,
+                "evento":{"op":"tudo","eventos":$eventos$extras}}"""
+        )
+    }
+
+    @Test
+    fun `fila em disco preserva recusas excecoes cancelamento e workspace e retenta com a mesma chave`() = runBlocking {
+        val escopo = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val arquivo = File(temporarios.root, "fila.json")
+        val ponte = PonteControlavel().apply { workspaces = listOf("ws-1", "ws-2") }
+        fun repositorio(fila: FilaTextoPendente) =
+            RpcCompanionRepository(ponte, escopo, "ws-1", "cel-1", timeoutMs = 300L, filaTexto = fila)
+        val fila = FilaTextoPendente(arquivo)
+        val repo = repositorio(fila)
+        val conversa = "conv-ativa"
+        try {
+            assertTrue(repo.conectar())
+            repo.abrirConversa(conversa)
+            repo.somenteLeitura.value = true
+            repo.enviarMensagem(conversa, "somente leitura")
+            repo.somenteLeitura.value = false
+            ponte.aoComando = { q, p -> p.emitir(QuadroRpc.ConversaCmdResp(q.requestUuid, false, erro = "Agente parado")) }
+            repo.enviarMensagem(conversa, "recusada")
+            ponte.aoComando = { _, _ -> throw IllegalArgumentException("falha simulada") }
+            repo.enviarMensagem(conversa, "exceção")
+            val despachou = CompletableDeferred<String>()
+            ponte.aoComando = { q, _ -> despachou.complete(q.requestUuid) }
+            val envio = escopo.async { repo.enviarMensagem(conversa, "cancelada") }
+            val uuid = withTimeout(2_000L) { despachou.await() }
+            envio.cancelAndJoin()
+            repo.selecionarWorkspace("ws-2")
+            repo.abrirConversa(conversa)
+            assertTrue(repo.fila.value.isEmpty())
+            repo.selecionarWorkspace("ws-1")
+            repo.abrirConversa(conversa)
+            assertEquals(4, repo.fila.value.count { it.falhou })
+            repo.encerrar()
+
+            val lidaDoDisco = FilaTextoPendente(arquivo)
+            val persistidas = lidaDoDisco.listar("ws-1", conversa)
+            assertEquals(
+                listOf(EstadoTextoPendente.NAO_ENVIADA, EstadoTextoPendente.NAO_ENVIADA,
+                    EstadoTextoPendente.ENTREGA_INCERTA, EstadoTextoPendente.ENTREGA_INCERTA),
+                persistidas.map { it.estado }
+            )
+            assertEquals(uuid, persistidas.last().requestUuid)
+            val reaberto = repositorio(lidaDoDisco)
+            try {
+                assertTrue(reaberto.conectar())
+                reaberto.abrirConversa(conversa)
+                assertEquals(listOf("somente leitura", "recusada", "exceção", "cancelada"),
+                    reaberto.fila.value.map { it.texto })
+                // Perda da resposta em um reenvio de entrega incerta mantém a mesma chave.
+                ponte.aoComando = { _, _ -> }
+                reaberto.reenviarItemFalho(conversa, persistidas.last().id)
+                assertEquals(uuid, lidaDoDisco.listar("ws-1", conversa).last().requestUuid)
+                val geracoes = CopyOnWriteArrayList<Long>()
+                ponte.aoComando = { q, p ->
+                    assertEquals(uuid, q.requestUuid)
+                    geracoes.add(q.geracaoEsperada)
+                    val resp = if (q.geracaoEsperada == 1L) {
+                        QuadroRpc.ConversaCmdResp(q.requestUuid, false, codigo = "geracao_divergente", novaGeracao = 2L)
+                    } else QuadroRpc.ConversaCmdResp(q.requestUuid, true, duplicata = true)
+                    p.emitir(resp)
+                }
+                reaberto.reenviarItemFalho(conversa, persistidas.last().id)
+                assertEquals(listOf(1L, 2L), geracoes.toList())
+                assertEquals(3, FilaTextoPendente(arquivo).listar("ws-1", conversa).size)
+                val recusada = persistidas.single { it.texto == "recusada" }
+                ponte.aoComando = { q, p ->
+                    assertNotEquals(recusada.requestUuid, q.requestUuid)
+                    p.emitir(QuadroRpc.ConversaCmdResp(q.requestUuid, true))
+                }
+                reaberto.reenviarItemFalho(conversa, recusada.id)
+                assertEquals(2, FilaTextoPendente(arquivo).listar("ws-1", conversa).size)
+            } finally {
+                reaberto.encerrar()
+            }
+        } finally {
+            repo.encerrar()
+            escopo.cancel()
+        }
+    }
+
+    @Test
+    fun `reabertura distingue texto interrompido antes e depois de despachar`() {
+        val arquivo = File(temporarios.root, "interrompidos.json")
+        val fila = FilaTextoPendente(arquivo)
+        fila.incluir("ws-1", "conv", "antes", "primeira", 1L, "par")
+        val depois = fila.incluir("ws-1", "conv", "depois", "segunda", 2L, "par")
+        fila.alterar(depois.id) { it.copy(despachada = true) }
+
+        val restauradas = FilaTextoPendente(arquivo).listar("ws-1", "conv")
+        assertEquals(listOf(EstadoTextoPendente.NAO_ENVIADA, EstadoTextoPendente.ENTREGA_INCERTA),
+            restauradas.map { it.estado })
+    }
+
+    @Test
+    fun `reenvio de entrega incerta recusado com erro_ator ou duplicata com erro gera novo requestUuid`() =
+        comRepo(timeoutMs = 120L) { repo, ponte, _ ->
+            val conv = "conv-ativa"
+            repo.abrirConversa(conv)
+
+            for (duplicata in listOf(true, false)) {
+                // 1) Envio sem resposta -> entra em ENTREGA_INCERTA preservando o requestUuid.
+                ponte.aoComando = { _, _ -> }
+                repo.enviarMensagem(conv, "mensagem erro_ator dup=$duplicata")
+                val incerto = repo.fila.value.single { it.falhou }
+                val uuidOriginal = incerto.requestUuid!!
+
+                // 2) Reenvio recebe erro_ator (com ou sem duplicata) -> queima a chave (recusada = true).
+                val recebidos = CopyOnWriteArrayList<String>()
+                ponte.aoComando = { q, p ->
+                    recebidos.add(q.requestUuid)
+                    p.emitir(
+                        QuadroRpc.ConversaCmdResp(
+                            requestUuid = q.requestUuid,
+                            ok = false,
+                            codigo = "erro_ator",
+                            erro = "ator indisponível",
+                            duplicata = duplicata,
+                        )
+                    )
+                }
+                repo.reenviarItemFalho(conv, incerto.id)
+                assertEquals(listOf(uuidOriginal), recebidos.toList())
+                assertTrue(repo.fila.value.single().falhou)
+
+                // 3) Próximo Reenviar gera novo requestUuid e entrega com sucesso.
+                ponte.aoComando = { q, p ->
+                    recebidos.add(q.requestUuid)
+                    p.emitir(QuadroRpc.ConversaCmdResp(q.requestUuid, ok = true))
+                }
+                repo.reenviarItemFalho(conv, incerto.id)
+                assertEquals(2, recebidos.size)
+                assertNotEquals("Novo reenvio deve gerar novo requestUuid", uuidOriginal, recebidos[1])
+                assertTrue(repo.fila.value.none { it.falhou })
+            }
+        }
+
+    @Test
+    fun `fila de texto com json corrompido isola arquivo e permite abrir conversa e enviar`() = runBlocking {
+        val escopo = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val arquivo = File(temporarios.root, "envios-texto.json").apply { writeText("{json corrompido!!!") }
+        val ponte = PonteControlavel()
+        val fila = FilaTextoPendente(arquivo)
+        val repo = RpcCompanionRepository(ponte, escopo, "ws-1", "cel-1", timeoutMs = 500L, filaTexto = fila)
+        try {
+            assertTrue(repo.conectar())
+            repo.abrirConversa("conv-ativa")
+            assertTrue(repo.fila.value.isEmpty())
+            assertFalse(arquivo.exists())
+            assertTrue(File(temporarios.root, "envios-texto.json.corrompido").exists())
+
+            ponte.aoComando = { q, p -> p.emitir(QuadroRpc.ConversaCmdResp(q.requestUuid, ok = true)) }
+            repo.enviarMensagem("conv-ativa", "envio após recuperação")
+            assertTrue(repo.fila.value.none { it.falhou })
+            assertEquals(1, ponte.enviadas.count { it is QuadroRpc.ConversaCmd })
+        } finally {
+            repo.encerrar()
+            escopo.cancel()
+        }
+    }
+
+    @Test
+    fun `sincronizarAoVoltarAoPrimeiroPlano acorda sessao invalidada quando transporte esta conectado`() =
+        comRepo(timeoutMs = 150L) { repo, ponte, _ ->
+            // Simula sessão invalidada enquanto o transporte aparente ainda responde conectado.
+            ponte.responderHello = false
+            assertFalse(repo.conectar())
+            assertFalse(repo.helloConfirmado.value)
+
+            ponte.socketVivo = true
+            ponte._conectado.value = true
+            ponte.responderHello = true
+            assertTrue(ponte.estaConectado())
+            val hellosAntes = ponte.enviadas.count { it is QuadroRpc.CompanionHello }
+            val reconexoesAntes = ponte.reconexoesTentadas.get()
+
+            repo.sincronizarAoVoltarAoPrimeiroPlano()
+
+            aguardar {
+                repo.helloConfirmado.value &&
+                    ponte.enviadas.count { it is QuadroRpc.CompanionHello } > hellosAntes &&
+                    ponte.reconexoesTentadas.get() > reconexoesAntes
+            }
+        }
+
 }

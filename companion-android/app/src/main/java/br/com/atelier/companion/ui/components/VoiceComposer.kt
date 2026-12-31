@@ -41,7 +41,7 @@ fun VoiceComposer(
     envioBloqueado: Boolean = false,
     repo: CompanionRepository? = null,
     // por último: SwarmScreen segue passando o envio como lambda final
-    enviar: (String) -> Unit,
+    enviar: (String) -> Boolean,
 ) {
     var texto by rememberSaveable { mutableStateOf("") }
     var simular by rememberSaveable { mutableStateOf(false) }
@@ -95,7 +95,7 @@ fun VoiceComposer(
         ) {
             ferramentas()
             Text(
-                "Envio de texto desativado no PC",
+                "Envio de texto indisponível nesta conversa",
                 Modifier.weight(1f),
                 color = cores.textSecondary,
                 style = tipos.bodyMedium,
@@ -128,8 +128,9 @@ fun VoiceComposer(
                     val ouvido = ditado.consumirEEncerrar()
                     listOf(texto.trim(), ouvido.trim()).filter { it.isNotEmpty() }.joinToString(" ")
                 }
-            texto = ""
-            if (finalTexto.isNotEmpty() || temAnexos) enviar(finalTexto)
+            if (finalTexto.isNotEmpty() || temAnexos) {
+                texto = if (enviar(finalTexto)) "" else finalTexto
+            }
         }
         // Sempre Enviar (como no desktop): com o agente respondendo a mensagem entra na fila.
         // Parar vive no card "pensando…" do fim do fio, nunca aqui.

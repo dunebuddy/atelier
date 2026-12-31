@@ -34,6 +34,7 @@ import br.com.atelier.companion.ffi.SessaoTransporteFfi
 import br.com.atelier.companion.platform.security.ArmazemArquivos
 import br.com.atelier.companion.platform.security.CofreEstadoTransporte
 import br.com.atelier.companion.platform.security.CofreTransporteKeystore
+import br.com.atelier.companion.data.wire.FilaTextoPendente
 import br.com.atelier.companion.data.wire.RpcCompanionRepository
 import java.io.File
 import android.os.Build
@@ -108,6 +109,8 @@ class Sessao(private val app: Application) : AndroidViewModel(app) {
             ArmazemArquivos(File(app.filesDir, "transporte")),
         )
 
+    private val filaTexto = FilaTextoPendente(File(app.filesDir, "envios-texto.json"))
+
     private val transporte =
         GerenciadorTransporte(
             cofre = cofreTransporte,
@@ -128,6 +131,7 @@ class Sessao(private val app: Application) : AndroidViewModel(app) {
                     workspaceId = "",
                     deviceId = deviceId,
                     appVersao = BuildConfig.VERSION_NAME,
+                    filaTexto = filaTexto,
                     temaInicial = repo.tema.value,
                     temaDesktopInicial = repo.temaDesktop.value,
                 )
@@ -307,6 +311,7 @@ class Sessao(private val app: Application) : AndroidViewModel(app) {
     fun desparear() {
         escopoSessao.launch {
             transporte.desparear()
+            withContext(Dispatchers.IO) { filaTexto.limparTudo() }
             _repositorio.value = criarPrevia()
             _modo.value = Modo.PREVIA
         }
@@ -400,14 +405,15 @@ class Sessao(private val app: Application) : AndroidViewModel(app) {
         escopoSessao.launch(Dispatchers.IO) { anexo.limparArquivos() }
     }
 
-    internal fun enviarMensagemCompositor(chave: Pair<String?, String>, texto: String) {
+    internal fun enviarMensagemCompositor(chave: Pair<String?, String>, texto: String): Boolean {
         val destino = repo
         val conversa = chave.second
         val atual = _rascunhosAnexos.value[chave] ?: RascunhoAnexosConversa()
-        if (atual.enviando || atual.preparando) return
+        if (atual.enviando || atual.preparando) return false
         if (atual.anexos.isEmpty()) {
+            if (destino is RpcCompanionRepository) return destino.enfileirarTexto(chave.first, conversa, texto)
             escopoSessao.launch { destino.enviarMensagem(conversa, texto) }
-            return
+            return true
         }
         atualizarRascunhoAnexos(chave) { it.copy(enviando = true, erro = null) }
         escopoSessao.launch {
@@ -429,6 +435,7 @@ class Sessao(private val app: Application) : AndroidViewModel(app) {
                 atualizarRascunhoAnexos(chave) { it.copy(enviando = false) }
             }
         }
+        return true
     }
 
     private fun atualizarRascunhoAnexos(

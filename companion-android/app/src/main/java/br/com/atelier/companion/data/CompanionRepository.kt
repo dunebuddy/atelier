@@ -17,6 +17,7 @@ private val SEM_CAPACIDADES = MutableStateFlow<List<String>?>(null)
 private val SEM_TERMINAIS = MutableStateFlow<List<TerminalResumo>>(emptyList())
 private val SEM_SAIDA = MutableStateFlow("")
 private val SEM_CONTADOR = MutableStateFlow(0L)
+private val SESSAO_PRONTA = MutableStateFlow(true)
 
 interface CompanionRepository {
     val tema: StateFlow<Tema>
@@ -143,6 +144,10 @@ interface CompanionRepository {
     suspend fun aprovarPermissao(cartao: CartaoPermissao, assinatura: ByteArray? = null)
 
     suspend fun recusarPermissao(cartao: CartaoPermissao)
+
+    /** Indica que o par concluiu o hello no canal atualmente aberto. */
+    val helloConfirmado: StateFlow<Boolean>
+        get() = SESSAO_PRONTA
 
     val suportaUploadAnexo: StateFlow<Boolean>
     val progressoUploadAnexo: StateFlow<ProgressoUploadAnexo?>

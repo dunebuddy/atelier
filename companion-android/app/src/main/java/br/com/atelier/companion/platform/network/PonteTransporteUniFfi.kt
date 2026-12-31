@@ -88,9 +88,7 @@ class PonteTransporteUniFfi(
     override fun estaConectado(): Boolean = _conectado.value && nativo.estaConectado()
 
     override fun sinalizarDesconectado() {
-        runCatching { nativo.desconectar() }
-        _conectado.value = false
-        _conexao.value = null
+        runCatching { desconectar() }
     }
 
     private val _conexao = MutableStateFlow<InfoConexao?>(null)
@@ -296,10 +294,13 @@ class PonteTransporteUniFfi(
         p0Cancelado = true
     }
 
-    fun desconectar() {
-        nativo.desconectar()
-        _conectado.value = false
-        _conexao.value = null
+    override fun desconectar() {
+        try {
+            nativo.desconectar()
+        } finally {
+            _conectado.value = false
+            _conexao.value = null
+        }
     }
 
     /** Desconecta e apaga identidade, estado e a chave do Keystore. */

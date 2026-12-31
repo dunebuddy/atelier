@@ -176,7 +176,7 @@ private fun NavegacaoCompanion(sessao: Sessao, estado: EstadoConexao, workspace:
     ) {
         Column(Modifier.fillMaxSize().imePadding().testTag("tela_conversa_host")) {
             val seta = leitor || canal.isNotEmpty()
-            AtelierTopBar(titulo, nome, pc.nome, !estado.reconectando, pendencias.size, seta,
+            AtelierTopBar(titulo, nome, "Rede Pessoal", !estado.reconectando, pendencias.size, seta,
                 { if (seta) voltar() else escopo.launch { gaveta.open() } }, { atencao = true }, acoes)
             if (estado.reconectando || erroRecente != null) {
                 BannerStatusConexao(
@@ -192,7 +192,7 @@ private fun NavegacaoCompanion(sessao: Sessao, estado: EstadoConexao, workspace:
             if (destino == Destino.BANCADA && mesa != null) AvisoFoto(mesa)
             Box(Modifier.weight(1f)) {
                 when {
-                    ids.isEmpty() -> Text("Conectado a ${pc.nome}. Aguardando a liberação de um Workspace no PC.",
+                    ids.isEmpty() -> Text("Conectado à Rede Pessoal. Aguardando a liberação de um Workspace.",
                         Modifier.align(Alignment.Center).padding(margem).testTag("aguardando_workspaces"))
                     doc != null -> Column {
                         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = margem)) {
@@ -219,7 +219,7 @@ private fun NavegacaoCompanion(sessao: Sessao, estado: EstadoConexao, workspace:
                         ConversasScreen(repo, atualizar, paginasConversas, ::abrirChat)
                     }
                     destino == Destino.SWARM -> SwarmScreen(sessao, canal) { canal = it }
-                    mesa == null -> AvisoBancada("Bancadas indisponíveis", "Confira a conexão com ${pc.nome}.",
+                    mesa == null -> AvisoBancada("Bancadas indisponíveis", "Confira a conexão com a Rede Pessoal.",
                         "Atualizar", ::recarregar)
                     aba == null -> AvisoBancada("Esta bancada está vazia",
                         "Abra um documento ou inicie um terminal para começar.", "+ Abrir nesta bancada") { adicionar = true }
@@ -302,7 +302,7 @@ private fun BannerStatusConexao(
             Icon(Icons.Outlined.ErrorOutline, null, Modifier.size(16.dp), tint = destaque)
         }
         Text(
-            if (reconectando) "Reconectando ao PC…" else erro.orEmpty(),
+            if (reconectando) "Reconectando à Rede Pessoal…" else erro.orEmpty(),
             Modifier.weight(1f),
             style = tipos.labelMedium,
             color = cores.textPrimary,

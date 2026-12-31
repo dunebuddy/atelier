@@ -75,7 +75,6 @@ fun FolhaConexao(
             .format(DateTimeFormatter.ofPattern(formato))
     if (confirmarDesparear) {
         DialogoDesparear(
-            pc.nome,
             { confirmarDesparear = false; fechar(); sessao.desparear() },
             { confirmarDesparear = false },
         )
@@ -92,7 +91,7 @@ fun FolhaConexao(
                 .padding(bottom = 28.dp)
         ) {
             Text("Conexão e preferências", style = tipos.headlineSmall)
-            Secao(if (aoVivo) "PC mandatário · ao vivo (mTLS)" else "PC mandatário · prévia")
+            Secao(if (aoVivo) "Rede Pessoal" else "Rede Pessoal · prévia")
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -274,18 +273,18 @@ fun FolhaConexao(
     }
 }
 
-/** Confirmação antes de esquecer o PC: apaga identidade e chaves deste celular. */
+/** Confirmação antes de sair da Rede Pessoal: apaga identidade e chaves deste celular. */
 @Composable
-private fun DialogoDesparear(nomePc: String, confirmar: () -> Unit, cancelar: () -> Unit) {
+private fun DialogoDesparear(confirmar: () -> Unit, cancelar: () -> Unit) {
     AlertDialog(
         onDismissRequest = cancelar,
         containerColor = cores.surfaceRaised,
         title = { Text("Desparear este celular?", style = tipos.headlineSmall) },
         text = {
             Text(
-                "O celular esquece $nomePc e apaga a identidade e as chaves guardadas. " +
+                "O celular sai da Rede Pessoal e apaga a identidade e as chaves guardadas. " +
                     "Para voltar, será preciso ler um novo QR no PC. " +
-                    "O PC continua listando este aparelho até você removê-lo por lá.",
+                    "O aparelho continua listado na Rede Pessoal até você removê-lo no Atelier.",
                 style = tipos.bodyMedium,
             )
         },
@@ -374,7 +373,7 @@ private fun CartaoTema(
         }
     val legenda =
         when (tema) {
-            Tema.DESKTOP -> temaDesktop?.let { "Tema do PC: ${it.titulo}" } ?: "Aguardando o PC"
+            Tema.DESKTOP -> temaDesktop?.let { "Tema do PC: ${it.titulo}" } ?: "Aguardando a Rede Pessoal"
             Tema.SISTEMA -> "Claro ou escuro, como o celular"
             else -> null
         }

@@ -152,6 +152,7 @@ internal object ProjecaoConversa {
                         when {
                             resposta != null -> "$pergunta\n→ ${textoDaResposta(resposta)}"
                             ignorada -> "$pergunta\n(ignorada)"
+                            ev.optBoolean("encerrada_na_foto") -> "$pergunta\n(encerrada)"
                             else -> "$pergunta\n(aguardando resposta)"
                         }
                     acrescentar(i, ev, texto)
@@ -200,17 +201,13 @@ internal object ProjecaoConversa {
     fun perguntaAberta(conversa: String, brutos: List<JSONObject>): Pair<Int, CartaoPergunta>? =
         perguntaAberta(conversa, brutos.indices.associateWith { brutos[it] }.toSortedMap())
 
+    fun ehPerguntaAberta(ev: JSONObject): Boolean =
+        ev.optString("tipo") == "pergunta" && ev.isNull("resposta") &&
+            !ev.optBoolean("dispensada") && !ev.optBoolean("ignorada") && !ev.optBoolean("encerrada_na_foto")
+
     fun perguntaAberta(conversa: String, brutos: SortedMap<Int, JSONObject>): Pair<Int, CartaoPergunta>? {
         // a última pergunta ainda ABERTA (uma mais recente já respondida não esconde a antiga)
-        val i =
-            brutos.entries
-                .lastOrNull {
-                    val e = it.value
-                    e.optString("tipo") == "pergunta" &&
-                        e.isNull("resposta") &&
-                        !e.optBoolean("dispensada", false) &&
-                        !e.optBoolean("ignorada", false)
-                }?.key ?: return null
+        val i = brutos.entries.lastOrNull { ehPerguntaAberta(it.value) }?.key ?: return null
         val ev = brutos.getValue(i)
         val spec = ev.optJSONObject("spec")
         val subperguntas = spec?.optJSONArray("perguntas")

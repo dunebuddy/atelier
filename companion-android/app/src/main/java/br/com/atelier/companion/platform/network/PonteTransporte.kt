@@ -26,6 +26,9 @@ fun interface PonteTransporte : TransporteCompanion {
     /** Força o estado desconectado quando uma sonda ou refresh detecta queda silenciosa do canal. */
     fun sinalizarDesconectado() {}
 
+    /** Fecha o canal nativo antes de uma nova discagem. */
+    fun desconectar() = sinalizarDesconectado()
+
     /** Envia um quadro JSON UTF-8 pelo `canal_urgente` autenticado por mTLS; `false` se desconectado ou falhar. */
     suspend fun enviarQuadro(json: String): Boolean = true
 

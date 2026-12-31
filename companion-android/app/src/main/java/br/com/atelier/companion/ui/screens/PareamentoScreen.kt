@@ -69,8 +69,8 @@ fun PareamentoScreen(
         Spacer(Modifier.height(48.dp))
         Spacer(Modifier.weight(1f))
         when (situacao) {
-            EstadoPareamento.Pareando -> StatusPareamento("Pareando com o PC…")
-            EstadoPareamento.Reconectando -> StatusPareamento("Conectando ao PC…")
+            EstadoPareamento.Pareando -> StatusPareamento("Pareando com a Rede Pessoal…")
+            EstadoPareamento.Reconectando -> StatusPareamento("Conectando à Rede Pessoal…")
             EstadoPareamento.Procurando -> StatusPareamento("Procurando o PC…")
             is EstadoPareamento.AguardandoAprovacao ->
                 AguardandoAceite(situacao.desafio, aoCancelarIngresso)

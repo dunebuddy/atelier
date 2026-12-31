@@ -1,7 +1,11 @@
 package br.com.atelier.companion.ui.components
 
 import android.Manifest
+import android.content.ClipData
+import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -40,7 +44,8 @@ internal fun MenuAnexos(
     var aberto by remember { mutableStateOf(false) }
     var nomeCaptura by rememberSaveable(chave) { mutableStateOf<String?>(null) }
 
-    val tirarFoto = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { sucesso ->
+    val contratoCamera = remember { CapturarFotoComPermissao() }
+    val tirarFoto = rememberLauncherForActivityResult(contratoCamera) { sucesso ->
         val nome = nomeCaptura
         nomeCaptura = null
         if (nome != null) {
@@ -126,4 +131,12 @@ internal fun MenuAnexos(
             )
         }
     }
+}
+
+private class CapturarFotoComPermissao : ActivityResultContracts.TakePicture() {
+    override fun createIntent(context: Context, input: Uri): Intent =
+        super.createIntent(context, input).apply {
+            clipData = ClipData.newRawUri("Foto do Atelier", input)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+        }
 }

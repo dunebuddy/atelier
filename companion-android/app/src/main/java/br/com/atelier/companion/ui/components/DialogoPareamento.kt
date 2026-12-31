@@ -26,7 +26,7 @@ fun DialogoPareamento(
         title = { Text("Pareamento de demonstração", style = tipos.headlineSmall) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                Text("Simulação local. Nenhuma conexão será feita com o PC.")
+                Text("A simulação funciona sem conexão com a Rede Pessoal.")
                 when (etapa) {
                     "qr" -> {
                         Icon(

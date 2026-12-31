@@ -19,6 +19,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
 import androidx.compose.material3.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -49,6 +50,7 @@ fun ConversaTab(
     val turno by repo.emResposta.collectAsState()
     val plano by repo.plano.collectAsState()
     val fila by repo.fila.collectAsState()
+    val helloConfirmado by repo.helloConfirmado.collectAsState()
     val suportaAnexos by repo.suportaUploadAnexo.collectAsState()
     val progressoUpload by repo.progressoUploadAnexo.collectAsState()
     val workspace by repo.workspaceAtivo.collectAsState()
@@ -56,11 +58,14 @@ fun ConversaTab(
     val chaveAnexos = workspace to conversa.id
     val rascunhoAnexos = rascunhos[chaveAnexos] ?: RascunhoAnexosConversa()
     val progressoConversa = progressoUpload?.takeIf { it.conversa == conversa.id }
-    val podeAnexar = suportaAnexos && capacidades.enviar
+    val estadoAnexos = EstadoEnvioAnexos.daSessao(helloConfirmado, suportaAnexos)
+    val podeAnexar = estadoAnexos.permiteAnexar && capacidades.enviar
     val vagasAnexos = MAX_ANEXOS_MENSAGEM - rascunhoAnexos.anexos.size
-    val envioBloqueado = rascunhoAnexos.preparando || rascunhoAnexos.enviando ||
-        (rascunhoAnexos.anexos.isNotEmpty() && !podeAnexar) || progressoConversa != null
-    var rascunhoEditar by remember(conversa.id) { mutableStateOf<String?>(null) }
+    val preparandoOuEnviando = rascunhoAnexos.preparando || rascunhoAnexos.enviando || progressoConversa != null
+    val envioBloqueado = preparandoOuEnviando ||
+        (rascunhoAnexos.anexos.isNotEmpty() && !estadoAnexos.permiteEnviar)
+    var rascunhoEditar by rememberSaveable(chaveAnexos) { mutableStateOf<String?>(null) }
+    var idEditando by rememberSaveable(chaveAnexos) { mutableStateOf<Long?>(null) }
     val pensando = turno == conversa.id
     val temMais by repo.temMaisAnteriores.collectAsState()
     val carregandoAnteriores by repo.carregandoAnteriores.collectAsState()
@@ -287,20 +292,34 @@ fun ConversaTab(
         }
         if (fila.isNotEmpty()) {
             FaixaFila(
-                fila,
+                fila.map { item ->
+                    when {
+                        item.erro == AVISO_ANEXOS_INCOMPATIVEIS ->
+                            item.copy(erro = estadoAnexos.aviso)
+                        item.erro == AVISO_RECONEXAO && helloConfirmado ->
+                            item.copy(
+                                erro = if (item.anexos.isNotEmpty() && !estadoAnexos.permiteEnviar) {
+                                    estadoAnexos.aviso
+                                } else {
+                                    "Conexão restabelecida. Toque em Reenviar."
+                                },
+                            )
+                        else -> item
+                    }
+                },
                 habilitada = !leitura && progressoConversa == null,
-                podeReenviarAnexos = suportaAnexos,
+                podeReenviarAnexos = estadoAnexos.permiteEnviar,
                 reenviar = { item -> sessao.executar { reenviarItemFalho(conversa.id, item.id) } },
                 editar = { item ->
                     rascunhoEditar = item.texto
-                    sessao.executar { tirarDaFila(conversa.id, item.id) }
+                    idEditando = item.id
                 },
                 cancelar = { item -> sessao.executar { tirarDaFila(conversa.id, item.id) } },
             )
         }
         BandejaAnexos(
             rascunhoAnexos,
-            suportaAnexos,
+            estadoAnexos.aviso,
             progressoConversa,
             remover = { sessao.removerAnexo(chaveAnexos, it) },
             cancelar = { repo.cancelarUploadAnexos(conversa.id) },
@@ -310,7 +329,7 @@ fun ConversaTab(
             ferramentas = { BotaoFerramentas(sessao, conversa, atencao, abrir) },
             anexar = {
                 key(chaveAnexos) {
-                    MenuAnexos(sessao, chaveAnexos, podeAnexar, !envioBloqueado, vagasAnexos)
+                    MenuAnexos(sessao, chaveAnexos, podeAnexar, !preparandoOuEnviando, vagasAnexos)
                 }
             },
             temAnexos = rascunhoAnexos.anexos.isNotEmpty() && podeAnexar,
@@ -322,8 +341,14 @@ fun ConversaTab(
             },
             rascunhoExterno = rascunhoEditar ?: rascunhoAnexos.legendaCancelada,
             aoConsumirRascunho = {
-                if (rascunhoEditar != null) rascunhoEditar = null
-                else sessao.consumirLegendaCancelada(chaveAnexos)
+                if (rascunhoEditar != null) {
+                    val id = idEditando
+                    rascunhoEditar = null
+                    idEditando = null
+                    if (id != null) sessao.executar {
+                        if (this === repo && workspaceAtivo.value == chaveAnexos.first) tirarDaFila(conversa.id, id)
+                    }
+                } else sessao.consumirLegendaCancelada(chaveAnexos)
             },
         )
     }

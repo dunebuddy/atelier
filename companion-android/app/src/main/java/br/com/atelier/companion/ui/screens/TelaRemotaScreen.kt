@@ -131,7 +131,7 @@ fun TelaRemotaScreen(
         val credenciais = sessao.credenciaisTelaRemota()
         if (credenciais == null) {
             erroPreCondicao =
-                "Pareie este celular com um PC para abrir o Portal Remoto de Tela."
+                "Pareie este celular com a Rede Pessoal para abrir o Portal Remoto de Tela."
             return@LaunchedEffect
         }
         val (estadoJson, companionDeviceId) = credenciais

@@ -180,7 +180,7 @@ class GerenciadorTransporte(
                 e.codigo == CodigoErroTransporte.INGRESSO_RECUSADO ||
                     e.codigo == CodigoErroTransporte.PAREAMENTO_RECUSADO
             ) {
-                falha("O PC recusou o pedido ou ele expirou. Tente de novo.")
+                falha("O pareamento com a Rede Pessoal foi recusado ou o pedido expirou. Tente de novo.")
             } else {
                 falha(mensagemParaUsuario(e))
             }
@@ -210,7 +210,7 @@ class GerenciadorTransporte(
 
     /** Tenta de novo a conexão com o PC já pareado (botão "Reconectar" ou banner). */
     suspend fun reconectar(): ResultadoPareamento {
-        val repo = _repositorio.value ?: return falha("Este celular ainda não foi pareado com um PC.")
+        val repo = _repositorio.value ?: return falha("Este celular ainda não foi pareado com a Rede Pessoal.")
         jobColdStart?.cancel()
         return try {
             val res = conectarRepositorio(repo)
@@ -322,7 +322,7 @@ class GerenciadorTransporte(
             falha(
                 motivo
                     ?: repo.ultimoErroRpc.value?.mensagem
-                    ?: "Não foi possível falar com o PC agora."
+                    ?: "Não foi possível conectar à Rede Pessoal agora."
             )
         }
     }
@@ -352,14 +352,14 @@ class GerenciadorTransporte(
                 CodigoErroTransporte.ENDERECO_INVALIDO ->
                     "Não entendi esse nome ou IP. Use algo como weltall ou 192.168.1.10."
                 CodigoErroTransporte.PAREAMENTO_RECUSADO ->
-                    "O PC recusou o pareamento ou a janela de pareamento foi fechada. Abra uma nova no Atelier do PC e leia o QR de novo."
+                    "O pareamento com a Rede Pessoal foi recusado ou a janela de pareamento foi fechada. Abra uma nova no Atelier do PC e leia o QR de novo."
                 CodigoErroTransporte.CONEXAO_INDISPONIVEL ->
-                    "Não consegui alcançar o PC. Confira se o Atelier está aberto e se o celular está na mesma rede (ou no Tailscale)."
+                    "Não consegui conectar à Rede Pessoal. Confira se o Atelier está aberto e se o celular está na mesma rede (ou no Tailscale)."
                 CodigoErroTransporte.PRAZO_ESGOTADO ->
-                    "O PC demorou demais para responder. Tente de novo."
+                    "A Rede Pessoal demorou demais para responder. Tente de novo."
                 CodigoErroTransporte.ESTADO_INVALIDO ->
-                    "O pareamento deste celular venceu ou foi revogado no PC. Desparear e parear de novo resolve."
-                else -> e.message ?: "Falha na conexão com o PC."
+                    "O pareamento deste celular com a Rede Pessoal venceu ou foi revogado. Desparear e parear de novo resolve."
+                else -> e.message ?: "Falha na conexão com a Rede Pessoal."
             }
     }
 }

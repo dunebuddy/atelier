@@ -63,7 +63,7 @@ internal class UploadLoteAnexos(
             check(
                 iniciado.uploadId.isNotBlank() && iniciado.tamanhoChunk == TAMANHO_CHUNK_ANEXO &&
                     iniciado.totalChunks == totalChunks && iniciado.proximoIndice in 0L..totalChunks
-            ) { "O PC retornou dados inválidos para iniciar o upload de ${anexo.nome}." }
+            ) { "A Rede Pessoal retornou dados inválidos para iniciar o upload de ${anexo.nome}." }
             var indice = iniciado.proximoIndice
             var confirmados = minOf(indice * TAMANHO_CHUNK_ANEXO, anexo.tamanhoBytes)
             progredir(ProgressoUploadAnexo(conversa, anexo.nome, concluidos + confirmados, total))
@@ -87,7 +87,7 @@ internal class UploadLoteAnexos(
                     }
                     check(ack.uploadId == iniciado.uploadId && ack.indice == indice &&
                         ack.proximoIndice == indice + 1 && ack.totalChunks == totalChunks
-                    ) { "O PC retornou uma confirmação inválida para ${anexo.nome}." }
+                    ) { "A Rede Pessoal retornou uma confirmação inválida para ${anexo.nome}." }
                     indice = ack.proximoIndice
                     confirmados += dados.size
                     progredir(ProgressoUploadAnexo(conversa, anexo.nome, concluidos + confirmados, total))
@@ -95,7 +95,7 @@ internal class UploadLoteAnexos(
             }
             verificar()
             val finalizado = transporte.finalizarUploadAnexo(iniciado.uploadId, geracao)
-            check(finalizado.uploadId == iniciado.uploadId) { "O PC finalizou um upload diferente do solicitado." }
+            check(finalizado.uploadId == iniciado.uploadId) { "A Rede Pessoal finalizou um upload diferente do solicitado." }
             concluidos += anexo.tamanhoBytes
             finalizado
         }

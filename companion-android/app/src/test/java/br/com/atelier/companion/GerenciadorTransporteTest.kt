@@ -81,7 +81,7 @@ class GerenciadorTransporteTest {
         val g = gerenciador()
         val r = g.parear("""{"v":1}""")
         assertTrue(r is ResultadoPareamento.Falha)
-        assertTrue((r as ResultadoPareamento.Falha).mensagem.contains("recusou"))
+        assertTrue((r as ResultadoPareamento.Falha).mensagem.contains("pareamento com a Rede Pessoal foi recusado"))
         assertEquals(EstadoPareamento.Erro(r.mensagem), g.estado.value)
         assertNull(g.repositorio.value)
         assertFalse(g.temPareamentoSalvo)
@@ -92,7 +92,7 @@ class GerenciadorTransporteTest {
         nativo.erroParear = ErroTransporte(CodigoErroTransporte.CONEXAO_INDISPONIVEL, "x")
         val g = gerenciador()
         val r = g.parear("""{"v":1}""") as ResultadoPareamento.Falha
-        assertTrue(r.mensagem.contains("alcançar o PC"))
+        assertTrue(r.mensagem.contains("conectar à Rede Pessoal"))
         assertNull(g.repositorio.value)
     }
 
@@ -243,7 +243,7 @@ class GerenciadorTransporteTest {
         val g = gerenciador()
         val desafio = (g.iniciarIngressoDireto("weltall") as ResultadoIngresso.Desafio).desafio
         val r = g.aguardarAprovacaoIngresso(desafio.sessaoId) as ResultadoPareamento.Falha
-        assertTrue(r.mensagem.contains("recusou"))
+        assertTrue(r.mensagem.contains("pareamento com a Rede Pessoal foi recusado"))
         assertEquals(EstadoPareamento.Erro(r.mensagem), g.estado.value)
         assertFalse(g.temPareamentoSalvo)
     }

@@ -19,7 +19,7 @@ fun AcoesTopo(
     val ativo by repo.workspaceAtivo.collectAsState()
     val pendencias by repo.pendencias.collectAsState()
     AtelierTopBar(
-        titulo, rotuloWorkspace(ativo, ids, detalhes), estado?.mandatario?.nome ?: "PC",
+        titulo, rotuloWorkspace(ativo, ids, detalhes), "Rede Pessoal",
         estado?.reconectando == false, pendencias.size, true, voltar, atencao, acoes,
     )
 }

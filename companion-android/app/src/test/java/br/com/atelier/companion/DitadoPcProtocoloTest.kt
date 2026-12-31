@@ -106,7 +106,7 @@ class DitadoPcProtocoloTest {
     }
 
     @Test
-    fun `suportaDitadoNativoPc acompanha capability do hello e zera ao desconectar`() = runBlocking {
+    fun `suportaDitadoNativoPc preserva suporte conhecido enquanto a sessao reconecta`() = runBlocking {
         val escopo = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         val ponte = PonteDitadoFalsa(capacidades = listOf("companion_ditado_nativo"))
         val repo = RpcCompanionRepository(ponte, escopo, workspaceId = "ws-1", deviceId = "cel-1", timeoutMs = 1_000L)
@@ -116,7 +116,8 @@ class DitadoPcProtocoloTest {
             assertTrue(repo.suportaDitadoNativoPc.value)
 
             ponte.derrubarConexao()
-            assertFalse(repo.suportaDitadoNativoPc.value)
+            assertFalse(repo.helloConfirmado.value)
+            assertTrue(repo.suportaDitadoNativoPc.value)
         } finally {
             repo.encerrar()
             escopo.cancel()

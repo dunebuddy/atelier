@@ -168,7 +168,7 @@ private fun ResumoQr(qr: QrPareamentoV1) {
         Text("$rotulo · ${it.texto}", style = tipos.bodySmall)
     }
     Text(
-        "Ao parear, este celular se registra no PC e passa a falar com ele por conexão cifrada (mTLS).",
+        "Ao parear, este celular entra na Rede Pessoal por uma conexão cifrada (mTLS).",
         style = tipos.bodyMedium,
         color = cores.textSecondary,
     )

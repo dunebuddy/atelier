@@ -35,7 +35,7 @@ import kotlinx.coroutines.withContext
 @Composable
 internal fun BandejaAnexos(
     rascunho: RascunhoAnexosConversa,
-    suportaUpload: Boolean,
+    avisoEnvio: String?,
     progresso: ProgressoUploadAnexo?,
     remover: (String) -> Unit,
     cancelar: () -> Unit,
@@ -67,8 +67,8 @@ internal fun BandejaAnexos(
                     }
                 }
             }
-            if (!suportaUpload && progresso == null && !rascunho.enviando) {
-                Text("O PC atual não oferece envio de anexos.", style = tipos.labelSmall, color = cores.textSecondary)
+            if (avisoEnvio != null && progresso == null && !rascunho.enviando) {
+                Text(avisoEnvio, style = tipos.labelSmall, color = cores.textSecondary)
             }
         }
         if (rascunho.preparando) {

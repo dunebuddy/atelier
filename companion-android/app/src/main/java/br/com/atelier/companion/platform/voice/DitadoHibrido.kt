@@ -31,7 +31,7 @@ class DitadoHibrido(
         repo: CompanionRepository?,
         aoTerminar: (texto: String, falha: Boolean) -> Unit,
     ) : this(
-        suportaPc = { repo?.suportaDitadoNativoPc?.value == true },
+        suportaPc = { repo?.helloConfirmado?.value == true && repo.suportaDitadoNativoPc.value },
         criarRemoto =
             repo?.let { r ->
                 { fim, fallback -> DitadoRemotoPc(r, aoTerminar = fim, aoFallback = fallback) }

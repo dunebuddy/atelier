@@ -786,8 +786,20 @@ class WireCodecTest {
         runBlocking {
             val escopo = CoroutineScope(SupervisorJob() + Dispatchers.Default)
             val ponte = PonteFake()
+            ponte.manipuladorEnvio = { q, fake ->
+                when (q) {
+                    is QuadroRpc.CompanionHello -> fake.injetar(
+                        QuadroRpc.CompanionHelloResp(true, "par", "Par", "LAN", 100L, listOf("banc-1"))
+                    )
+                    is QuadroRpc.ConversaListarReq -> fake.injetar(
+                        QuadroRpc.ConversaListarResp(q.requestUuid, true, emptyList())
+                    )
+                    else -> Unit
+                }
+            }
             val repo = criarRepo(ponte, escopo)
             try {
+                assertTrue(repo.conectar())
                 repo.assinarConversa("conv-1")
                 // Streaming TUDO + DELTA + ATRASOU
                 ponte.injetar(
@@ -817,15 +829,12 @@ class WireCodecTest {
                         eventoJson = "{}",
                     )
                 )
-                delay(100)
-                assertEquals(2, repo.eventos.value.size)
-                assertTrue(
-                    ponte.enviadas.count {
-                        it is QuadroRpc.ConversaAssinar &&
-                            it.conversaUuid == "conv-1" &&
-                            it.ultimoEvento == null
-                    } == 2
-                )
+                withTimeout(2_000L) {
+                    repo.eventos.first { it.size == 2 }
+                    while (ponte.enviadas.filterIsInstance<QuadroRpc.ConversaAssinar>().count {
+                        it.conversaUuid == "conv-1" && it.ultimoEvento == null
+                    } < 2) delay(10L)
+                }
 
                 // Segurança local: path traversal e cofre.db nunca chegam na rede
                 for (invalido in listOf("..", "../cofre.db", "/etc/passwd", "artefatos/../x", "cofre.db")) {

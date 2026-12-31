@@ -273,6 +273,6 @@ class PonteTransporteUniFfiTest {
             TransporteNativoUniFfi.separarRecusaUpload("sha_divergente: o arquivo não confere: 2 != 3"),
         )
         assertEquals(null to "sem codigo aqui", TransporteNativoUniFfi.separarRecusaUpload("sem codigo aqui"))
-        assertEquals(null to "O PC recusou o upload.", TransporteNativoUniFfi.separarRecusaUpload(null))
+        assertEquals(null to "A Rede Pessoal recusou o upload.", TransporteNativoUniFfi.separarRecusaUpload(null))
     }
 }

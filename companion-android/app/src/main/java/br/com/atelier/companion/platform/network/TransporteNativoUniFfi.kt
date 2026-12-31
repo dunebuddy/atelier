@@ -199,10 +199,10 @@ class TransporteNativoUniFfi(
             val bruto = texto?.trim().orEmpty()
             val corte = bruto.indexOf(": ")
             if (corte <= 0 || bruto.take(corte).any { it.isWhitespace() }) {
-                return null to bruto.ifEmpty { "O PC recusou o upload." }
+                return null to bruto.ifEmpty { "A Rede Pessoal recusou o upload." }
             }
             val mensagem = bruto.substring(corte + 2).trim()
-            return bruto.take(corte) to mensagem.ifEmpty { "O PC recusou o upload." }
+            return bruto.take(corte) to mensagem.ifEmpty { "A Rede Pessoal recusou o upload." }
         }
 
         private fun codigoDe(e: ErroCompanionFfi): CodigoErroTransporte =

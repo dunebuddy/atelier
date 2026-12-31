@@ -13,24 +13,25 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
 /**
- * Ditado sobre `SpeechRecognizer`, em pt-BR e preferindo reconhecimento local. Nunca envia nada:
- * o texto final vai para [aoTerminar] e fica editável no compositor. Usar só na thread principal.
+ * Ditado fallback sobre `SpeechRecognizer`, em pt-BR e preferindo reconhecimento local. Nunca envia
+ * nada: o texto final vai para [aoTerminar] e fica editável no compositor. Usar só na thread
+ * principal.
  *
- * Escuta **contínua**: o reconhecedor do Android corta na primeira pausa de 2–3 s, então cada
- * `onResults`/`ERROR_SPEECH_TIMEOUT`/`ERROR_NO_MATCH` só acumula o trecho e reinicia a escuta. O
- * ditado termina apenas em [encerrar] (Parar), [cancelar] ou erro fatal. A lógica de decisão vive
- * em [MotorDitadoContinuo] (testada em JVM); aqui fica só a cola com o framework.
+ * Em Android 13+ (API 33+) usa sessão segmentada (`EXTRA_SEGMENTED_SESSION`) para acumular trechos
+ * sem reiniciar o reconhecedor. Em silêncio (`ERROR_SPEECH_TIMEOUT`/`ERROR_NO_MATCH`), encerra
+ * silenciosamente preservando o texto já ditado — sem loop de reinícios nem apitos repetidos.
  */
 class DitadoAndroid(
     private val contexto: Context,
     private val aoTerminar: (texto: String, falha: Boolean) -> Unit,
-) {
+) : ControladorDitado {
     private val principal = Handler(Looper.getMainLooper())
-    private val motor = MotorDitadoContinuo()
+    private val usaSessaoSegmentada = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+    private val motor = MotorDitadoContinuo(sessaoSegmentadaPadrao = usaSessaoSegmentada)
     private var reconhecedor: SpeechRecognizer? = null
     private var geracao = 0
     private val _estado = MutableStateFlow<EstadoDitado>(EstadoDitado.Ocioso)
-    val estado: StateFlow<EstadoDitado> = _estado
+    override val estado: StateFlow<EstadoDitado> = _estado
 
     private val reinicio = Runnable { reiniciarEscuta(recriar = recriarNoReinicio) }
     private var recriarNoReinicio = false
@@ -39,11 +40,11 @@ class DitadoAndroid(
     /** `false` em emuladores/aparelhos sem serviço de reconhecimento. */
     fun disponivel(): Boolean = SpeechRecognizer.isRecognitionAvailable(contexto)
 
-    fun iniciar(): Boolean {
+    override fun iniciar(): Boolean {
         if (!disponivel()) return false
         cancelar()
-        motor.iniciar()
-        _estado.value = EstadoDitado.Ouvindo()
+        motor.iniciar(sessaoSegmentada = usaSessaoSegmentada)
+        _estado.value = EstadoDitado.Ouvindo(origem = OrigemDitado.ANDROID)
         return try {
             abrirReconhecedor()
             true
@@ -59,7 +60,7 @@ class DitadoAndroid(
      * Toque em **Parar**: pede o resultado final e entrega tudo (trechos acumulados + parcial). Se o
      * SO não responder ao `stopListening()` em ~700 ms, entrega mesmo assim: nunca fica "Ouvindo".
      */
-    fun encerrar() {
+    override fun encerrar() {
         principal.removeCallbacks(reinicio)
         val decisao = motor.pedirEncerrar()
         if (decisao is MotorDitadoContinuo.Decisao.AguardarEntrega) {
@@ -72,7 +73,7 @@ class DitadoAndroid(
      * Enviar durante o ditado: devolve já o texto completo ouvido (acumulado + parcial), encerra o
      * motor, cancela reinício/prazo agendados e libera o reconhecedor. [aoTerminar] não dispara.
      */
-    fun consumirEEncerrar(): String {
+    override fun consumirEEncerrar(): String {
         principal.removeCallbacks(reinicio)
         principal.removeCallbacks(prazoEncerrar)
         val ouvido = motor.consumirEEncerrar()
@@ -84,7 +85,7 @@ class DitadoAndroid(
     }
 
     /** Descarta a escuta em curso sem entregar texto. */
-    fun cancelar() {
+    override fun cancelar() {
         principal.removeCallbacks(reinicio)
         principal.removeCallbacks(prazoEncerrar)
         motor.cancelar()
@@ -95,15 +96,16 @@ class DitadoAndroid(
     }
 
     /** Libera o reconhecedor (`onDispose` / `onDestroy`). */
-    fun liberar() = cancelar()
+    override fun liberar() = cancelar()
 
     private fun aplicar(decisao: MotorDitadoContinuo.Decisao) {
         when (decisao) {
             MotorDitadoContinuo.Decisao.Ignorar -> Unit
             is MotorDitadoContinuo.Decisao.AguardarEntrega -> Unit
-            is MotorDitadoContinuo.Decisao.Atualizar -> _estado.value = EstadoDitado.Ouvindo(decisao.texto)
+            is MotorDitadoContinuo.Decisao.Atualizar ->
+                _estado.value = EstadoDitado.Ouvindo(decisao.texto, OrigemDitado.ANDROID)
             is MotorDitadoContinuo.Decisao.Reiniciar -> {
-                _estado.value = EstadoDitado.Ouvindo(decisao.texto)
+                _estado.value = EstadoDitado.Ouvindo(decisao.texto, OrigemDitado.ANDROID)
                 recriarNoReinicio = decisao.recriar
                 principal.removeCallbacks(reinicio)
                 principal.postDelayed(reinicio, decisao.atrasoMs)
@@ -156,11 +158,17 @@ class DitadoAndroid(
             .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             .putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
             .putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, contexto.packageName)
-            // Pedido de tolerância a pausas longas; vários reconhecedores ignoram. O que garante o
-            // ditado sem corte é o reinício automático em [MotorDitadoContinuo].
             .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 10_000L)
             .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 8_000L)
             .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 60_000L)
+            .apply {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    putExtra(
+                        RecognizerIntent.EXTRA_SEGMENTED_SESSION,
+                        RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS,
+                    )
+                }
+            }
 
     private fun criar(): SpeechRecognizer =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -180,6 +188,14 @@ class DitadoAndroid(
 
             override fun onPartialResults(parciais: Bundle?) {
                 if (vivo()) parciais?.primeiro()?.let { aplicar(motor.aoParcial(it)) }
+            }
+
+            override fun onSegmentResults(segmentResults: Bundle) {
+                if (vivo()) aplicar(motor.aoSegmento(segmentResults.primeiro()))
+            }
+
+            override fun onEndOfSegmentedSession() {
+                if (vivo()) aplicar(motor.aoFimSessaoSegmentada())
             }
 
             override fun onResults(resultados: Bundle?) {

@@ -17,6 +17,7 @@ import br.com.atelier.companion.model.DocumentoDetalhe
 import br.com.atelier.companion.model.DocumentoResumo
 import br.com.atelier.companion.model.EntradaPastaTrabalho
 import br.com.atelier.companion.model.EnvioAnexosCancelado
+import br.com.atelier.companion.model.ErroDitadoPc
 import br.com.atelier.companion.model.EscopoDetalhe
 import br.com.atelier.companion.model.EstadoConexao
 import br.com.atelier.companion.model.EventoConversa
@@ -30,6 +31,7 @@ import br.com.atelier.companion.model.ParRede
 import br.com.atelier.companion.model.PendenciaAtencao
 import br.com.atelier.companion.model.PlanoItem
 import br.com.atelier.companion.model.ProgressoUploadAnexo
+import br.com.atelier.companion.model.SessaoDitadoPc
 import br.com.atelier.companion.model.TarefaOrquestrador
 import br.com.atelier.companion.model.Tema
 import br.com.atelier.companion.model.TerminalResumo
@@ -137,6 +139,8 @@ class RpcCompanionRepository(
     override val suportaUploadAnexo: StateFlow<Boolean> = _suportaUploadAnexo
     private val _progressoUploadAnexo = MutableStateFlow<ProgressoUploadAnexo?>(null)
     override val progressoUploadAnexo: StateFlow<ProgressoUploadAnexo?> = _progressoUploadAnexo
+    private val _suportaDitadoNativoPc = MutableStateFlow(false)
+    override val suportaDitadoNativoPc: StateFlow<Boolean> = _suportaDitadoNativoPc
     private val travaUpload = Mutex()
     private val epocaConexao = AtomicLong()
     @Volatile private var uploadAtivo: Pair<String, UploadLoteAnexos>? = null
@@ -475,6 +479,7 @@ class RpcCompanionRepository(
         publicarPares(respHello.paresRede, respHello.mandatarioDeviceId)
         reconciliarWorkspaces(respHello.workspacesAutorizados, respHello.escoposDetalhe)
         _suportaUploadAnexo.value = respHello.capacidades?.contains(CAPACIDADE_UPLOAD_ANEXO) == true
+        _suportaDitadoNativoPc.value = respHello.capacidades?.contains(CAPACIDADE_DITADO_NATIVO) == true
         val semWorkspace = workspaceId.isEmpty()
 
         // A tela principal abre assim que `conexao` existe: avisa antes que a lista ainda vem.
@@ -1223,6 +1228,7 @@ class RpcCompanionRepository(
     private fun invalidarCapabilityUpload() {
         epocaConexao.incrementAndGet()
         _suportaUploadAnexo.value = false
+        _suportaDitadoNativoPc.value = false
     }
 
     override fun cancelarUploadAnexos(conversa: String) {
@@ -2125,6 +2131,95 @@ class RpcCompanionRepository(
         }
     }
 
+    // ---------- Ditado nativo no PC ----------
+
+    override suspend fun iniciarDitadoPc(idioma: String): Result<SessaoDitadoPc> {
+        val reqId = gerarUuid()
+        val resp =
+            requisitarDitado<QuadroRpc.DitadoIniciarResp>(
+                reqId,
+                QuadroRpc.DitadoIniciarReq(reqId, idioma),
+            ) ?: return Result.failure(
+                ErroDitadoPc("sem_conexao", "Sem resposta do PC para iniciar o ditado.")
+            )
+        if (!resp.ok || resp.sessaoId.isNullOrBlank()) {
+            return Result.failure(
+                ErroDitadoPc(resp.codigo, resp.erro ?: "Ditado nativo indisponível no PC.")
+            )
+        }
+        return Result.success(SessaoDitadoPc(sessaoId = resp.sessaoId, motor = resp.motor))
+    }
+
+    override suspend fun enviarAudioDitadoPc(
+        sessaoId: String,
+        seq: Long,
+        pcm16: ByteArray,
+    ): Result<String> {
+        val reqId = gerarUuid()
+        val b64 = Base64.getEncoder().encodeToString(pcm16)
+        val resp =
+            requisitarDitado<QuadroRpc.DitadoAudioResp>(
+                reqId,
+                QuadroRpc.DitadoAudioReq(reqId, sessaoId, seq, b64),
+            ) ?: return Result.failure(
+                ErroDitadoPc("sem_conexao", "Sem resposta do PC ao enviar áudio do ditado.")
+            )
+        if (!resp.ok) {
+            return Result.failure(
+                ErroDitadoPc(resp.codigo, resp.erro ?: "Falha ao transcrever áudio no PC.")
+            )
+        }
+        return Result.success(resp.texto.orEmpty())
+    }
+
+    override suspend fun finalizarDitadoPc(sessaoId: String): Result<String> {
+        val reqId = gerarUuid()
+        val resp =
+            requisitarDitado<QuadroRpc.DitadoFinalizarResp>(
+                reqId,
+                QuadroRpc.DitadoFinalizarReq(reqId, sessaoId),
+            ) ?: return Result.failure(
+                ErroDitadoPc("sem_conexao", "Sem resposta do PC ao finalizar o ditado.")
+            )
+        if (!resp.ok) {
+            return Result.failure(
+                ErroDitadoPc(resp.codigo, resp.erro ?: "Falha ao finalizar o ditado no PC.")
+            )
+        }
+        return Result.success(resp.texto.orEmpty())
+    }
+
+    override suspend fun cancelarDitadoPc(sessaoId: String) {
+        if (sessaoId.isBlank()) return
+        runCatching {
+            val reqId = gerarUuid()
+            requisitarDitado<QuadroRpc.DitadoCancelarResp>(
+                reqId,
+                QuadroRpc.DitadoCancelarReq(reqId, sessaoId),
+                limiteMs = minOf(timeoutMs, 2_000L),
+            )
+        }
+    }
+
+    private suspend inline fun <reified T : QuadroRpc> requisitarDitado(
+        requestUuid: String,
+        quadro: QuadroRpc,
+        limiteMs: Long = timeoutMs,
+    ): T? {
+        if (!ponte.conectado.value || !ponte.estaConectado()) return null
+        val deferred = CompletableDeferred<QuadroRpc?>()
+        pendentes[requestUuid] = deferred
+        pendentesMutantes.add(requestUuid)
+        try {
+            if (!enviar(quadro)) return null
+            val resposta = withTimeoutOrNull(limiteMs) { deferred.await() }
+            return resposta as? T
+        } finally {
+            pendentes.remove(requestUuid, deferred)
+            pendentesMutantes.remove(requestUuid)
+        }
+    }
+
     // ---------- Internos de protocolo ----------
 
     private suspend fun executarComandoMutanteUmaVez(
@@ -2354,6 +2449,10 @@ class RpcCompanionRepository(
                 pendentes.remove(quadro.requestUuid)?.complete(quadro)
             is QuadroRpc.ConversaStreaming -> processarStreaming(quadro)
             is QuadroRpc.SinalAtencao -> processarSinalAtencao(quadro)
+            is QuadroRpc.DitadoIniciarResp -> pendentes.remove(quadro.requestUuid)?.complete(quadro)
+            is QuadroRpc.DitadoAudioResp -> pendentes.remove(quadro.requestUuid)?.complete(quadro)
+            is QuadroRpc.DitadoFinalizarResp -> pendentes.remove(quadro.requestUuid)?.complete(quadro)
+            is QuadroRpc.DitadoCancelarResp -> pendentes.remove(quadro.requestUuid)?.complete(quadro)
             is QuadroRpc.ErroControle -> registrarErro(quadro.codigo, quadro.mensagem)
             else -> {}
         }

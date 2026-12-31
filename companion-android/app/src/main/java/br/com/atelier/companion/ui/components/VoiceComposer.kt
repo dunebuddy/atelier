@@ -22,9 +22,11 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import br.com.atelier.companion.BuildConfig
+import br.com.atelier.companion.data.CompanionRepository
 import br.com.atelier.companion.model.*
-import br.com.atelier.companion.platform.voice.DitadoAndroid
+import br.com.atelier.companion.platform.voice.DitadoHibrido
 import br.com.atelier.companion.platform.voice.EstadoDitado
+import br.com.atelier.companion.platform.voice.OrigemDitado
 import br.com.atelier.companion.theme.*
 import kotlinx.coroutines.delay
 
@@ -37,6 +39,7 @@ fun VoiceComposer(
     anexar: @Composable () -> Unit = {},
     temAnexos: Boolean = false,
     envioBloqueado: Boolean = false,
+    repo: CompanionRepository? = null,
     // por último: SwarmScreen segue passando o envio como lambda final
     enviar: (String) -> Unit,
 ) {
@@ -45,16 +48,18 @@ fun VoiceComposer(
     var aviso by remember { mutableStateOf<String?>(null) }
     val contexto = LocalContext.current
     // O ditado só preenche o campo: nunca envia, nem por silêncio. O texto segue editável.
-    val ditado = remember {
-        DitadoAndroid(contexto) { ouvido, falha ->
+    val ditado = remember(repo) {
+        DitadoHibrido(contexto, repo) { ouvido, falha ->
             if (ouvido.isNotEmpty()) texto = "$texto $ouvido".trim()
             if (falha) aviso = "Não consegui ouvir. Tente de novo ou digite."
         }
     }
     DisposableEffect(ditado) { onDispose { ditado.liberar() } }
     val estadoDitado by ditado.estado.collectAsState()
-    val ouvindo = simular || estadoDitado is EstadoDitado.Ouvindo
-    val parcial = (estadoDitado as? EstadoDitado.Ouvindo)?.parcial.orEmpty()
+    val estadoOuvindo = estadoDitado as? EstadoDitado.Ouvindo
+    val ouvindo = simular || estadoOuvindo != null
+    val parcial = estadoOuvindo?.parcial.orEmpty()
+    val ouvindoNoPc = !simular && estadoOuvindo?.origem == OrigemDitado.PC
 
     fun ouvir() {
         aviso = null
@@ -169,8 +174,8 @@ fun VoiceComposer(
                     ) {
                         Box(Modifier.size(8.dp).background(cores.primary, CircleShape))
                         Text(
-                            "Ouvindo…",
-                            Modifier.padding(start = 8.dp),
+                            if (ouvindoNoPc) "Ouvindo (PC)…" else "Ouvindo…",
+                            Modifier.padding(start = 8.dp).testTag("rotulo_ouvindo"),
                             color = cores.textSecondary,
                             style = tipos.bodyMedium,
                         )
@@ -195,6 +200,14 @@ fun VoiceComposer(
                         Modifier.padding(start = 4.dp).size(16.dp),
                         tint = cores.primary,
                     )
+                    if (ouvindoNoPc) {
+                        Text(
+                            "PC",
+                            Modifier.padding(start = 4.dp).testTag("badge_ditado_pc"),
+                            color = cores.textSecondary,
+                            style = tipos.labelSmall,
+                        )
+                    }
                     Spacer(Modifier.weight(1f))
                     TextButton(
                         { if (simular) simular = false else ditado.encerrar() },

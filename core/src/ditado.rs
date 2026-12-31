@@ -716,6 +716,8 @@ pub fn progresso() -> Progresso {
 pub fn apagar(repo: &str) -> Result<(), String> {
     *CARREGADO.lock().unwrap() = None;
     *ULTIMO_USO.lock().unwrap() = None;
+    // sem modelo não há o que reter: uma sessão do Companion que ainda o segurasse fica sem efeito
+    reter_modelo(false);
     let p = pasta_modelo(repo);
     if p.exists() {
         std::fs::remove_dir_all(&p).map_err(|e| format!("não apaguei {}: {e}", p.display()))?;
@@ -725,9 +727,11 @@ pub fn apagar(repo: &str) -> Result<(), String> {
 
 // ---------- o ditado (a tela manda o áudio aos pedaços) ----------
 
-/// Quando chegou o último áudio de um ditado que ainda não fechou. O modelo é um só para todas as janelas, e cada uma
-/// tem o seu relógio de descarga: sem isto, uma janela parada tirava o modelo de outra que estava ditando.
-static ULTIMO_AUDIO: Mutex<Option<Instant>> = Mutex::new(None);
+/// Quando chegou o último áudio de um ditado **da tela** que ainda não fechou. O modelo é um só para todas as janelas, e
+/// cada uma tem o seu relógio de descarga: sem isto, uma janela parada tirava o modelo de outra que estava ditando.
+/// Só o fluxo da tela (`comecar`/`aceitar`/`terminar`, chamados pela API) mexe aqui; o Companion tem o seu próprio
+/// marcador (`SESSAO_EXTERNA`), e por isso uma sessão dele nunca parece "a tela ditando".
+static ULTIMO_AUDIO_TELA: Mutex<Option<Instant>> = Mutex::new(None);
 /// Última atividade no modelo carregado (início, áudio ou fim): alimenta o watchdog de ociosidade no backend.
 static ULTIMO_USO: Mutex<Option<Instant>> = Mutex::new(None);
 /// Quantas operações de ditado estão executando agora no backend: o watchdog nunca descarrega enquanto > 0.
@@ -746,7 +750,31 @@ const OCIOSO_PADRAO: Duration = Duration::from_secs(10 * 60);
 /// Frequência normal de verificação do watchdog em background.
 const VERIFICACAO_VIGIA: Duration = Duration::from_secs(30);
 
+/// Uma sessão de ditado de fora da tela (o Companion Android) está com o modelo: ele não sai da memória enquanto ela
+/// existir, mesmo nas pausas de quem pensa entre uma frase e outra. Quem liga e desliga é a sessão (`reter_modelo`).
+static SESSAO_EXTERNA: AtomicBool = AtomicBool::new(false);
+
 const SEM_MODELO: &str = "o modelo de ditado não está na memória";
+/// A tela pediu o motor enquanto uma sessão do Companion está com ele (a API responde 409).
+pub const OCUPADO_COMPANION: &str = "o ditado do PC está em uso pelo celular (Companion)";
+/// O Companion pediu o motor enquanto a tela do app está ditando.
+pub const OCUPADO_TELA: &str = "o ditado do PC está em uso na tela do app";
+
+/// Quem está usando o motor: a tela do app (pela API) ou uma sessão do Companion (`MotorNativo`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Origem {
+    Tela,
+    Companion,
+}
+
+/// Um não atropela o outro: a tela não mexe no motor de uma sessão do Companion (nem nas pausas de pensamento dele), e
+/// o Companion não começa por cima de um ditado da tela. Chamado com `CARREGADO` preso.
+fn conferir_dono(origem: Origem) -> Result<(), String> {
+    match origem {
+        Origem::Tela if SESSAO_EXTERNA.load(Ordering::Acquire) => Err(OCUPADO_COMPANION.into()),
+        _ => Ok(()),
+    }
+}
 
 struct EmTranscricao;
 
@@ -839,8 +867,22 @@ fn garantir_vigia() {
 /// Começa um ditado: carrega o modelo, se ainda não está na memória, e zera o que ele lembrava. `recarregar` joga fora
 /// o que está na memória e carrega de novo (a tela pede quando o modelo falhou no meio). Devolve onde ele roda.
 pub fn comecar(modelo: &Modelo, idioma: &str, na_placa: bool, recarregar: bool) -> Result<serde_json::Value, String> {
+    comecar_de(Origem::Tela, modelo, idioma, na_placa, recarregar)
+}
+
+fn comecar_de(
+    origem: Origem,
+    modelo: &Modelo,
+    idioma: &str,
+    na_placa: bool,
+    recarregar: bool,
+) -> Result<serde_json::Value, String> {
     let _ativo = EmTranscricao::entrar();
     let mut g = CARREGADO.lock().unwrap();
+    conferir_dono(origem)?;
+    if origem == Origem::Companion && tela_ditando() {
+        return Err(OCUPADO_TELA.into());
+    }
     if recarregar || g.as_ref().is_some_and(|c| c.modelo != *modelo || c.na_placa != na_placa) {
         *g = None;
     }
@@ -871,7 +913,11 @@ pub fn comecar(modelo: &Modelo, idioma: &str, na_placa: bool, recarregar: bool) 
         #[cfg(test)]
         Motor::Simulado(_) => serde_json::json!({ "onde": "cpu" }),
     };
-    *ULTIMO_AUDIO.lock().unwrap() = Some(Instant::now());
+    match origem {
+        Origem::Tela => *ULTIMO_AUDIO_TELA.lock().unwrap() = Some(Instant::now()),
+        // retido ainda com `CARREGADO` preso: nenhuma chamada da tela passa entre o começo e a retenção
+        Origem::Companion => SESSAO_EXTERNA.store(true, Ordering::Release),
+    }
     registrar_uso();
     garantir_vigia();
     Ok(info)
@@ -880,8 +926,13 @@ pub fn comecar(modelo: &Modelo, idioma: &str, na_placa: bool, recarregar: bool) 
 /// Mais áudio. Devolve o texto inteiro até aqui (no transcribe.cpp o fim dele se corrige enquanto a pessoa fala) e onde
 /// o modelo está rodando (pode ter saído da placa no meio).
 pub fn aceitar(audio: &[f32]) -> Result<(String, serde_json::Value), String> {
+    aceitar_de(Origem::Tela, audio)
+}
+
+fn aceitar_de(origem: Origem, audio: &[f32]) -> Result<(String, serde_json::Value), String> {
     let _ativo = EmTranscricao::entrar();
     let mut g = CARREGADO.lock().unwrap();
+    conferir_dono(origem)?;
     let r = match &mut g.as_mut().ok_or(SEM_MODELO)?.motor {
         Motor::Nemotron(n) => n.aceitar(audio).map(|_| (n.texto(), serde_json::json!({ "onde": "cpu" }))),
         Motor::Voz(v) => v.aceitar(audio).map(|t| (t, v.info().clone())),
@@ -889,14 +940,21 @@ pub fn aceitar(audio: &[f32]) -> Result<(String, serde_json::Value), String> {
         Motor::Simulado(_) => Ok((String::new(), serde_json::json!({ "onde": "cpu" }))),
     };
     // depois da conta: um pedaço demorado não pode parecer abandono
-    *ULTIMO_AUDIO.lock().unwrap() = Some(Instant::now());
+    if origem == Origem::Tela {
+        *ULTIMO_AUDIO_TELA.lock().unwrap() = Some(Instant::now());
+    }
     registrar_uso();
     r
 }
 
 pub fn terminar() -> Result<String, String> {
+    terminar_de(Origem::Tela)
+}
+
+fn terminar_de(origem: Origem) -> Result<String, String> {
     let _ativo = EmTranscricao::entrar();
     let mut g = CARREGADO.lock().unwrap();
+    conferir_dono(origem)?;
     let t = match &mut g.as_mut().ok_or(SEM_MODELO)?.motor {
         Motor::Nemotron(n) => {
             n.fechar()?;
@@ -906,7 +964,9 @@ pub fn terminar() -> Result<String, String> {
         #[cfg(test)]
         Motor::Simulado(_) => String::new(),
     };
-    *ULTIMO_AUDIO.lock().unwrap() = None;
+    if origem == Origem::Tela {
+        *ULTIMO_AUDIO_TELA.lock().unwrap() = None;
+    }
     registrar_uso();
     Ok(t)
 }
@@ -917,7 +977,10 @@ pub fn descarregar() -> bool {
         return false;
     }
     let mut g = CARREGADO.lock().unwrap();
-    if EM_TRANSCRICAO.load(Ordering::Acquire) > 0 || em_uso(*ULTIMO_AUDIO.lock().unwrap()) {
+    if EM_TRANSCRICAO.load(Ordering::Acquire) > 0
+        || SESSAO_EXTERNA.load(Ordering::Acquire)
+        || em_uso(*ULTIMO_AUDIO_TELA.lock().unwrap())
+    {
         return false;
     }
     *g = None;
@@ -937,7 +1000,8 @@ fn descarregar_se_ocioso() -> bool {
     let mut g = CARREGADO.lock().unwrap();
     if g.is_none()
         || EM_TRANSCRICAO.load(Ordering::Acquire) > 0
-        || em_uso(*ULTIMO_AUDIO.lock().unwrap())
+        || SESSAO_EXTERNA.load(Ordering::Acquire)
+        || em_uso(*ULTIMO_AUDIO_TELA.lock().unwrap())
     {
         return false;
     }
@@ -952,6 +1016,141 @@ fn descarregar_se_ocioso() -> bool {
     acordar_vigia();
     crate::sistema::devolver_memoria();
     true
+}
+
+// ---------- o ditado do Companion (o celular manda o áudio; o motor é este mesmo, no PC) ----------
+
+/// Repositório e arquivo do Cohere Transcribe 2.0 (o motor `transcribe` do catálogo `modelos-ditado.json`, na raiz do
+/// repositório; um teste confere que os dois seguem iguais). O JSON não entra por `include_str!` porque o núcleo
+/// também é compilado fora da árvore do repositório (a imagem do librarian).
+const REPO_COHERE: &str = "handy-computer/cohere-transcribe-2.0-gguf";
+const ARQUIVO_COHERE: &str = "cohere-transcribe-2.0-Q4_K_M.gguf";
+
+/// O Cohere Transcribe 2.0 (gguf, transcribe.cpp): o que menos erra em português; roda onde há `voz::pacote()` (Linux).
+pub fn modelo_cohere() -> Modelo {
+    Modelo { repo: REPO_COHERE.to_string(), arquivo: Some(ARQUIVO_COHERE.to_string()) }
+}
+
+/// O Nemotron 3.5 ASR Streaming (onnx int4, onnxruntime só no processador): Linux e Windows.
+pub fn modelo_nemotron() -> Modelo {
+    Modelo { repo: REPO_NEMOTRON.to_string(), arquivo: None }
+}
+
+/// Escolhe o melhor modelo nativo entre os que o `baixado` diz que estão no disco: o Cohere (na placa de vídeo, com o
+/// processador de reserva do próprio `voz.rs`), depois o Nemotron (processador). `None` se nenhum.
+fn escolher_modelo_nativo(baixado: impl Fn(&Modelo) -> bool) -> Option<(Modelo, bool)> {
+    let cohere = modelo_cohere();
+    if baixado(&cohere) {
+        return Some((cohere, true));
+    }
+    let nemotron = modelo_nemotron();
+    baixado(&nemotron).then_some((nemotron, false))
+}
+
+/// O melhor modelo nativo **já baixado** neste PC e se ele roda na placa (`true`) ou no processador. `None` quando não
+/// há nenhum: o Companion então recebe `ditado_indisponivel` e cai no reconhecedor do próprio celular. Nunca baixa nada.
+pub fn melhor_modelo_nativo_baixado() -> Option<(Modelo, bool)> {
+    escolher_modelo_nativo(baixado)
+}
+
+/// Segura (ou solta) o modelo na memória para uma sessão de fora da tela: ver `SESSAO_EXTERNA`.
+pub fn reter_modelo(sim: bool) {
+    SESSAO_EXTERNA.store(sim, Ordering::Release);
+    if !sim {
+        acordar_vigia();
+    }
+}
+
+/// A tela do app está ditando agora (chegou áudio da tela nos últimos segundos)? Só o fluxo da tela conta: uma sessão
+/// do Companion que acabou de cancelar ou reabrir nunca aparece aqui.
+pub fn tela_ditando() -> bool {
+    em_uso(*ULTIMO_AUDIO_TELA.lock().unwrap())
+}
+
+/// Joga fora o ditado do Companion em andamento sem ler o resto do áudio (cancelado ou sessão que caiu): o modelo fica
+/// carregado, limpo, para o próximo, e deixa de ser retido. Não mexe no marcador da tela.
+pub fn cancelar() {
+    {
+        let _ativo = EmTranscricao::entrar();
+        let mut g = CARREGADO.lock().unwrap();
+        match g.as_mut().map(|c| &mut c.motor) {
+            Some(Motor::Nemotron(n)) => n.recomecar(),
+            Some(Motor::Voz(v)) => {
+                let _ = v.recomecar();
+            }
+            #[cfg(test)]
+            Some(Motor::Simulado(_)) => {}
+            None => {}
+        }
+    }
+    registrar_uso();
+    reter_modelo(false);
+}
+
+/// O que o ditado do Companion precisa do motor. A implementação de verdade é o `MotorNativo` (este módulo); os testes
+/// de rede injetam um motor falso para exercitar todo o fluxo sem o modelo de 1,4 GB (`RedeGerente::com_motor_ditado_teste`).
+pub trait MotorDitado: Send + Sync {
+    /// O modelo nativo que será usado (e se roda na placa); `None` se nenhum está baixado.
+    fn modelo_nativo(&self) -> Option<(Modelo, bool)>;
+    /// Outra pessoa (a tela do app) está ditando com o mesmo motor?
+    fn ocupado_pela_tela(&self) -> bool;
+    /// Abre a sessão: carrega o modelo, se preciso, e zera o que ele lembrava. Devolve onde roda (`{"onde": ...}`).
+    fn comecar(&self, modelo: &Modelo, idioma: &str, na_placa: bool) -> Result<serde_json::Value, String>;
+    /// Mais áudio (f32, 16 kHz, mono): o texto inteiro até aqui e onde o modelo roda.
+    fn aceitar(&self, audio: &[f32]) -> Result<(String, serde_json::Value), String>;
+    /// Fecha a fala e devolve o texto final.
+    fn terminar(&self) -> Result<String, String>;
+    /// Descarta a sessão sem texto final.
+    fn cancelar(&self);
+    /// Solta a retenção do modelo sem esperar o motor (sem a tranca nem `CARREGADO`): o caminho de reserva quando a
+    /// limpeza em segundo plano não consegue nem subir a sua thread.
+    fn soltar_retencao(&self) {}
+}
+
+/// O motor de verdade: `comecar`/`aceitar`/`terminar` deste módulo, sobre o modelo único em memória.
+pub struct MotorNativo;
+
+impl MotorDitado for MotorNativo {
+    fn modelo_nativo(&self) -> Option<(Modelo, bool)> {
+        melhor_modelo_nativo_baixado()
+    }
+    fn ocupado_pela_tela(&self) -> bool {
+        tela_ditando()
+    }
+    fn comecar(&self, modelo: &Modelo, idioma: &str, na_placa: bool) -> Result<serde_json::Value, String> {
+        // a retenção (`SESSAO_EXTERNA`) é ligada lá dentro, com `CARREGADO` preso
+        comecar_de(Origem::Companion, modelo, idioma, na_placa, false)
+    }
+    fn aceitar(&self, audio: &[f32]) -> Result<(String, serde_json::Value), String> {
+        aceitar_de(Origem::Companion, audio)
+    }
+    fn terminar(&self) -> Result<String, String> {
+        let r = terminar_de(Origem::Companion);
+        reter_modelo(false);
+        r
+    }
+    fn cancelar(&self) {
+        cancelar()
+    }
+    fn soltar_retencao(&self) {
+        reter_modelo(false)
+    }
+}
+
+/// Idioma do Companion (`pt`, `en`...) → o que o `lang_id` entende. Desconhecido ou vazio vira `auto` (detecta sozinho).
+pub fn idioma_do_companion(idioma: Option<&str>) -> &'static str {
+    match idioma.map(|i| i.trim().to_ascii_lowercase()).as_deref() {
+        Some("pt" | "pt-br" | "pt_br") => "pt-BR",
+        Some("pt-pt" | "pt_pt") => "pt-PT",
+        Some("en" | "en-us" | "en_us") => "en-US",
+        Some("en-gb" | "en_gb") => "en-GB",
+        Some("es" | "es-es" | "es_es") => "es-ES",
+        Some("es-us" | "es_us") => "es-US",
+        Some("fr" | "fr-fr" | "fr_fr") => "fr-FR",
+        Some("de" | "de-de" | "de_de") => "de-DE",
+        Some("it" | "it-it" | "it_it") => "it-IT",
+        _ => "auto",
+    }
 }
 
 /// Converte `descarregar_min` (em minutos, conforme `ditado.descarregar_min` da UI) para o prazo
@@ -999,6 +1198,52 @@ async fn bloqueando<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + S
     tokio::task::spawn_blocking(f).await.map_err(|e| Erro::Invalido(e.to_string()))?.map_err(Erro::Invalido)
 }
 
+/// Erro das rotas do ditado da tela: `Ocupado` (409 Conflict, `codigo: "ditado_ocupado"`) quando uma sessão do
+/// Companion está com o motor; o resto, como qualquer `Erro` da API.
+#[derive(Debug)]
+pub enum ErroTela {
+    Ocupado,
+    Outro(Erro),
+}
+
+impl From<Erro> for ErroTela {
+    fn from(e: Erro) -> Self {
+        ErroTela::Outro(e)
+    }
+}
+
+impl axum::response::IntoResponse for ErroTela {
+    fn into_response(self) -> axum::response::Response {
+        match self {
+            ErroTela::Ocupado => (
+                axum::http::StatusCode::CONFLICT,
+                Json(serde_json::json!({ "erro": OCUPADO_COMPANION, "codigo": "ditado_ocupado" })),
+            )
+                .into_response(),
+            ErroTela::Outro(e) => e.into_response(),
+        }
+    }
+}
+
+type RTela = Result<Json<serde_json::Value>, ErroTela>;
+
+/// A tela não toca no motor enquanto o Companion o segura (nem para carregar, nem para intercalar áudio).
+fn tela_pode_usar() -> Result<(), ErroTela> {
+    if SESSAO_EXTERNA.load(Ordering::Acquire) { Err(ErroTela::Ocupado) } else { Ok(()) }
+}
+
+/// `bloqueando` da tela: a recusa por causa do Companion (conferida de novo sob `CARREGADO`) vira 409.
+async fn bloqueando_tela<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, ErroTela> {
+    match tokio::task::spawn_blocking(f).await {
+        Err(e) => Err(ErroTela::Outro(Erro::Invalido(e.to_string()))),
+        Ok(Err(s)) if s == OCUPADO_COMPANION => Err(ErroTela::Ocupado),
+        Ok(Err(s)) => Err(ErroTela::Outro(Erro::Invalido(s))),
+        Ok(Ok(t)) => Ok(t),
+    }
+}
+
 /// `GET /api/ditado/nativo?repo=`: se está baixado, carregado e o andamento do download.
 pub async fn situacao(Query(q): Query<std::collections::HashMap<String, String>>) -> R {
     let modelo = modelo_de(&q)?;
@@ -1043,7 +1288,9 @@ pub async fn api_prazo(Json(p): Json<PedidoPrazo>) -> R {
 pub async fn api_inicio(
     Query(q): Query<std::collections::HashMap<String, String>>,
     corpo: axum::body::Bytes,
-) -> R {
+) -> RTela {
+    // antes de qualquer coisa: com o Companion ditando, a tela não recarrega nem zera o motor dele
+    tela_pode_usar()?;
     let modelo = modelo_de(&q)?;
     let idioma = q.get("idioma").cloned().unwrap_or_else(|| "auto".into());
     let recarregar = q.get("recarregar").is_some_and(|v| v == "1");
@@ -1057,19 +1304,21 @@ pub async fn api_inicio(
                 .flatten()
         });
     aplicar_descarregar_min(descarregar_min);
-    Ok(Json(bloqueando(move || comecar(&modelo, &idioma, na_placa, recarregar)).await?))
+    Ok(Json(bloqueando_tela(move || comecar(&modelo, &idioma, na_placa, recarregar)).await?))
 }
 
 /// `POST /api/ditado/nativo/audio` (corpo: f32 little-endian, 16 kHz, mono): o texto inteiro até aqui.
-pub async fn api_audio(corpo: axum::body::Bytes) -> R {
+pub async fn api_audio(corpo: axum::body::Bytes) -> RTela {
+    tela_pode_usar()?;
     let audio: Vec<f32> = corpo.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
-    let (texto, motor) = bloqueando(move || aceitar(&audio)).await?;
+    let (texto, motor) = bloqueando_tela(move || aceitar(&audio)).await?;
     Ok(Json(serde_json::json!({ "texto": texto, "motor": motor })))
 }
 
 /// `POST /api/ditado/nativo/fim`: o texto inteiro.
-pub async fn api_fim() -> R {
-    let texto = bloqueando(terminar).await?;
+pub async fn api_fim() -> RTela {
+    tela_pode_usar()?;
+    let texto = bloqueando_tela(terminar).await?;
     Ok(Json(serde_json::json!({ "texto": texto })))
 }
 
@@ -1087,6 +1336,70 @@ mod testes {
     static TESTE_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
+    fn escolhe_o_melhor_modelo_nativo_baixado() {
+        let cohere = modelo_cohere();
+        let nemotron = modelo_nemotron();
+        assert_eq!(escolher_modelo_nativo(|_| false), None, "nenhum baixado: o celular cai no reconhecedor dele");
+        assert_eq!(escolher_modelo_nativo(|m| *m == cohere), Some((cohere.clone(), true)), "Cohere roda na placa");
+        assert_eq!(escolher_modelo_nativo(|m| *m == nemotron), Some((nemotron.clone(), false)), "Nemotron, no processador");
+        assert_eq!(escolher_modelo_nativo(|_| true), Some((cohere, true)), "com os dois, o Cohere");
+        // um modelo que não existe no disco nunca conta como baixado
+        assert!(!baixado(&Modelo { repo: "x/y".into(), arquivo: Some("nao-existe.gguf".into()) }));
+    }
+
+    /// As constantes do Cohere e o catálogo `modelos-ditado.json` (raiz do repositório) seguem iguais.
+    #[test]
+    fn modelos_nativos_batem_com_o_catalogo() {
+        let caminho = Path::new(env!("CARGO_MANIFEST_DIR")).join("../modelos-ditado.json");
+        let Ok(texto) = std::fs::read_to_string(&caminho) else { return };
+        let cat: serde_json::Value = serde_json::from_str(&texto).unwrap();
+        let acha = |repo: &str| cat["modelos"].as_array().unwrap().iter().find(|m| m["repo"] == repo).cloned();
+        let c = acha(REPO_COHERE).expect("o Cohere está no catálogo");
+        assert_eq!((c["motor"].clone(), c["arquivo"].clone()), (serde_json::json!("transcribe"), serde_json::json!(ARQUIVO_COHERE)));
+        let n = acha(REPO_NEMOTRON).expect("o Nemotron está no catálogo");
+        assert_eq!(n["motor"], serde_json::json!("streaming"));
+    }
+
+    #[test]
+    fn idioma_do_companion_vira_o_que_o_motor_entende() {
+        for (entra, sai) in [
+            (Some("pt"), "pt-BR"), (Some("PT"), "pt-BR"), (Some(" pt-br "), "pt-BR"), (Some("pt-PT"), "pt-PT"),
+            (Some("en"), "en-US"), (Some("es"), "es-ES"), (Some("fr"), "fr-FR"), (Some("de"), "de-DE"),
+            (Some("it"), "it-IT"), (Some("ja"), "auto"), (Some(""), "auto"), (None, "auto"),
+        ] {
+            assert_eq!(idioma_do_companion(entra), sai, "{entra:?}");
+        }
+        assert_eq!(lang_id(idioma_do_companion(Some("pt"))), 12);
+    }
+
+    #[test]
+    fn sessao_externa_segura_o_modelo_e_cancelar_solta() {
+        let _seq = TESTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let descarregado = Arc::new(AtomicBool::new(false));
+        *ULTIMO_AUDIO_TELA.lock().unwrap() = None;
+        *CARREGADO.lock().unwrap() = Some(Carregado {
+            modelo: Modelo { repo: "teste/externa".into(), arquivo: Some("m.gguf".into()) },
+            na_placa: false,
+            motor: Motor::Simulado(TestMotor(descarregado.clone())),
+        });
+        aplicar_descarregar_min(Some(5));
+        reter_modelo(true);
+        *ULTIMO_USO.lock().unwrap() = Instant::now().checked_sub(Duration::from_secs(3600));
+        assert!(!descarregar(), "a sessão do Companion segura o modelo, mesmo parada");
+        assert!(!descarregar_se_ocioso(), "o vigia também respeita");
+        assert!(!descarregado.load(Ordering::Acquire));
+
+        cancelar();
+        assert!(!SESSAO_EXTERNA.load(Ordering::Acquire));
+        assert!(!tela_ditando());
+        assert!(CARREGADO.lock().unwrap().is_some(), "cancelar deixa o modelo carregado, limpo");
+        *ULTIMO_USO.lock().unwrap() = Instant::now().checked_sub(Duration::from_secs(3600));
+        assert!(descarregar_se_ocioso(), "solta, volta a poder sair da memória");
+        assert!(descarregado.load(Ordering::Acquire));
+        definir_prazo_ocioso(None);
+    }
+
+    #[test]
     fn o_modelo_fica_enquanto_alguem_dita() {
         let _seq = TESTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert!(!em_uso(None), "ninguém ditou");
@@ -1094,9 +1407,9 @@ mod testes {
         // ditado largado no meio (a janela fechou): depois de um tempo o modelo pode sair
         assert!(!em_uso(Instant::now().checked_sub(ABANDONADO)));
 
-        *ULTIMO_AUDIO.lock().unwrap() = Some(Instant::now());
+        *ULTIMO_AUDIO_TELA.lock().unwrap() = Some(Instant::now());
         assert!(!descarregar(), "outra janela está ditando");
-        *ULTIMO_AUDIO.lock().unwrap() = None;
+        *ULTIMO_AUDIO_TELA.lock().unwrap() = None;
         assert!(descarregar());
         // sem modelo, a tela recebe um erro que diz o que houve (e recomeça o ditado)
         assert_eq!(aceitar(&[0.0; 10]).unwrap_err(), SEM_MODELO);
@@ -1107,7 +1420,7 @@ mod testes {
         let _seq = TESTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let descarregado = Arc::new(AtomicBool::new(false));
         *PRAZO_CONFIGURADO.lock().unwrap() = Some(Duration::from_millis(80));
-        *ULTIMO_AUDIO.lock().unwrap() = None;
+        *ULTIMO_AUDIO_TELA.lock().unwrap() = None;
         *CARREGADO.lock().unwrap() = Some(Carregado {
             modelo: Modelo { repo: "teste/modelo".into(), arquivo: Some("m.gguf".into()) },
             na_placa: true,
@@ -1124,12 +1437,12 @@ mod testes {
         drop(ativo);
 
         // 2) enquanto um ditado em streaming está recebendo áudio, também não pode descarregar
-        *ULTIMO_AUDIO.lock().unwrap() = Some(Instant::now());
+        *ULTIMO_AUDIO_TELA.lock().unwrap() = Some(Instant::now());
         std::thread::sleep(Duration::from_millis(140));
         assert!(!descarregado.load(Ordering::Acquire), "não deve descarregar enquanto o ditado recebe áudio");
 
         // 3) terminou o ditado e ficou ocioso além do prazo: o watchdog descarrega sozinho
-        *ULTIMO_AUDIO.lock().unwrap() = None;
+        *ULTIMO_AUDIO_TELA.lock().unwrap() = None;
         registrar_uso();
         let inicio = Instant::now();
         while !descarregado.load(Ordering::Acquire) && inicio.elapsed() < Duration::from_secs(2) {
@@ -1156,7 +1469,7 @@ mod testes {
     fn descarregar_se_ocioso_revalida_sob_lock_e_respeita_descarregar_min() {
         let _seq = TESTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let descarregado = Arc::new(AtomicBool::new(false));
-        *ULTIMO_AUDIO.lock().unwrap() = None;
+        *ULTIMO_AUDIO_TELA.lock().unwrap() = None;
         *CARREGADO.lock().unwrap() = Some(Carregado {
             modelo: Modelo { repo: "teste/toctou".into(), arquivo: Some("m.gguf".into()) },
             na_placa: false,
@@ -1184,5 +1497,98 @@ mod testes {
         assert!(CARREGADO.lock().unwrap().is_none());
 
         definir_prazo_ocioso(None);
+    }
+
+    fn carregar_simulado(repo: &str) -> (Modelo, Arc<AtomicBool>) {
+        let descarregado = Arc::new(AtomicBool::new(false));
+        let modelo = Modelo { repo: repo.into(), arquivo: Some("m.gguf".into()) };
+        *CARREGADO.lock().unwrap() = Some(Carregado {
+            modelo: modelo.clone(),
+            na_placa: false,
+            motor: Motor::Simulado(TestMotor(descarregado.clone())),
+        });
+        (modelo, descarregado)
+    }
+
+    #[test]
+    fn o_ciclo_do_companion_nunca_parece_a_tela_ditando() {
+        let _seq = TESTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        *ULTIMO_AUDIO_TELA.lock().unwrap() = None;
+        reter_modelo(false);
+        let (modelo, _) = carregar_simulado("teste/companion");
+        let m = MotorNativo;
+
+        m.comecar(&modelo, "auto", false).unwrap();
+        assert!(SESSAO_EXTERNA.load(Ordering::Acquire), "o começo do Companion já retém o modelo");
+        assert!(!tela_ditando(), "começar pelo Companion não marca a tela");
+        m.aceitar(&[0.0; 16]).unwrap();
+        assert!(!tela_ditando(), "áudio do Companion não marca a tela");
+        // cancela e reabre na hora (o celular reconectou): nada de falso "em uso na tela do app"
+        m.cancelar();
+        assert!(!SESSAO_EXTERNA.load(Ordering::Acquire));
+        assert!(!m.ocupado_pela_tela());
+        m.comecar(&modelo, "auto", false).expect("reabrir logo depois de cancelar não é ditado_ocupado");
+        m.terminar().unwrap();
+        assert!(!SESSAO_EXTERNA.load(Ordering::Acquire));
+        assert!(!tela_ditando());
+
+        // com a tela ditando de verdade, o Companion é que fica de fora
+        comecar(&modelo, "auto", false, false).unwrap();
+        assert!(tela_ditando());
+        assert_eq!(m.comecar(&modelo, "auto", false).unwrap_err(), OCUPADO_TELA);
+        assert!(!SESSAO_EXTERNA.load(Ordering::Acquire), "a recusa não retém nada");
+        terminar().unwrap();
+        assert!(!tela_ditando());
+        *CARREGADO.lock().unwrap() = None;
+    }
+
+    #[test]
+    fn a_tela_nao_atropela_uma_sessao_do_companion() {
+        let _seq = TESTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        *ULTIMO_AUDIO_TELA.lock().unwrap() = None;
+        let (modelo, descarregado) = carregar_simulado("teste/atropelo");
+        MotorNativo.comecar(&modelo, "auto", false).unwrap();
+        // nem recarregar, nem intercalar áudio, nem fechar a fala do celular
+        assert_eq!(comecar(&modelo, "auto", false, true).unwrap_err(), OCUPADO_COMPANION);
+        assert!(!descarregado.load(Ordering::Acquire), "o recarregar da tela não jogou fora o modelo do Companion");
+        assert_eq!(aceitar(&[0.0; 4]).unwrap_err(), OCUPADO_COMPANION);
+        assert_eq!(terminar().unwrap_err(), OCUPADO_COMPANION);
+        assert!(!tela_ditando());
+        MotorNativo.cancelar();
+        comecar(&modelo, "auto", false, false).expect("solto pelo Companion, a tela volta a poder");
+        terminar().unwrap();
+        *CARREGADO.lock().unwrap() = None;
+    }
+
+    #[test]
+    fn api_da_tela_responde_409_com_o_companion_ditando() {
+        use axum::response::IntoResponse;
+        let _seq = TESTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_, descarregado) = carregar_simulado("teste/api409");
+        definir_prazo_ocioso(None);
+        reter_modelo(true);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let q = std::collections::HashMap::from([("repo".to_string(), "teste/api409".to_string())]);
+        let inicio = rt.block_on(api_inicio(Query(q), axum::body::Bytes::from_static(b"{\"descarregar_min\":0}")));
+        let er = inicio.unwrap_err();
+        assert!(matches!(er, ErroTela::Ocupado), "{er:?}");
+        assert_eq!(er.into_response().status(), axum::http::StatusCode::CONFLICT);
+        assert_eq!(*PRAZO_CONFIGURADO.lock().unwrap(), None, "a recusa vem antes de mexer em qualquer coisa");
+        let audio = rt.block_on(api_audio(axum::body::Bytes::from(vec![0u8; 16])));
+        assert!(matches!(audio, Err(ErroTela::Ocupado)));
+        assert!(matches!(rt.block_on(api_fim()), Err(ErroTela::Ocupado)));
+        assert!(CARREGADO.lock().unwrap().is_some() && !descarregado.load(Ordering::Acquire));
+        reter_modelo(false);
+        *CARREGADO.lock().unwrap() = None;
+    }
+
+    #[test]
+    fn apagar_solta_a_retencao() {
+        let _seq = TESTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        carregar_simulado("teste/apagar");
+        reter_modelo(true);
+        apagar("teste-que-nao-existe/apagar").unwrap();
+        assert!(CARREGADO.lock().unwrap().is_none());
+        assert!(!SESSAO_EXTERNA.load(Ordering::Acquire), "sem modelo, nada fica retido");
     }
 }

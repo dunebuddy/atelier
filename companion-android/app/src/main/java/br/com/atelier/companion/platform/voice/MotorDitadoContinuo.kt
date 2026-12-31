@@ -1,15 +1,16 @@
 package br.com.atelier.companion.platform.voice
 
 /**
- * Máquina de estados da escuta contínua (pura, testável em JVM, sem framework Android).
+ * Máquina de estados do ditado fallback via `SpeechRecognizer` (pura, testável em JVM).
  *
- * O `SpeechRecognizer` corta a escuta na primeira pausa de 2–3 s (`onResults`, ou
- * `ERROR_SPEECH_TIMEOUT`/`ERROR_NO_MATCH`). Aqui isso nunca encerra o ditado: o motor acumula o
- * que foi ouvido e manda reiniciar a escuta. Só termina por [pedirEncerrar] (Parar), [cancelar],
- * erro fatal ou excesso de silêncio total.
+ * - Em Android 13+ (API 33+) com sessão segmentada ativa: cada `onSegmentResults` acumula o trecho
+ *   sem reiniciar a sessão (zero apitos extras), e `onEndOfSegmentedSession` encerra preservando tudo.
+ * - Em API < 33: reinicia apenas quando `onResults` devolve texto novo.
+ * - Em silêncio (`ERROR_SPEECH_TIMEOUT` / `ERROR_NO_MATCH`): **nunca** reinicia em loop — encerra
+ *   silenciosamente preservando todo o texto já ditado no campo (0 apitos repetidos).
  */
 class MotorDitadoContinuo(
-    private val maxErrosSemFala: Int = MAX_ERROS_SEM_FALA,
+    private val sessaoSegmentadaPadrao: Boolean = false,
 ) {
     sealed interface Decisao {
         /** Nada a fazer (callback atrasado de uma escuta já encerrada/cancelada). */
@@ -29,20 +30,22 @@ class MotorDitadoContinuo(
     }
 
     private val acumulador = AcumuladorDitado()
-    private var errosSemFala = 0
+    private var sessaoSegmentadaAtiva = sessaoSegmentadaPadrao
+    private var jaRecriouPorBusy = false
     private var reinicioPendente = false
     private var encerrando = false
 
-    /** `true` entre [iniciar] e o fim (Parar, Cancelar ou erro fatal). */
+    /** `true` entre [iniciar] e o fim (Parar, Cancelar, silêncio ou erro fatal). */
     var ouvindoContinuo: Boolean = false
         private set
 
     val texto: String
         get() = acumulador.combinado
 
-    fun iniciar() {
+    fun iniciar(sessaoSegmentada: Boolean = sessaoSegmentadaPadrao) {
         acumulador.limpar()
-        errosSemFala = 0
+        sessaoSegmentadaAtiva = sessaoSegmentada
+        jaRecriouPorBusy = false
         reinicioPendente = false
         encerrando = false
         ouvindoContinuo = true
@@ -52,31 +55,61 @@ class MotorDitadoContinuo(
         if (!ouvindoContinuo) return Decisao.Ignorar
         if (parcial.isBlank()) return Decisao.Ignorar
         acumulador.definirParcial(parcial)
-        errosSemFala = 0
+        jaRecriouPorBusy = false
         return Decisao.Atualizar(acumulador.combinado)
+    }
+
+    /** `onSegmentResults` (Android 13+): acumula o segmento mantendo a sessão aberta, sem reiniciar. */
+    fun aoSegmento(resultado: String?): Decisao {
+        if (!ouvindoContinuo) return Decisao.Ignorar
+        acumulador.fecharTrecho(resultado)
+        jaRecriouPorBusy = false
+        return if (encerrando) terminar(falha = false) else Decisao.Atualizar(acumulador.combinado)
+    }
+
+    /** `onEndOfSegmentedSession` (Android 13+): encerra preservando tudo o que foi ditado. */
+    fun aoFimSessaoSegmentada(): Decisao {
+        if (!ouvindoContinuo) return Decisao.Ignorar
+        acumulador.preservarParcial()
+        return terminar(falha = false)
     }
 
     fun aoResultados(resultado: String?): Decisao {
         if (!ouvindoContinuo) return Decisao.Ignorar
         val antes = acumulador.combinado
         acumulador.fecharTrecho(resultado)
-        if (acumulador.combinado != antes || !resultado.isNullOrBlank()) errosSemFala = 0
-        return if (encerrando) terminar(falha = false) else reiniciar(ATRASO_APOS_RESULTADO_MS)
+        val houveTextoNovo = !resultado.isNullOrBlank() || acumulador.combinado != antes
+        if (encerrando || sessaoSegmentadaAtiva || !houveTextoNovo) {
+            return terminar(falha = false)
+        }
+        jaRecriouPorBusy = false
+        return reiniciar(ATRASO_APOS_RESULTADO_MS)
     }
 
     fun aoErro(codigo: Int): Decisao {
         if (!ouvindoContinuo) return Decisao.Ignorar
-        if (codigo !in ERROS_BENIGNOS) {
-            // permissão, rede, áudio, servidor…: para já, mas entrega o que já foi ouvido
-            acumulador.preservarParcial()
-            return terminar(falha = true)
-        }
-        val falou = acumulador.parcial.isNotBlank()
         acumulador.preservarParcial()
-        if (encerrando) return terminar(falha = false)
-        if (falou) errosSemFala = 0 else errosSemFala++
-        if (errosSemFala >= maxErrosSemFala) return terminar(falha = false)
-        return reiniciar(ATRASO_APOS_ERRO_MS, recriar = codigo == ERROR_RECOGNIZER_BUSY)
+        return when (codigo) {
+            ERROR_SPEECH_TIMEOUT,
+            ERROR_NO_MATCH,
+            -> {
+                // Silêncio ou sem correspondência: encerra silenciosamente preservando o texto
+                // já ditado, sem loop de reinícios nem apitos repetidos.
+                terminar(falha = false)
+            }
+            ERROR_RECOGNIZER_BUSY -> {
+                if (encerrando || jaRecriouPorBusy) {
+                    terminar(falha = false)
+                } else {
+                    jaRecriouPorBusy = true
+                    reiniciar(ATRASO_APOS_ERRO_MS, recriar = true)
+                }
+            }
+            else -> {
+                // Permissão, rede, áudio, servidor…: para já, entregando o que já foi ouvido.
+                terminar(falha = true)
+            }
+        }
     }
 
     /** O Paulo tocou em **Parar**. */
@@ -119,7 +152,7 @@ class MotorDitadoContinuo(
         ouvindoContinuo = false
         reinicioPendente = false
         encerrando = false
-        errosSemFala = 0
+        jaRecriouPorBusy = false
         acumulador.limpar()
     }
 
@@ -133,6 +166,7 @@ class MotorDitadoContinuo(
         ouvindoContinuo = false
         reinicioPendente = false
         encerrando = false
+        jaRecriouPorBusy = false
         acumulador.limpar()
         return Decisao.Terminar(entrega, falha)
     }
@@ -141,12 +175,10 @@ class MotorDitadoContinuo(
         const val ATRASO_APOS_RESULTADO_MS = 80L
         const val ATRASO_APOS_ERRO_MS = 150L
         const val PRAZO_ENCERRAR_MS = 700L
-        const val MAX_ERROS_SEM_FALA = 6
 
         // Espelham `SpeechRecognizer.ERROR_*` (constantes do SDK, validadas em teste).
         const val ERROR_SPEECH_TIMEOUT = 6
         const val ERROR_NO_MATCH = 7
         const val ERROR_RECOGNIZER_BUSY = 8
-        val ERROS_BENIGNOS = setOf(ERROR_SPEECH_TIMEOUT, ERROR_NO_MATCH, ERROR_RECOGNIZER_BUSY)
     }
 }

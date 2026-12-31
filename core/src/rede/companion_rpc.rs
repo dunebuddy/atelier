@@ -54,7 +54,7 @@ use super::rpc::{
 pub const VERSAO_PROTOCOLO_COMPANION: u32 = 1;
 
 /// Capacidades que este servidor anuncia em `companion_hello_resp`.
-pub const CAPACIDADES_SERVIDOR: [&str; 12] = [
+pub const CAPACIDADES_SERVIDOR: [&str; 13] = [
     "conversa_listar",
     "conversa_explorar",
     "conversa_arquivo_p0",
@@ -67,6 +67,7 @@ pub const CAPACIDADES_SERVIDOR: [&str; 12] = [
     "documento_listar",
     "conversa_historico",
     "conversa_upload_anexo",
+    "companion_ditado_nativo",
 ];
 
 pub use super::{MAX_BYTES_ARQUIVO_COMPANION, TAMANHO_CHUNK_COMPANION};
@@ -1152,6 +1153,8 @@ pub struct EstadoCompanion {
     ultimo_estado_rede: Mutex<HashMap<[u8; 32], Vec<u8>>>,
     /// Fotos e arquivos que o celular está mandando para uma conversa (`conversa_upload_*`).
     pub(crate) uploads: uploads::EstadoUploads,
+    /// A sessão única de ditado silencioso no motor nativo do PC (`ditado_*`).
+    pub(crate) ditado: ditado::EstadoDitado,
 }
 
 impl EstadoCompanion {
@@ -1170,6 +1173,7 @@ impl EstadoCompanion {
             requisicoes_vistas: Mutex::new(DedupeSwarmResponder::default()),
             ultimo_estado_rede: Mutex::new(HashMap::new()),
             uploads: uploads::EstadoUploads::default(),
+            ditado: ditado::EstadoDitado::default(),
         };
         // o estado dos uploads é só de memória: um parcial no disco a esta altura é de uma execução anterior
         est.faxinar_uploads();
@@ -2599,6 +2603,7 @@ fn erro_interno(e: impl std::fmt::Display) -> ErroCompanion {
     ErroCompanion::novo("erro_interno", e.to_string())
 }
 
+mod ditado;
 mod mesas;
 pub mod uploads;
 
@@ -3621,6 +3626,10 @@ impl RedeGerente {
                 | MensagemRpc::ConversaUploadChunk { .. }
                 | MensagemRpc::ConversaUploadFinalizar { .. }
                 | MensagemRpc::ConversaUploadCancelar { .. }) => return self.responder_upload_sync(par_pub, m),
+            m @ (MensagemRpc::DitadoIniciar { .. }
+                | MensagemRpc::DitadoAudio { .. }
+                | MensagemRpc::DitadoFinalizar { .. }
+                | MensagemRpc::DitadoCancelar { .. }) => return self.responder_ditado_sync(par_pub, m),
             MensagemRpc::CompanionHello { protocolo_versao, .. } => {
                 self.hello_sync(par_pub, protocolo_versao).unwrap_or_else(|e| {
                     MensagemRpc::CompanionHelloResp {
@@ -3814,8 +3823,17 @@ impl RedeGerente {
             }
             _ => {}
         }
+        // a época do ditado é lida aqui, antes do `spawn_blocking`: o `abort` da tarefa na queda/revogação não para um
+        // bloqueante já em curso, e é a época que faz esse `ditado_iniciar` atrasado desistir (`companion_rpc/ditado.rs`)
+        let epoca_ditado = matches!(msg, MensagemRpc::DitadoIniciar { .. }).then(|| self.companion.ditado.epoca(&par_pub));
         let g = Arc::clone(self);
-        let resp = tokio::task::spawn_blocking(move || g.responder_rpc_companion_sync(par_pub, msg)).await;
+        let resp = tokio::task::spawn_blocking(move || match (epoca_ditado, msg) {
+            (Some(epoca), MensagemRpc::DitadoIniciar { request_uuid, idioma }) => {
+                Some(g.responder_ditado_iniciar_sync(par_pub, request_uuid, idioma, epoca))
+            }
+            (_, msg) => g.responder_rpc_companion_sync(par_pub, msg),
+        })
+        .await;
         if let Ok(Some(r)) = resp
             && let Ok(bytes) = serde_json::to_vec(&r)
         {
@@ -4273,6 +4291,7 @@ impl RedeGerente {
         self.companion.cancelar_assinantes_atencao(None);
         self.companion.cancelar_todas_transferencias();
         self.companion.descartar_todos_uploads();
+        self.companion.ditado.descartar_todas();
     }
 }
 
@@ -4902,9 +4921,13 @@ mod testes {
         assert_eq!(fio["abas"][0], json!({"tipo": "visao", "titulo": "V", "ref_id": "1", "ativa": true}));
 
         // as capacidades novas estão anunciadas
-        for c in ["escopos_detalhe", "mesas_v2", "documento_listar", "conversa_historico", "conversa_upload_anexo"] {
+        for c in [
+            "escopos_detalhe", "mesas_v2", "documento_listar", "conversa_historico", "conversa_upload_anexo",
+            "companion_ditado_nativo",
+        ] {
             assert!(CAPACIDADES_SERVIDOR.contains(&c), "{c}");
         }
+        assert_eq!(CAPACIDADES_SERVIDOR.len(), 13);
     }
 
     #[test]

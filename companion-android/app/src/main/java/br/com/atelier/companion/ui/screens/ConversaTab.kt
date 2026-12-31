@@ -315,6 +315,7 @@ fun ConversaTab(
             },
             temAnexos = rascunhoAnexos.anexos.isNotEmpty() && podeAnexar,
             envioBloqueado = envioBloqueado,
+            repo = repo,
             enviar = {
                 seguirFim = true
                 sessao.enviarMensagemCompositor(chaveAnexos, it)

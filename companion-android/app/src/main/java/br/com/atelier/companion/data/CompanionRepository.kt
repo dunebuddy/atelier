@@ -147,6 +147,26 @@ interface CompanionRepository {
     val suportaUploadAnexo: StateFlow<Boolean>
     val progressoUploadAnexo: StateFlow<ProgressoUploadAnexo?>
 
+    /** `true` quando o PC conectado anunciou `"companion_ditado_nativo"` em `capacidades`. */
+    val suportaDitadoNativoPc: StateFlow<Boolean>
+        get() = SEM_CARGA
+
+    suspend fun iniciarDitadoPc(idioma: String = "pt"): Result<SessaoDitadoPc> =
+        Result.failure(ErroDitadoPc("ditado_indisponivel", "Ditado nativo do PC indisponível."))
+
+    suspend fun enviarAudioDitadoPc(
+        sessaoId: String,
+        seq: Long,
+        pcm16: ByteArray,
+    ): Result<String> =
+        Result.failure(ErroDitadoPc("ditado_indisponivel", "Ditado nativo do PC indisponível."))
+
+    suspend fun finalizarDitadoPc(sessaoId: String): Result<String> =
+        Result.failure(ErroDitadoPc("ditado_indisponivel", "Ditado nativo do PC indisponível."))
+
+    /** Melhor esforço: cancela a sessão de ditado no PC sem lançar erro para a UI. */
+    suspend fun cancelarDitadoPc(sessaoId: String) {}
+
     fun cancelarUploadAnexos(conversa: String) {}
 
     suspend fun enviarMensagem(

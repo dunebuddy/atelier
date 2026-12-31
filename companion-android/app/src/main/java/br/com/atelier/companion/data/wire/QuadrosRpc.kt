@@ -116,6 +116,7 @@ data class AssinaturaPermissaoV2Wire(
 }
 
 internal const val CAPACIDADE_UPLOAD_ANEXO = "conversa_upload_anexo"
+internal const val CAPACIDADE_DITADO_NATIVO = "companion_ditado_nativo"
 
 /**
  * Ações remotas aceitas em `conversa_cmd` (`core/src/rede/rpc.rs::AcaoConversaRemota`).
@@ -1025,6 +1026,112 @@ sealed interface QuadroRpc {
             const val TIPO = "erro_controle"
         }
     }
+
+    data class DitadoIniciarReq(
+        val requestUuid: String,
+        val idioma: String = "pt",
+    ) : QuadroRpc {
+        override val tipo: String = TIPO
+
+        companion object {
+            const val TIPO = "ditado_iniciar"
+        }
+    }
+
+    data class DitadoIniciarResp(
+        val requestUuid: String,
+        val ok: Boolean,
+        val sessaoId: String? = null,
+        val motor: String? = null,
+        val erro: String? = null,
+        val codigo: String? = null,
+    ) : QuadroRpc {
+        override val tipo: String = TIPO
+
+        companion object {
+            const val TIPO = "ditado_iniciar_resp"
+        }
+    }
+
+    data class DitadoAudioReq(
+        val requestUuid: String,
+        val sessaoId: String,
+        val seq: Long,
+        val pcm16B64: String,
+    ) : QuadroRpc {
+        override val tipo: String = TIPO
+
+        companion object {
+            const val TIPO = "ditado_audio"
+        }
+    }
+
+    data class DitadoAudioResp(
+        val requestUuid: String,
+        val ok: Boolean,
+        val sessaoId: String? = null,
+        val seq: Long? = null,
+        val texto: String? = null,
+        val motor: String? = null,
+        val erro: String? = null,
+        val codigo: String? = null,
+    ) : QuadroRpc {
+        override val tipo: String = TIPO
+
+        companion object {
+            const val TIPO = "ditado_audio_resp"
+        }
+    }
+
+    data class DitadoFinalizarReq(
+        val requestUuid: String,
+        val sessaoId: String,
+    ) : QuadroRpc {
+        override val tipo: String = TIPO
+
+        companion object {
+            const val TIPO = "ditado_finalizar"
+        }
+    }
+
+    data class DitadoFinalizarResp(
+        val requestUuid: String,
+        val ok: Boolean,
+        val sessaoId: String? = null,
+        val texto: String? = null,
+        val erro: String? = null,
+        val codigo: String? = null,
+    ) : QuadroRpc {
+        override val tipo: String = TIPO
+
+        companion object {
+            const val TIPO = "ditado_finalizar_resp"
+        }
+    }
+
+    data class DitadoCancelarReq(
+        val requestUuid: String,
+        val sessaoId: String,
+    ) : QuadroRpc {
+        override val tipo: String = TIPO
+
+        companion object {
+            const val TIPO = "ditado_cancelar"
+        }
+    }
+
+    data class DitadoCancelarResp(
+        val requestUuid: String,
+        val ok: Boolean,
+        val erro: String? = null,
+        val codigo: String? = null,
+    ) : QuadroRpc {
+        override val tipo: String = TIPO
+
+        companion object {
+            const val TIPO = "ditado_cancelar_resp"
+        }
+    }
 }
 
 /** Codec JSON zero-bloat (`org.json`) para todos os [QuadroRpc] do protocolo Companion. */
@@ -1444,6 +1551,64 @@ object CodecQuadrosRpc {
                             ?: obj.optStringOrNull("erro")
                             ?: "erro de controle do servidor",
                 )
+            QuadroRpc.DitadoIniciarReq.TIPO ->
+                QuadroRpc.DitadoIniciarReq(
+                    requestUuid = obj.exigirString("request_uuid"),
+                    idioma = obj.optStringOrNull("idioma") ?: "pt",
+                )
+            QuadroRpc.DitadoIniciarResp.TIPO ->
+                QuadroRpc.DitadoIniciarResp(
+                    requestUuid = obj.exigirString("request_uuid"),
+                    ok = obj.exigirBoolean("ok"),
+                    sessaoId = obj.optStringOrNull("sessao_id"),
+                    motor = obj.optStringOrNull("motor"),
+                    erro = obj.optStringOrNull("erro"),
+                    codigo = obj.optStringOrNull("codigo"),
+                )
+            QuadroRpc.DitadoAudioReq.TIPO ->
+                QuadroRpc.DitadoAudioReq(
+                    requestUuid = obj.exigirString("request_uuid"),
+                    sessaoId = obj.exigirString("sessao_id"),
+                    seq = obj.exigirLong("seq"),
+                    pcm16B64 = obj.exigirString("pcm16_b64"),
+                )
+            QuadroRpc.DitadoAudioResp.TIPO ->
+                QuadroRpc.DitadoAudioResp(
+                    requestUuid = obj.exigirString("request_uuid"),
+                    ok = obj.exigirBoolean("ok"),
+                    sessaoId = obj.optStringOrNull("sessao_id"),
+                    seq = obj.optLongOrNull("seq"),
+                    texto = obj.optStringOrNull("texto"),
+                    motor = obj.optStringOrNull("motor"),
+                    erro = obj.optStringOrNull("erro"),
+                    codigo = obj.optStringOrNull("codigo"),
+                )
+            QuadroRpc.DitadoFinalizarReq.TIPO ->
+                QuadroRpc.DitadoFinalizarReq(
+                    requestUuid = obj.exigirString("request_uuid"),
+                    sessaoId = obj.exigirString("sessao_id"),
+                )
+            QuadroRpc.DitadoFinalizarResp.TIPO ->
+                QuadroRpc.DitadoFinalizarResp(
+                    requestUuid = obj.exigirString("request_uuid"),
+                    ok = obj.exigirBoolean("ok"),
+                    sessaoId = obj.optStringOrNull("sessao_id"),
+                    texto = obj.optStringOrNull("texto"),
+                    erro = obj.optStringOrNull("erro"),
+                    codigo = obj.optStringOrNull("codigo"),
+                )
+            QuadroRpc.DitadoCancelarReq.TIPO ->
+                QuadroRpc.DitadoCancelarReq(
+                    requestUuid = obj.exigirString("request_uuid"),
+                    sessaoId = obj.exigirString("sessao_id"),
+                )
+            QuadroRpc.DitadoCancelarResp.TIPO ->
+                QuadroRpc.DitadoCancelarResp(
+                    requestUuid = obj.exigirString("request_uuid"),
+                    ok = obj.exigirBoolean("ok"),
+                    erro = obj.optStringOrNull("erro"),
+                    codigo = obj.optStringOrNull("codigo"),
+                )
             else -> throw IllegalArgumentException("tipo de quadro RPC desconhecido: $tipo")
         }
     }
@@ -1791,6 +1956,56 @@ object CodecQuadrosRpc {
             is QuadroRpc.ErroControle -> {
                 obj.put("codigo", q.codigo)
                 obj.put("mensagem", q.mensagem)
+            }
+            is QuadroRpc.DitadoIniciarReq -> {
+                obj.put("request_uuid", q.requestUuid)
+                obj.put("idioma", q.idioma)
+            }
+            is QuadroRpc.DitadoIniciarResp -> {
+                obj.put("request_uuid", q.requestUuid)
+                obj.put("ok", q.ok)
+                q.sessaoId?.let { obj.put("sessao_id", it) }
+                q.motor?.let { obj.put("motor", it) }
+                q.erro?.let { obj.put("erro", it) }
+                q.codigo?.let { obj.put("codigo", it) }
+            }
+            is QuadroRpc.DitadoAudioReq -> {
+                obj.put("request_uuid", q.requestUuid)
+                obj.put("sessao_id", q.sessaoId)
+                obj.put("seq", q.seq)
+                obj.put("pcm16_b64", q.pcm16B64)
+            }
+            is QuadroRpc.DitadoAudioResp -> {
+                obj.put("request_uuid", q.requestUuid)
+                obj.put("ok", q.ok)
+                q.sessaoId?.let { obj.put("sessao_id", it) }
+                q.seq?.let { obj.put("seq", it) }
+                q.texto?.let { obj.put("texto", it) }
+                q.motor?.let { obj.put("motor", it) }
+                q.erro?.let { obj.put("erro", it) }
+                q.codigo?.let { obj.put("codigo", it) }
+            }
+            is QuadroRpc.DitadoFinalizarReq -> {
+                obj.put("request_uuid", q.requestUuid)
+                obj.put("sessao_id", q.sessaoId)
+            }
+            is QuadroRpc.DitadoFinalizarResp -> {
+                obj.put("request_uuid", q.requestUuid)
+                obj.put("ok", q.ok)
+                q.sessaoId?.let { obj.put("sessao_id", it) }
+                q.texto?.let { obj.put("texto", it) }
+                q.erro?.let { obj.put("erro", it) }
+                q.codigo?.let { obj.put("codigo", it) }
+            }
+            is QuadroRpc.DitadoCancelarReq -> {
+                obj.put("request_uuid", q.requestUuid)
+                obj.put("sessao_id", q.sessaoId)
+            }
+            is QuadroRpc.DitadoCancelarResp -> {
+                obj.put("request_uuid", q.requestUuid)
+                obj.put("ok", q.ok)
+                q.erro?.let { obj.put("erro", it) }
+                q.codigo?.let { obj.put("codigo", it) }
             }
         }
         return obj

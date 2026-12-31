@@ -25,6 +25,7 @@ class PreviewCompanionRepository(
     override val emResposta = MutableStateFlow<String?>(null)
     override val suportaUploadAnexo = MutableStateFlow(true)
     override val progressoUploadAnexo = MutableStateFlow<ProgressoUploadAnexo?>(null)
+    override val suportaDitadoNativoPc = MutableStateFlow(false)
     override val fila = MutableStateFlow<List<ItemFila>>(emptyList())
     override val alterados = MutableStateFlow(pastaTrabalho.alterados)
     override val transferencia = MutableStateFlow<TransferenciaP0?>(null)

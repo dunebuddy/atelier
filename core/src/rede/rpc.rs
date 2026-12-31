@@ -629,6 +629,76 @@ pub enum MensagemRpc {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         codigo: Option<String>,
     },
+    /// Companion → PC: abre o ditado silencioso no motor nativo do PC (`companion_ditado_nativo`). A sessão é única e
+    /// o `sessao_id` é sempre gerado pelo servidor. `idioma` é opcional (padrão `pt`).
+    DitadoIniciar {
+        request_uuid: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        idioma: Option<String>,
+    },
+    DitadoIniciarResp {
+        request_uuid: String,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sessao_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        motor: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        erro: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        codigo: Option<String>,
+    },
+    /// Um pedaço do áudio da fala: PCM16 little-endian, 16 kHz, mono, em base64 (até 256 KiB já decodificado).
+    DitadoAudio {
+        request_uuid: String,
+        sessao_id: String,
+        seq: u64,
+        pcm16_b64: String,
+    },
+    DitadoAudioResp {
+        request_uuid: String,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sessao_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seq: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        texto: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        motor: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        erro: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        codigo: Option<String>,
+    },
+    DitadoFinalizar {
+        request_uuid: String,
+        sessao_id: String,
+    },
+    DitadoFinalizarResp {
+        request_uuid: String,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sessao_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        texto: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        erro: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        codigo: Option<String>,
+    },
+    DitadoCancelar {
+        request_uuid: String,
+        sessao_id: String,
+    },
+    DitadoCancelarResp {
+        request_uuid: String,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        erro: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        codigo: Option<String>,
+    },
     ConversaPlanoReq {
         request_uuid: String,
         #[serde(rename = "bancada_id")]
@@ -1642,6 +1712,120 @@ pub fn ler_anexo_conversa_seguro(
 #[cfg(test)]
 mod testes {
     use super::*;
+
+    /// Os 8 quadros do ditado silencioso do Companion, byte a byte como o app Android (`QuadrosRpc.kt`) os lê e escreve.
+    #[test]
+    fn quadros_do_ditado_silencioso_batem_com_o_contrato_do_android() {
+        use serde_json::json;
+        let ida_e_volta = |v: serde_json::Value, esperado: MensagemRpc| {
+            let lido: MensagemRpc = serde_json::from_value(v.clone()).unwrap();
+            assert_eq!(lido, esperado, "{v}");
+            assert_eq!(serde_json::to_value(&esperado).unwrap(), v, "serialização exata");
+        };
+        let sid = "0123456789abcdef0123456789abcdef";
+        ida_e_volta(
+            json!({"tipo": "ditado_iniciar", "request_uuid": "r1", "idioma": "pt"}),
+            MensagemRpc::DitadoIniciar { request_uuid: "r1".into(), idioma: Some("pt".into()) },
+        );
+        // `idioma` é opcional (o padrão, `pt`, é do servidor) e não vai ao fio quando ausente
+        ida_e_volta(
+            json!({"tipo": "ditado_iniciar", "request_uuid": "r1"}),
+            MensagemRpc::DitadoIniciar { request_uuid: "r1".into(), idioma: None },
+        );
+        ida_e_volta(
+            json!({"tipo": "ditado_iniciar_resp", "request_uuid": "r1", "ok": true, "sessao_id": sid, "motor": "m/gpu"}),
+            MensagemRpc::DitadoIniciarResp {
+                request_uuid: "r1".into(),
+                ok: true,
+                sessao_id: Some(sid.into()),
+                motor: Some("m/gpu".into()),
+                erro: None,
+                codigo: None,
+            },
+        );
+        ida_e_volta(
+            json!({"tipo": "ditado_iniciar_resp", "request_uuid": "r1", "ok": false,
+                   "erro": "Nenhum modelo nativo de ditado baixado neste PC", "codigo": "ditado_indisponivel"}),
+            MensagemRpc::DitadoIniciarResp {
+                request_uuid: "r1".into(),
+                ok: false,
+                sessao_id: None,
+                motor: None,
+                erro: Some("Nenhum modelo nativo de ditado baixado neste PC".into()),
+                codigo: Some("ditado_indisponivel".into()),
+            },
+        );
+        ida_e_volta(
+            json!({"tipo": "ditado_audio", "request_uuid": "r2", "sessao_id": sid, "seq": 7, "pcm16_b64": "AAA="}),
+            MensagemRpc::DitadoAudio {
+                request_uuid: "r2".into(),
+                sessao_id: sid.into(),
+                seq: 7,
+                pcm16_b64: "AAA=".into(),
+            },
+        );
+        ida_e_volta(
+            json!({"tipo": "ditado_audio_resp", "request_uuid": "r2", "ok": true, "sessao_id": sid, "seq": 7,
+                   "texto": "olá", "motor": "m/cpu"}),
+            MensagemRpc::DitadoAudioResp {
+                request_uuid: "r2".into(),
+                ok: true,
+                sessao_id: Some(sid.into()),
+                seq: Some(7),
+                texto: Some("olá".into()),
+                motor: Some("m/cpu".into()),
+                erro: None,
+                codigo: None,
+            },
+        );
+        ida_e_volta(
+            json!({"tipo": "ditado_audio_resp", "request_uuid": "r2", "ok": false, "seq": 7,
+                   "erro": "quadro de áudio acima de 256 KiB", "codigo": "audio_grande"}),
+            MensagemRpc::DitadoAudioResp {
+                request_uuid: "r2".into(),
+                ok: false,
+                sessao_id: None,
+                seq: Some(7),
+                texto: None,
+                motor: None,
+                erro: Some("quadro de áudio acima de 256 KiB".into()),
+                codigo: Some("audio_grande".into()),
+            },
+        );
+        ida_e_volta(
+            json!({"tipo": "ditado_finalizar", "request_uuid": "r3", "sessao_id": sid}),
+            MensagemRpc::DitadoFinalizar { request_uuid: "r3".into(), sessao_id: sid.into() },
+        );
+        ida_e_volta(
+            json!({"tipo": "ditado_finalizar_resp", "request_uuid": "r3", "ok": true, "sessao_id": sid, "texto": "Olá."}),
+            MensagemRpc::DitadoFinalizarResp {
+                request_uuid: "r3".into(),
+                ok: true,
+                sessao_id: Some(sid.into()),
+                texto: Some("Olá.".into()),
+                erro: None,
+                codigo: None,
+            },
+        );
+        ida_e_volta(
+            json!({"tipo": "ditado_cancelar", "request_uuid": "r4", "sessao_id": sid}),
+            MensagemRpc::DitadoCancelar { request_uuid: "r4".into(), sessao_id: sid.into() },
+        );
+        ida_e_volta(
+            json!({"tipo": "ditado_cancelar_resp", "request_uuid": "r4", "ok": false,
+                   "erro": "sessão de ditado desconhecida", "codigo": "sessao_invalida"}),
+            MensagemRpc::DitadoCancelarResp {
+                request_uuid: "r4".into(),
+                ok: false,
+                erro: Some("sessão de ditado desconhecida".into()),
+                codigo: Some("sessao_invalida".into()),
+            },
+        );
+        ida_e_volta(
+            json!({"tipo": "ditado_cancelar_resp", "request_uuid": "r4", "ok": true}),
+            MensagemRpc::DitadoCancelarResp { request_uuid: "r4".into(), ok: true, erro: None, codigo: None },
+        );
+    }
 
     #[test]
     fn documentos_listar_aceita_visao_id_inteiro_texto_ou_nulo() {

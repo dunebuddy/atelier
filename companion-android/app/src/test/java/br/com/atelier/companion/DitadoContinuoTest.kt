@@ -9,9 +9,10 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** Escuta contínua do ditado (lógica pura): o SO corta em 2–3 s, o ditado não. */
+/** Testes do fallback [MotorDitadoContinuo] (lógica pura em JVM). */
 class DitadoContinuoTest {
-    private fun motor(max: Int = 6) = MotorDitadoContinuo(max).also { it.iniciar() }
+    private fun motor(sessaoSegmentada: Boolean = false) =
+        MotorDitadoContinuo(sessaoSegmentada).also { it.iniciar(sessaoSegmentada) }
 
     @Test
     fun `constantes espelham o SpeechRecognizer`() {
@@ -21,23 +22,64 @@ class DitadoContinuoTest {
     }
 
     @Test
-    fun `varios onResults apos pausas acumulam com espaco limpo e reiniciam`() {
-        val m = motor()
+    fun `em API menor que 33 onResults com texto novo acumula e reinicia`() {
+        val m = motor(sessaoSegmentada = false)
         val a = m.aoResultados("preciso revisar o relatório")
         assertEquals(Decisao.Reiniciar(80L, "preciso revisar o relatório"), a)
         val b = m.aoResultados("  e depois mandar para o time ")
-        assertEquals(Decisao.Reiniciar(80L, "preciso revisar o relatório e depois mandar para o time"), b)
+        assertEquals(
+            Decisao.Reiniciar(80L, "preciso revisar o relatório e depois mandar para o time"),
+            b,
+        )
         val c = m.aoResultados("amanhã cedo")
         assertEquals(
-            Decisao.Reiniciar(80L, "preciso revisar o relatório e depois mandar para o time amanhã cedo"),
+            Decisao.Reiniciar(
+                80L,
+                "preciso revisar o relatório e depois mandar para o time amanhã cedo",
+            ),
             c,
         )
         assertTrue(m.ouvindoContinuo)
     }
 
     @Test
+    fun `em API menor que 33 onResults vazio encerra silenciosamente preservando o texto`() {
+        val m = motor(sessaoSegmentada = false)
+        m.aoResultados("texto ditado")
+        m.aoReiniciou()
+        val fim = m.aoResultados("   ")
+        assertEquals(Decisao.Terminar("texto ditado", falha = false), fim)
+        assertFalse(m.ouvindoContinuo)
+    }
+
+    @Test
+    fun `em Android 13 com sessao segmentada onSegmentResults acumula sem reiniciar`() {
+        val m = motor(sessaoSegmentada = true)
+        assertEquals(Decisao.Atualizar("primeira frase"), m.aoSegmento("primeira frase"))
+        assertEquals(
+            Decisao.Atualizar("primeira frase segunda frase"),
+            m.aoSegmento("segunda frase"),
+        )
+        assertTrue(m.ouvindoContinuo)
+        assertEquals(
+            Decisao.Terminar("primeira frase segunda frase", falha = false),
+            m.aoFimSessaoSegmentada(),
+        )
+        assertFalse(m.ouvindoContinuo)
+    }
+
+    @Test
+    fun `em sessao segmentada onResults nao reinicia em loop`() {
+        val m = motor(sessaoSegmentada = true)
+        m.aoSegmento("parte um")
+        val fim = m.aoResultados("parte dois")
+        assertEquals(Decisao.Terminar("parte um parte dois", falha = false), fim)
+        assertFalse(m.ouvindoContinuo)
+    }
+
+    @Test
     fun `parcial ao vivo se soma ao acumulado e nao duplica quando o resultado chega`() {
-        val m = motor()
+        val m = motor(sessaoSegmentada = false)
         m.aoResultados("primeira frase")
         assertEquals(Decisao.Atualizar("primeira frase segunda"), m.aoParcial("segunda"))
         assertEquals(Decisao.Atualizar("primeira frase segunda frase"), m.aoParcial("segunda frase"))
@@ -46,44 +88,49 @@ class DitadoContinuoTest {
     }
 
     @Test
-    fun `timeout e no match no meio da frase nao perdem texto nem encerram`() {
-        val m = motor()
-        m.aoParcial("compra leite")
-        val a = m.aoErro(SpeechRecognizer.ERROR_SPEECH_TIMEOUT)
-        assertEquals(Decisao.Reiniciar(150L, "compra leite"), a)
-        assertTrue(m.ouvindoContinuo)
+    fun `timeout no silencio encerra silenciosamente preservando todo o texto sem reiniciar`() {
+        val m = motor(sessaoSegmentada = false)
+        m.aoResultados("compra leite")
         m.aoReiniciou()
         m.aoParcial("e pão")
-        val b = m.aoErro(SpeechRecognizer.ERROR_NO_MATCH)
-        assertEquals(Decisao.Reiniciar(150L, "compra leite e pão"), b)
-        assertTrue(m.ouvindoContinuo)
-    }
-
-    @Test
-    fun `recognizer busy recria o reconhecedor`() {
-        val m = motor()
-        val d = m.aoErro(SpeechRecognizer.ERROR_RECOGNIZER_BUSY) as Decisao.Reiniciar
-        assertTrue(d.recriar)
-    }
-
-    @Test
-    fun `silencio total acima do teto termina sem falha`() {
-        val m = motor(max = 3)
-        m.aoResultados("oi")
-        repeat(2) { assertTrue(m.aoErro(SpeechRecognizer.ERROR_NO_MATCH) is Decisao.Reiniciar) }
-        val fim = m.aoErro(SpeechRecognizer.ERROR_NO_MATCH)
-        assertEquals(Decisao.Terminar("oi", false), fim)
+        val fim = m.aoErro(SpeechRecognizer.ERROR_SPEECH_TIMEOUT)
+        assertEquals(Decisao.Terminar("compra leite e pão", falha = false), fim)
         assertFalse(m.ouvindoContinuo)
     }
 
     @Test
-    fun `fala entre silencios zera a contagem de erros`() {
-        val m = motor(max = 3)
-        repeat(2) { m.aoErro(SpeechRecognizer.ERROR_SPEECH_TIMEOUT) }
-        m.aoParcial("voltei")
-        assertTrue(m.aoErro(SpeechRecognizer.ERROR_NO_MATCH) is Decisao.Reiniciar)
-        repeat(2) { assertTrue(m.aoErro(SpeechRecognizer.ERROR_NO_MATCH) is Decisao.Reiniciar) }
-        assertTrue(m.ouvindoContinuo)
+    fun `no match no silencio encerra silenciosamente sem loop de 6 reinicios`() {
+        val m = motor(sessaoSegmentada = false)
+        m.aoResultados("já falei isso")
+        m.aoReiniciou()
+        val fim = m.aoErro(SpeechRecognizer.ERROR_NO_MATCH)
+        assertEquals(Decisao.Terminar("já falei isso", falha = false), fim)
+        assertFalse(m.ouvindoContinuo)
+        // Callbacks posteriores são ignorados (0 apitos/reinícios extras).
+        assertEquals(Decisao.Ignorar, m.aoErro(SpeechRecognizer.ERROR_NO_MATCH))
+    }
+
+    @Test
+    fun `silencio imediato sem nenhuma fala encerra limpo sem falha nem reinicio`() {
+        val m = motor(sessaoSegmentada = true)
+        assertEquals(
+            Decisao.Terminar("", falha = false),
+            m.aoErro(SpeechRecognizer.ERROR_SPEECH_TIMEOUT),
+        )
+        assertFalse(m.ouvindoContinuo)
+    }
+
+    @Test
+    fun `recognizer busy recria no maximo uma vez e nao entra em loop`() {
+        val m = motor(sessaoSegmentada = false)
+        m.aoParcial("teste")
+        val primeiro = m.aoErro(SpeechRecognizer.ERROR_RECOGNIZER_BUSY) as Decisao.Reiniciar
+        assertTrue(primeiro.recriar)
+        assertEquals("teste", primeiro.texto)
+        m.aoReiniciou()
+        val segundo = m.aoErro(SpeechRecognizer.ERROR_RECOGNIZER_BUSY)
+        assertEquals(Decisao.Terminar("teste", falha = false), segundo)
+        assertFalse(m.ouvindoContinuo)
     }
 
     @Test
@@ -186,7 +233,6 @@ class DitadoContinuoTest {
         val m = motor()
         m.aoParcial("enviar agora")
         assertEquals("enviar agora", m.consumirEEncerrar())
-        // callbacks tardios do reconhecedor e o prazo de encerrar viram Ignorar: sem texto duplicado
         assertEquals(Decisao.Ignorar, m.aoResultados("enviar agora"))
         assertEquals(Decisao.Ignorar, m.aoParcial("enviar agora"))
         assertEquals(Decisao.Ignorar, m.aoErro(MotorDitadoContinuo.ERROR_NO_MATCH))

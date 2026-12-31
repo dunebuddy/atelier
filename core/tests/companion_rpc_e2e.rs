@@ -18,6 +18,7 @@ use atelier_core::conversa::chat::banco as chat_banco;
 use atelier_core::conversa::banco as conv_banco;
 use atelier_core::conversa::{self, Cmd, EstadoVivaResumo};
 use atelier_core::db;
+use atelier_core::ditado::{Modelo, MotorDitado, modelo_cohere, modelo_nemotron};
 use atelier_core::rede::catalogo::CatalogoDono;
 use atelier_core::rede::chaveiro::{ChaveiroMemoria, CofreChavesRede};
 use atelier_core::rede::companion_rpc::{
@@ -531,9 +532,10 @@ async fn e2e_1_hello_negocia_e_p1_de_dados_e_chunk_generico_bloqueados() {
         [
             "conversa_listar", "conversa_explorar", "conversa_arquivo_p0", "conversa_plano", "swarm_leitura", "sinal_atencao",
             "permissao_p256_v2", "escopos_detalhe", "mesas_v2", "documento_listar", "conversa_historico",
-            "conversa_upload_anexo",
+            "conversa_upload_anexo", "companion_ditado_nativo",
         ]
     );
+    assert_eq!(caps.len(), 13);
     // `escopos_detalhe`: o nome humano de cada Workspace visível; `bancadas_autorizadas` segue só com os ids
     assert_eq!(r["escopos_detalhe"], json!([{ "id": c.bid, "nome": "Principal" }]), "{r}");
     let aut: Vec<&str> = r["bancadas_autorizadas"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
@@ -5174,4 +5176,268 @@ async fn upload_completo_g(cli: &mut Cli, bid: &str, uuid: &str, geracao: u64, n
         cli.chamar(req_chunk(&id, i as u64, pedaco), "conversa_upload_chunk_resp").await;
     }
     cli.chamar(req_finalizar(&id, geracao), "conversa_upload_finalizar_resp").await
+}
+
+// ============================================================================================================
+// 47-49. `ditado_*`: ditado silencioso do celular no motor nativo do PC (`companion_ditado_nativo`)
+// ============================================================================================================
+
+/// Motor falso: cada bloco de áudio acrescenta uma palavra ao texto parcial; guarda o que recebeu e o que foi cancelado.
+struct MotorFalso {
+    modelo: std::sync::Mutex<Option<(Modelo, bool)>>,
+    audios: std::sync::Mutex<Vec<Vec<f32>>>,
+    idiomas: std::sync::Mutex<Vec<String>>,
+    cancelados: std::sync::atomic::AtomicUsize,
+}
+
+impl MotorFalso {
+    fn novo(modelo: Option<(Modelo, bool)>) -> Arc<Self> {
+        Arc::new(Self {
+            modelo: std::sync::Mutex::new(modelo),
+            audios: Default::default(),
+            idiomas: Default::default(),
+            cancelados: Default::default(),
+        })
+    }
+
+    fn cancelados(&self) -> usize {
+        self.cancelados.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+impl MotorDitado for MotorFalso {
+    fn modelo_nativo(&self) -> Option<(Modelo, bool)> {
+        self.modelo.lock().unwrap().clone()
+    }
+    fn ocupado_pela_tela(&self) -> bool {
+        false
+    }
+    fn comecar(&self, _m: &Modelo, idioma: &str, _na_placa: bool) -> Result<Value, String> {
+        self.idiomas.lock().unwrap().push(idioma.to_string());
+        self.audios.lock().unwrap().clear();
+        Ok(json!({ "onde": "cpu" }))
+    }
+    fn aceitar(&self, audio: &[f32]) -> Result<(String, Value), String> {
+        let mut a = self.audios.lock().unwrap();
+        a.push(audio.to_vec());
+        Ok((["olá", "mundo", "silencioso"][..a.len().min(3)].join(" "), json!({ "onde": "cpu" })))
+    }
+    fn terminar(&self) -> Result<String, String> {
+        Ok("Olá, mundo silencioso.".into())
+    }
+    fn cancelar(&self) {
+        self.cancelados.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+fn pcm16_b64(amostras: &[i16]) -> String {
+    B64.encode(amostras.iter().flat_map(|a| a.to_le_bytes()).collect::<Vec<u8>>())
+}
+
+async fn ditado_iniciar(cli: &mut Cli) -> Value {
+    cli.chamar(json!({ "tipo": "ditado_iniciar", "request_uuid": req_id(), "idioma": "pt" }), "ditado_iniciar_resp").await
+}
+
+async fn ditado_audio(cli: &mut Cli, sessao: &str, seq: u64, b64: &str) -> Value {
+    cli.chamar(
+        json!({ "tipo": "ditado_audio", "request_uuid": req_id(), "sessao_id": sessao, "seq": seq, "pcm16_b64": b64 }),
+        "ditado_audio_resp",
+    )
+    .await
+}
+
+async fn ditado_finalizar(cli: &mut Cli, sessao: &str) -> Value {
+    cli.chamar(json!({ "tipo": "ditado_finalizar", "request_uuid": req_id(), "sessao_id": sessao }), "ditado_finalizar_resp").await
+}
+
+async fn ditado_cancelar(cli: &mut Cli, sessao: &str) -> Value {
+    cli.chamar(json!({ "tipo": "ditado_cancelar", "request_uuid": req_id(), "sessao_id": sessao }), "ditado_cancelar_resp").await
+}
+
+async fn esperar_ate(prazo: Duration, desc: &str, mut cond: impl FnMut() -> bool) {
+    let ini = Instant::now();
+    while !cond() {
+        assert!(ini.elapsed() < prazo, "demorou demais: {desc}");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+}
+
+#[tokio::test]
+async fn e2e_47_ditado_fluxo_completo_limites_indisponivel_e_cancelar() {
+    let mut c = montar("e47", true).await;
+    let motor = MotorFalso::novo(Some((modelo_cohere(), true)));
+    c.no_a.gerente.usar_motor_ditado_teste(motor.clone());
+
+    // a capacidade é anunciada no hello
+    let h = hello(c.cli()).await;
+    assert!(h["capacidades"].as_array().unwrap().contains(&json!("companion_ditado_nativo")), "{h}");
+
+    // ---- iniciar → 3 blocos PCM16 → finalizar ----
+    let r = ditado_iniciar(c.cli()).await;
+    assert_eq!(r["ok"], json!(true), "{r}");
+    let sid = r["sessao_id"].as_str().unwrap().to_string();
+    assert!(sid.len() == 32 && sid.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)), "{sid}");
+    assert_eq!(r["motor"], json!("cohere-transcribe-2.0-Q4_K_M/cpu"), "{r}");
+    assert!(r.get("erro").is_none() && r.get("codigo").is_none(), "{r}");
+    assert_eq!(*motor.idiomas.lock().unwrap(), vec!["pt-BR".to_string()]);
+
+    let r1 = ditado_audio(c.cli(), &sid, 0, &pcm16_b64(&[0, 16384, -16384])).await;
+    assert_eq!((r1["ok"].clone(), r1["texto"].clone(), r1["seq"].clone()), (json!(true), json!("olá"), json!(0)), "{r1}");
+    assert_eq!(r1["sessao_id"], json!(sid));
+    assert_eq!(r1["motor"], json!("cohere-transcribe-2.0-Q4_K_M/cpu"));
+    let r2 = ditado_audio(c.cli(), &sid, 1, &pcm16_b64(&[32767, -32768])).await;
+    assert_eq!((r2["texto"].clone(), r2["seq"].clone()), (json!("olá mundo"), json!(1)), "{r2}");
+    // quadro repetido (a resposta se perdeu): mesma resposta, sem alimentar o motor de novo
+    let r2b = ditado_audio(c.cli(), &sid, 1, &pcm16_b64(&[32767, -32768])).await;
+    assert_eq!(r2b["texto"], json!("olá mundo"), "{r2b}");
+    let r3 = ditado_audio(c.cli(), &sid, 2, &pcm16_b64(&[256])).await;
+    assert_eq!(r3["texto"], json!("olá mundo silencioso"), "{r3}");
+    assert_eq!(
+        *motor.audios.lock().unwrap(),
+        vec![vec![0.0, 0.5, -0.5], vec![32767.0 / 32768.0, -1.0], vec![256.0 / 32768.0]],
+        "i16 little-endian → f32 (÷ 32768)"
+    );
+
+    let f = ditado_finalizar(c.cli(), &sid).await;
+    assert_eq!((f["ok"].clone(), f["texto"].clone(), f["sessao_id"].clone()), (json!(true), json!("Olá, mundo silencioso."), json!(sid)), "{f}");
+    let depois = ditado_audio(c.cli(), &sid, 3, &pcm16_b64(&[1])).await;
+    assert_eq!((depois["ok"].clone(), depois["codigo"].clone()), (json!(false), json!("sessao_invalida")), "{depois}");
+    let depois = ditado_finalizar(c.cli(), &sid).await;
+    assert_eq!(depois["codigo"], json!("sessao_invalida"), "{depois}");
+
+    // ---- limites do quadro de áudio: a sessão sobrevive a quadro ruim ----
+    let r = ditado_iniciar(c.cli()).await;
+    let sid = r["sessao_id"].as_str().unwrap().to_string();
+    let grande = B64.encode(vec![0u8; 256 * 1024 + 2]);
+    let e = ditado_audio(c.cli(), &sid, 0, &grande).await;
+    assert_eq!((e["ok"].clone(), e["codigo"].clone()), (json!(false), json!("audio_grande")), "{e}");
+    let no_limite = B64.encode(vec![0u8; 256 * 1024]);
+    let ok = ditado_audio(c.cli(), &sid, 0, &no_limite).await;
+    assert_eq!(ok["ok"], json!(true), "256 KiB exatos passam: {ok}");
+    for ruim in [B64.encode([1u8, 2, 3]), "isto não é base64!!".to_string()] {
+        let e = ditado_audio(c.cli(), &sid, 1, &ruim).await;
+        assert_eq!((e["ok"].clone(), e["codigo"].clone()), (json!(false), json!("audio_invalido")), "{e}");
+    }
+    let ok = ditado_audio(c.cli(), &sid, 1, &pcm16_b64(&[5, 6])).await;
+    assert_eq!(ok["ok"], json!(true), "{ok}");
+
+    // ---- cancelar ----
+    let x = ditado_cancelar(c.cli(), &sid).await;
+    assert_eq!(x["ok"], json!(true), "{x}");
+    assert!(x.get("codigo").is_none() && x.get("erro").is_none(), "{x}");
+    esperar_ate(Duration::from_secs(3), "motor limpo", || motor.cancelados() >= 1).await;
+    let x = ditado_cancelar(c.cli(), &sid).await;
+    assert_eq!((x["ok"].clone(), x["codigo"].clone()), (json!(false), json!("sessao_invalida")), "{x}");
+    let e = ditado_audio(c.cli(), &sid, 2, &pcm16_b64(&[1])).await;
+    assert_eq!(e["codigo"], json!("sessao_invalida"), "{e}");
+
+    // ---- nenhum modelo nativo baixado: o app cai no reconhecedor do celular ----
+    *motor.modelo.lock().unwrap() = None;
+    let r = ditado_iniciar(c.cli()).await;
+    assert_eq!(r["ok"], json!(false), "{r}");
+    assert_eq!(r["codigo"], json!("ditado_indisponivel"), "{r}");
+    assert_eq!(r["erro"], json!("Nenhum modelo nativo de ditado baixado neste PC"), "{r}");
+    assert!(r.get("sessao_id").is_none(), "{r}");
+    // o Nemotron baixado no lugar: roda no processador
+    *motor.modelo.lock().unwrap() = Some((modelo_nemotron(), false));
+    let r = ditado_iniciar(c.cli()).await;
+    assert_eq!(r["ok"], json!(true), "{r}");
+    assert_eq!(r["motor"], json!("nemotron-3.5-asr-streaming-0.6b-onnx-int4/cpu"), "{r}");
+    c.encerrar().await;
+}
+
+#[tokio::test]
+async fn e2e_48_ditado_outro_dispositivo_sem_oraculo_e_ocupado() {
+    let mut c = montar("e48", true).await;
+    let motor = MotorFalso::novo(Some((modelo_cohere(), true)));
+    c.no_a.gerente.usar_motor_ditado_teste(motor.clone());
+    let r = ditado_iniciar(c.cli()).await;
+    let sid = r["sessao_id"].as_str().unwrap().to_string();
+    ditado_audio(c.cli(), &sid, 0, &pcm16_b64(&[1, 2])).await;
+
+    // OUTRO celular: o id existente e um inventado dão exatamente a mesma resposta
+    let c2 = NoTeste::novo("e48-c2");
+    parear_companion(&mut c.no_a, &c2, vec![c.bid.clone()], "Segundo Android").await;
+    let mut cli2 = Cli::abrir(&c2, c.no_a.addr(), CanalTransporte::Urgente).await;
+    let inventado = Uuid::new_v4().simple().to_string();
+    for alvo in [sid.as_str(), inventado.as_str(), "../../x"] {
+        let a = ditado_audio(&mut cli2, alvo, 0, &pcm16_b64(&[1])).await;
+        let f = ditado_finalizar(&mut cli2, alvo).await;
+        let x = ditado_cancelar(&mut cli2, alvo).await;
+        for r in [&a, &f, &x] {
+            assert_eq!((r["ok"].clone(), r["codigo"].clone()), (json!(false), json!("sessao_invalida")), "{r}");
+            assert_eq!(r["erro"], json!("sessão de ditado desconhecida"), "{r}");
+            assert!(r.get("texto").is_none() && r.get("sessao_id").is_none(), "sem oráculo: {r}");
+        }
+    }
+    // com a sessão do primeiro ativa, o segundo não abre a dele
+    let o = ditado_iniciar(&mut cli2).await;
+    assert_eq!((o["ok"].clone(), o["codigo"].clone()), (json!(false), json!("ditado_ocupado")), "{o}");
+    assert!(o.get("sessao_id").is_none(), "{o}");
+    // e o primeiro segue ditando, sem ter sido tocado
+    let r = ditado_audio(c.cli(), &sid, 1, &pcm16_b64(&[3])).await;
+    assert_eq!((r["ok"].clone(), r["texto"].clone()), (json!(true), json!("olá mundo")), "{r}");
+    assert_eq!(motor.cancelados(), 0);
+
+    // o primeiro termina: o segundo já pode
+    let f = ditado_finalizar(c.cli(), &sid).await;
+    assert_eq!(f["ok"], json!(true), "{f}");
+    let o = ditado_iniciar(&mut cli2).await;
+    assert_eq!(o["ok"], json!(true), "{o}");
+    // e agora é o primeiro que fica de fora
+    let r = ditado_iniciar(c.cli()).await;
+    assert_eq!(r["codigo"], json!("ditado_ocupado"), "{r}");
+    drop(cli2);
+    c2.gerente.pausar_rede().await.unwrap();
+    c.encerrar().await;
+}
+
+#[tokio::test]
+async fn e2e_49_ditado_descartado_em_kill_switch_desconexao_e_revogacao() {
+    let mut c = montar("e49", true).await;
+    let motor = MotorFalso::novo(Some((modelo_cohere(), true)));
+    c.no_a.gerente.usar_motor_ditado_teste(motor.clone());
+
+    // ---- kill-switch: a sessão cai na hora e as chamadas são negadas ----
+    let r = ditado_iniciar(c.cli()).await;
+    let sid = r["sessao_id"].as_str().unwrap().to_string();
+    assert_eq!(ditado_audio(c.cli(), &sid, 0, &pcm16_b64(&[1])).await["ok"], json!(true));
+    c.no_a
+        .gerente
+        .atualizar_config(AtualizarConfigRede { controle_remoto_bloqueado: Some(true), ..Default::default() })
+        .await
+        .unwrap();
+    esperar_ate(Duration::from_secs(3), "motor limpo pelo kill-switch", || motor.cancelados() == 1).await;
+    let e = ditado_audio(c.cli(), &sid, 1, &pcm16_b64(&[1])).await;
+    assert_eq!((e["ok"].clone(), e["codigo"].clone()), (json!(false), json!("controle_remoto_bloqueado")), "{e}");
+    let e = ditado_iniciar(c.cli()).await;
+    assert_eq!(e["codigo"], json!("controle_remoto_bloqueado"), "{e}");
+    c.no_a
+        .gerente
+        .atualizar_config(AtualizarConfigRede { controle_remoto_bloqueado: Some(false), ..Default::default() })
+        .await
+        .unwrap();
+    let e = ditado_audio(c.cli(), &sid, 1, &pcm16_b64(&[1])).await;
+    assert_eq!(e["codigo"], json!("sessao_invalida"), "a sessão não volta sozinha: {e}");
+
+    // ---- a conexão do celular cai: a sessão acaba e o motor é devolvido ----
+    let r = ditado_iniciar(c.cli()).await;
+    assert_eq!(r["ok"], json!(true), "{r}");
+    let sid = r["sessao_id"].as_str().unwrap().to_string();
+    assert_eq!(ditado_audio(c.cli(), &sid, 0, &pcm16_b64(&[1])).await["ok"], json!(true));
+    c.cli = None;
+    esperar_ate(Duration::from_secs(10), "motor limpo pela queda da conexão", || motor.cancelados() == 2).await;
+    c.cli = Some(Cli::abrir(&c.no_c, c.no_a.addr(), CanalTransporte::Urgente).await);
+    let e = ditado_audio(c.cli(), &sid, 1, &pcm16_b64(&[1])).await;
+    assert_eq!(e["codigo"], json!("sessao_invalida"), "{e}");
+
+    // ---- revogação do celular: a sessão cai e ele não ditaria mais ----
+    let r = ditado_iniciar(c.cli()).await;
+    assert_eq!(r["ok"], json!(true), "{r}");
+    let dev_c = c.no_c.device().device_id;
+    c.no_a.gerente.revogar_dispositivo(&dev_c, Some("teste".into())).await.unwrap();
+    esperar_ate(Duration::from_secs(10), "motor limpo pela revogação", || motor.cancelados() == 3).await;
+    // a conexão foi derrubada; uma nova nem autentica
+    assert!(c.no_c.gerente.conectar_par(c.no_a.addr(), CanalTransporte::Urgente).await.is_err(), "revogado não conecta");
+    c.encerrar().await;
 }

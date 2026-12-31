@@ -1205,6 +1205,12 @@ impl RedeGerente {
         self
     }
 
+    /// Troca o motor do ditado silencioso do Companion por um falso (testes: sem o modelo nativo de 1,4 GB).
+    #[doc(hidden)]
+    pub fn usar_motor_ditado_teste(&self, motor: Arc<dyn crate::ditado::MotorDitado>) {
+        self.definir_motor_ditado(motor);
+    }
+
     /// Encurta os tempos de decaimento/ociosidade do Portal de Tela (testes).
     pub fn com_tempos_tela_teste(self, tempos: TemposTela) -> Self {
         self.portal_tela.definir_tempos(tempos);
@@ -7115,6 +7121,8 @@ impl RedeGerente {
                             ultima_faxina_uploads = std::time::Instant::now();
                             let g_fax = Arc::clone(&gerente_carga);
                             let _ = tokio::task::spawn_blocking(move || g_fax.companion.faxinar_uploads()).await;
+                            // sessão de ditado sem nenhum quadro há 10 min (celular sumiu sem a conexão cair)
+                            gerente_carga.companion.ditado.faxinar();
                         }
                     }
                 }
@@ -7355,6 +7363,7 @@ impl RedeGerente {
 
         // 4. Limpa assinaturas RPC, estados em voo, fronteira P1 e chunks em voo.
         self.cancelar_todas_assinaturas_rpc();
+        self.companion.ditado.descartar_todas();
         self.limpar_todos_rpcs_pendentes();
         self.ultimo_contato_par
             .lock()
@@ -7410,6 +7419,7 @@ impl RedeGerente {
         for pk in pubs {
             self.portal_tela.desconectar_por_device(pk, "dispositivo_revogado");
             self.companion.descartar_uploads_se(pk, &|_: &str| true);
+            self.companion.ditado.descartar_do_par(pk);
         }
         self.derrubar_conexoes_de(pubs);
     }
@@ -7423,6 +7433,18 @@ impl RedeGerente {
             }
         }
         self.descartar_uploads_de_revogados();
+        self.descartar_ditado_de_revogado();
+    }
+
+    /// Reconfere no log o dono da sessão de ditado: revogado, suspenso ou fora do log perde a sessão.
+    fn descartar_ditado_de_revogado(&self) {
+        let Some(pk) = self.companion.ditado.dono_da_sessao() else { return };
+        if matches!(
+            self.carregar_contexto_par_rpc_sync(&pk),
+            Err(ErroRede::DispositivoRevogado(_)) | Err(ErroRede::NaoAutorizado(_))
+        ) {
+            self.companion.ditado.descartar_do_par(&pk);
+        }
     }
 
     /// Reconfere no log os dispositivos com envio de anexo pendente (conectados ou não): revogado/suspenso perde
@@ -8092,6 +8114,8 @@ impl RedeGerente {
 
             if removida && (ficou_offline || perdeu_urgente) && !somente_renovacao {
                 gerente_c.cancelar_assinaturas_rpc_do_par(&par_pub);
+                // o ditado do celular não sobrevive à conexão: o motor do PC volta para quem precisar
+                gerente_c.companion.ditado.descartar_do_par(&par_pub);
                 gerente_c.limpar_rpcs_pendentes_do_par(&par_pub);
                 gerente_c
                     .ultimo_contato_par
@@ -14926,6 +14950,10 @@ impl RedeGerente {
             | MensagemRpc::ConversaUploadChunk { .. }
             | MensagemRpc::ConversaUploadFinalizar { .. }
             | MensagemRpc::ConversaUploadCancelar { .. }
+            | MensagemRpc::DitadoIniciar { .. }
+            | MensagemRpc::DitadoAudio { .. }
+            | MensagemRpc::DitadoFinalizar { .. }
+            | MensagemRpc::DitadoCancelar { .. }
             | MensagemRpc::ConversaPlanoReq { .. }
             | MensagemRpc::SwarmCanaisListarReq { .. }
             | MensagemRpc::SwarmCanalLerReq { .. }
@@ -14953,6 +14981,10 @@ impl RedeGerente {
             | MensagemRpc::ConversaUploadChunkResp { .. }
             | MensagemRpc::ConversaUploadFinalizarResp { .. }
             | MensagemRpc::ConversaUploadCancelarResp { .. }
+            | MensagemRpc::DitadoIniciarResp { .. }
+            | MensagemRpc::DitadoAudioResp { .. }
+            | MensagemRpc::DitadoFinalizarResp { .. }
+            | MensagemRpc::DitadoCancelarResp { .. }
             | MensagemRpc::ConversaPlanoResp { .. }
             | MensagemRpc::SwarmCanaisListarResp { .. }
             | MensagemRpc::SwarmCanalLerResp { .. }

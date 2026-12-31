@@ -3220,9 +3220,9 @@ function Compositor({ meta, mandar, ouvintes, rascunho, setRascunho, referencias
     <>
     <Fila meta={meta} mandar={mandar} editar={editarDaFila} podeEditar={vazio} />
     {meta.trabalhando && meta.execucao_direta_orq?.ativo && (
-      <div className="cv-execucao-direta" title="Modo Orquestrar ligado: o orquestrador está executando ações diretas neste turno. Você pode enviar uma mensagem (ou usar Enviar agora) para redirecionar ou pedir para despachar.">
-        {meta.execucao_direta_orq.edicao ? "Orquestrador editando diretamente" : "Orquestrador executando diretamente"}
-        <span>{meta.execucao_direta_orq.chamadas > 0 && ` · ${meta.execucao_direta_orq.chamadas} ${meta.execucao_direta_orq.chamadas === 1 ? "chamada" : "chamadas"}`}{meta.execucao_direta_orq.segundos > 0 && ` · ${meta.execucao_direta_orq.segundos}s`}</span>
+      <div className="cv-trabalhando cv-execucao-direta" title="Modo Orquestrar ligado: o orquestrador está executando ações diretas neste turno. Você pode enviar uma mensagem (ou usar Enviar agora) para redirecionar ou pedir para despachar.">
+        <Pontinhos />
+        <span>{meta.execucao_direta_orq.edicao ? "Orquestrador editando, já ele volta" : "Tarefa com o orquestrador, já ele volta"}{meta.execucao_direta_orq.chamadas > 0 && ` · ${meta.execucao_direta_orq.chamadas} ${meta.execucao_direta_orq.chamadas === 1 ? "chamada" : "chamadas"}`}{meta.execucao_direta_orq.segundos > 0 && ` · ${meta.execucao_direta_orq.segundos}s`}</span>
       </div>
     )}
     <div className={`cv-compositor${p > 0.9 ? " cheio" : ""}`} data-ditado>

@@ -589,10 +589,42 @@ function tamanho(b: number) {
 }
 
 /** Janela de arquivos: navega na pasta do item e mostra/edita os arquivos ali mesmo. */
-export function Explorador({ raiz, arquivo, titulo }: { raiz: string; arquivo?: string; titulo?: string }) {
+export function Explorador({
+  raiz,
+  arquivo,
+  titulo,
+  aoMudarArquivo,
+}: {
+  raiz: string;
+  arquivo?: string;
+  titulo?: string;
+  aoMudarArquivo?: (arquivo: string | null) => void;
+}) {
   const [estado, setEstado] = useState<{ raiz: string; titulo?: string; dir: string; arquivo: string | null }>(
     () => ({ raiz, titulo, dir: arquivo ? pai(arquivo) : raiz, arquivo: arquivo ?? null }),
   );
+  const aoMudarArquivoRef = useRef(aoMudarArquivo);
+  aoMudarArquivoRef.current = aoMudarArquivo;
+  const arquivoProp = arquivo ?? null;
+  const ultimoArquivoSincRef = useRef<string | null>(arquivoProp);
+  // Sincroniza quando a rota externa da janela muda (ex.: histórico do painel).
+  useEffect(() => {
+    if (arquivoProp !== ultimoArquivoSincRef.current) {
+      ultimoArquivoSincRef.current = arquivoProp;
+      setEstado((prev) => ({
+        ...prev,
+        dir: arquivoProp ? pai(arquivoProp) : prev.dir,
+        arquivo: arquivoProp,
+      }));
+    }
+  }, [arquivoProp]);
+  // Espelha a navegação interna (`estado.arquivo`) na rota da janela para `fotografarAbertas` refletir o arquivo atual.
+  useEffect(() => {
+    if (estado.arquivo !== ultimoArquivoSincRef.current) {
+      ultimoArquivoSincRef.current = estado.arquivo;
+      aoMudarArquivoRef.current?.(estado.arquivo);
+    }
+  }, [estado.arquivo]);
   const [entradas, setEntradas] = useState<Entrada[]>([]);
   const [raizWorkspace, setRaizWorkspace] = useState<string | null>(null);
   const [modoLista, setModoLista] = useState<"lista" | "grade">("lista");

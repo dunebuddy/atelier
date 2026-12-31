@@ -2332,6 +2332,14 @@ pub struct AbaAbertaTela {
     pub em_andamento: bool,
     #[serde(default, skip_serializing_if = "zero_u32")]
     pub pendencias: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arquivo_caminho: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arquivo_legivel: Option<bool>,
+    /// Caminho real local da aba de arquivo enviado pelo Desktop em `POST /api/tela`.
+    /// Mantido apenas em memória no servidor para `origem = "aba_bancada"` e nunca serializado no fio.
+    #[serde(default, skip_serializing)]
+    pub arquivo_real: Option<String>,
 }
 
 #[derive(Clone, Debug, serde::Deserialize)]
@@ -2401,6 +2409,14 @@ pub(crate) fn esquecer_foto_da_tela(caminho: &str) {
     };
     tela.ultima_foto.retain(|k, _| !casa(k));
     tela.por_workspace.retain(|k, _| !casa(k));
+}
+
+#[cfg(all(test, feature = "rede"))]
+pub(crate) fn registrar_foto_tela_para_teste(caminho: &str, mesas: Vec<MesaAbertaTela>) {
+    let Some(raiz) = crate::terminal::caminho_canonico(caminho) else { return };
+    let mut tela = tela_estruturado().lock().unwrap_or_else(|e| e.into_inner());
+    tela.ultima_foto.insert(raiz.clone(), (agora_rfc3339(), mesas.clone()));
+    tela.por_workspace.insert(raiz, (None, mesas));
 }
 
 fn agora_rfc3339() -> String {

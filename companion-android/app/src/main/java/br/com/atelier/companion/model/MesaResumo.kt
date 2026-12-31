@@ -12,6 +12,8 @@ data class AbaMesa(
     val agente: String? = null,
     val emAndamento: Boolean = false,
     val pendencias: Int = 0,
+    val arquivoCaminho: String? = null,
+    val arquivoLegivel: Boolean? = null,
 )
 
 data class MesaResumo(
@@ -38,6 +40,7 @@ val AbaMesa.referencia: String?
         "documento" -> docCodigo ?: refId
         "conversa", "chat" -> conversaUuid ?: refId
         "terminal" -> terminalId?.takeIf { it.isNotBlank() }
+        "arquivo" -> arquivoCaminho ?: refId
         else -> refId
     }
 

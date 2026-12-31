@@ -985,7 +985,19 @@ const Conteudo = memo(function Conteudo({ j, ctx, visivel, mudar, mesa }: { j: J
         </Suspense>
       );
     case "arquivos":
-      return <Explorador key={r.raiz + (r.arquivo ?? "")} raiz={r.raiz} arquivo={r.arquivo} titulo={r.titulo} />;
+      return (
+        <Explorador
+          key={r.raiz}
+          raiz={r.raiz}
+          arquivo={r.arquivo}
+          titulo={r.titulo}
+          aoMudarArquivo={(arquivo) =>
+            mudar((s) =>
+              P.substituir(s, j.id, { v: "arquivos", raiz: r.raiz, arquivo: arquivo ?? undefined, titulo: r.titulo }),
+            )
+          }
+        />
+      );
     case "tela":
       return (
         <PortalTela

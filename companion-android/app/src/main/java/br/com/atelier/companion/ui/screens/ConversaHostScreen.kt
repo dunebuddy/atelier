@@ -15,6 +15,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import br.com.atelier.companion.Sessao
 import br.com.atelier.companion.data.suportaMesas
+import br.com.atelier.companion.data.wire.RpcCompanionRepository
 import br.com.atelier.companion.model.*
 import br.com.atelier.companion.theme.*
 import br.com.atelier.companion.ui.components.*
@@ -44,6 +45,7 @@ private fun NavegacaoCompanion(sessao: Sessao, estado: EstadoConexao, workspace:
     val conversas by repo.conversas.collectAsState()
     val somenteLeitura by repo.somenteLeitura.collectAsState()
     val capacidades by repo.capacidades.collectAsState()
+    val suportaArquivoMidia by repo.suportaArquivoMidia.collectAsState()
     val erroRecente by repo.erroRecente.collectAsState()
     val gaveta = rememberDrawerState(DrawerValue.Closed)
     val escopo = rememberCoroutineScope()
@@ -56,7 +58,8 @@ private fun NavegacaoCompanion(sessao: Sessao, estado: EstadoConexao, workspace:
     var canal by rememberSaveable { mutableStateOf("") }
     var documento by remember { mutableStateOf<DocumentoResumo?>(null) }
     var historico by remember { mutableStateOf<ConversaResumo?>(null) }
-    var arquivo by rememberSaveable { mutableStateOf<String?>(null) }
+    var pilhaArquivos by remember { mutableStateOf<List<PedidoArquivo>>(emptyList()) }
+    var recarregarAbaArquivo by remember { mutableIntStateOf(0) }
     var preferencias by rememberSaveable { mutableStateOf(false) }
     var atencao by rememberSaveable { mutableStateOf(false) }
     var adicionar by rememberSaveable { mutableStateOf(false) }
@@ -106,10 +109,26 @@ private fun NavegacaoCompanion(sessao: Sessao, estado: EstadoConexao, workspace:
         fecharGaveta()
     }
     fun verPc() = verTela(pc.deviceId.ifBlank { null }, pc.nome)
+    fun abrirPedidoArquivo(pedido: PedidoArquivo) {
+        pilhaArquivos = pilhaArquivos + pedido
+    }
+    fun abrirLinkDocumento(documentoCodigo: String, destino: String) {
+        val limpo = destino.substringBefore('#').substringBefore('?')
+        val nome = limpo.substringAfterLast('/').substringAfterLast('\\').ifBlank { destino }
+        abrirPedidoArquivo(
+            PedidoArquivo(
+                caminho = nome,
+                origem = ORIGEM_CITADO_NO_DOCUMENTO,
+                caminhoCitado = destino,
+                documentoCodigo = documentoCodigo,
+                titulo = nome,
+            )
+        )
+    }
     fun swarm(id: String) {
         atencao = false
         telaNome = null
-        arquivo = null
+        pilhaArquivos = emptyList()
         navegar(Destino.SWARM)
         canal = id
     }
@@ -156,6 +175,8 @@ private fun NavegacaoCompanion(sessao: Sessao, estado: EstadoConexao, workspace:
                     add("Fechar terminal" to { sessao.executar { fecharTerminal(ref) } })
                 if (aba?.tipo.equals("documento", true) && ref != null)
                     add("Atualizar documento" to { sessao.executar { carregarDocumento(ref) } })
+                if (aba?.tipo.equals("arquivo", true))
+                    add("Atualizar arquivo" to { recarregarAbaArquivo++ })
                 if (mesa != null) add("Abrir na bancada" to { adicionar = true })
                 add("Atualizar bancadas" to ::recarregar)
             }
@@ -209,9 +230,9 @@ private fun NavegacaoCompanion(sessao: Sessao, estado: EstadoConexao, workspace:
                                 TextButton({ irParaMesa(chave) }) { Text("Ir para bancada") }
                             }
                         }
-                        DocumentoTab(sessao, doc.codigo)
+                        DocumentoTab(sessao, doc.codigo, onAbrirArquivo = { abrirLinkDocumento(doc.codigo, it) })
                     }
-                    chat != null -> ChatAberto(sessao, chat, { atencao = true }) { arquivo = it }
+                    chat != null -> ChatAberto(sessao, chat, { atencao = true }, ::abrirPedidoArquivo)
                     destino == Destino.DOCUMENTOS -> estados.SaveableStateProvider("documentos") {
                         DocumentosScreen(repo, atualizar, paginasDocumentos) { documento = it }
                     }
@@ -226,7 +247,8 @@ private fun NavegacaoCompanion(sessao: Sessao, estado: EstadoConexao, workspace:
                     else -> estados.SaveableStateProvider("${mesa.chave}:${aba.identidade}") {
                         val tipo = aba.tipo.lowercase()
                         when {
-                            tipo == "documento" && ref != null -> DocumentoTab(sessao, ref)
+                            tipo == "documento" && ref != null ->
+                                DocumentoTab(sessao, ref, onAbrirArquivo = { abrirLinkDocumento(ref, it) })
                             tipo == "terminal" && ref != null -> TerminalTab(sessao, ref)
                             tipo == "terminal" -> AvisoBancada(
                                 "Sessão de terminal encerrada no PC",
@@ -239,10 +261,59 @@ private fun NavegacaoCompanion(sessao: Sessao, estado: EstadoConexao, workspace:
                                 val resumo = conversas.find { it.id == ref } ?: ConversaResumo(
                                     ref, aba.titulo, pc.deviceId, CapacidadesConversa(responder = false),
                                     agente = aba.agente, emAndamento = aba.emAndamento)
-                                ChatAberto(sessao, resumo, { atencao = true }) { arquivo = it }
+                                ChatAberto(sessao, resumo, { atencao = true }, ::abrirPedidoArquivo)
                             }
+                            tipo == "arquivo" && suportaArquivoMidia && aba.arquivoLegivel == true -> {
+                                val caminhoAba = aba.arquivoCaminho ?: aba.refId ?: aba.titulo
+                                val pedidoAba =
+                                    PedidoArquivo(
+                                        caminho = caminhoAba,
+                                        origem = ORIGEM_ABA_BANCADA,
+                                        abaId = aba.abaId ?: aba.refId,
+                                        titulo = aba.titulo.ifBlank { caminhoAba.substringAfterLast('/') },
+                                    )
+                                ConteudoVisualizadorArquivo(
+                                    repo = repo,
+                                    pedido = pedidoAba,
+                                    embutido = true,
+                                    gatilhoRecarregar = recarregarAbaArquivo,
+                                    onAbrirArquivo = ::abrirPedidoArquivo,
+                                    onFallbackTelaRemota = ::verPc,
+                                )
+                            }
+                            tipo == "arquivo" && (suportaArquivoMidia || aba.arquivoLegivel == false) -> AvisoBancada(
+                                aba.titulo.ifBlank { rotuloTipoAba(tipo) },
+                                "Esta aba aponta para uma pasta ou arquivo não legível neste aparelho. Acompanhe pela tela remota.",
+                                "Ver tela do ${pc.nome}",
+                                ::verPc,
+                            )
+                            tipo == "arquivo" &&
+                                !suportaArquivoMidia &&
+                                aba.arquivoCaminho != null &&
+                                RpcCompanionRepository.caminhoRelativoSeguro(aba.arquivoCaminho) -> {
+                                val pedidoFallback =
+                                    PedidoArquivo(
+                                        caminho = aba.arquivoCaminho,
+                                        origem = ORIGEM_PASTA_TRABALHO,
+                                        titulo = aba.titulo.ifBlank { aba.arquivoCaminho.substringAfterLast('/') },
+                                    )
+                                ConteudoVisualizadorArquivo(
+                                    repo = repo,
+                                    pedido = pedidoFallback,
+                                    embutido = true,
+                                    gatilhoRecarregar = recarregarAbaArquivo,
+                                    onAbrirArquivo = ::abrirPedidoArquivo,
+                                    onFallbackTelaRemota = ::verPc,
+                                )
+                            }
+                            tipo == "arquivo" -> AvisoBancada(
+                                aba.titulo.ifBlank { rotuloTipoAba(tipo) },
+                                "Este dispositivo da Rede Pessoal ainda não suporta abrir abas de arquivo diretamente. Acompanhe pela tela remota.",
+                                "Ver tela do ${pc.nome}",
+                                ::verPc,
+                            )
                             else -> AvisoBancada(aba.titulo.ifBlank { rotuloTipoAba(tipo) },
-                                "Esta aba está aberta no PC. Acompanhe o conteúdo pela tela remota.",
+                                "Esta aba está aberta na Rede Pessoal. Acompanhe o conteúdo pela tela remota.",
                                 "Ver tela do ${pc.nome}", ::verPc)
                         }
                     }
@@ -261,14 +332,22 @@ private fun NavegacaoCompanion(sessao: Sessao, estado: EstadoConexao, workspace:
             }
         }
     }
-    arquivo?.let { VisualizadorArquivoScreen(repo, it, { atencao = true }) { arquivo = null } }
+    pilhaArquivos.lastOrNull()?.let { pedidoAtual ->
+        VisualizadorArquivoScreen(
+            repo = repo,
+            pedido = pedidoAtual,
+            atencao = { atencao = true },
+            voltar = { pilhaArquivos = pilhaArquivos.dropLast(1) },
+            onAbrirOutroArquivo = ::abrirPedidoArquivo,
+        )
+    }
     telaNome?.let {
         TelaRemotaScreen(sessao, telaId, it, nome, pendencias.size, { atencao = true }) { telaNome = null }
     }
     if (preferencias) FolhaConexao(sessao, estado, ::verTela) { preferencias = false }
     if (atencao) FolhaAtencao(sessao, { atencao = false }, ::swarm) { p ->
         atencao = false
-        arquivo = null
+        pilhaArquivos = emptyList()
         telaNome = null
         val conversa = conversas.find { it.id == p.destino } ?: ConversaResumo(
             p.destino, p.titulo, pc.deviceId, CapacidadesConversa(responder = false),
@@ -333,7 +412,7 @@ private fun BannerStatusConexao(
 }
 
 @Composable
-private fun ChatAberto(sessao: Sessao, conversa: ConversaResumo, atencao: () -> Unit, arquivo: (String) -> Unit) {
+private fun ChatAberto(sessao: Sessao, conversa: ConversaResumo, atencao: () -> Unit, arquivo: (PedidoArquivo) -> Unit) {
     key(conversa.id) {
         LaunchedEffect(conversa.id) { sessao.repo.abrirConversa(conversa.id) }
         LaunchedEffect(conversa.id, conversa.temPastaTrabalho) {

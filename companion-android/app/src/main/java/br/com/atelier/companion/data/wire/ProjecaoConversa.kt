@@ -323,11 +323,21 @@ internal object ProjecaoConversa {
         return buildList {
             for (i in 0 until anexos.length()) {
                 val anexo = anexos.optJSONObject(i) ?: continue
+                val caminho = anexo.optString("caminho", "").takeIf { it.isNotBlank() && !anexo.isNull("caminho") }
+                val mime = anexo.optString("mime", "").takeIf { it.isNotBlank() && !anexo.isNull("mime") }
                 val nome = anexo.optString("nome", "").ifBlank {
-                    anexo.optString("caminho", "").substringAfterLast('/').ifBlank { "Anexo" }
+                    caminho?.substringAfterLast('/')?.ifBlank { "Anexo" } ?: "Anexo"
                 }
                 val tamanho = anexo.optLong("tamanho", anexo.optLong("tamanho_bytes", -1L))
-                add(AnexoMensagem(nome, anexo.optString("tipo", "arquivo"), tamanho.takeIf { it >= 0L }))
+                add(
+                    AnexoMensagem(
+                        nome = nome,
+                        tipo = anexo.optString("tipo", "arquivo"),
+                        tamanhoBytes = tamanho.takeIf { it >= 0L },
+                        caminho = caminho,
+                        mime = mime,
+                    )
+                )
             }
         }
     }

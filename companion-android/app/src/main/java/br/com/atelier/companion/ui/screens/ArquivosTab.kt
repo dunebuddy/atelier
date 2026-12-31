@@ -103,11 +103,15 @@ fun ArquivosTab(
             }
             item { Secao(if (raiz) "Outros arquivos" else "Arquivos") }
             items(entradas.filterNot { it.pasta }) { arq ->
-                val grande = arq.caminho.endsWith(".pdf")
+                val grande = arq.caminho.endsWith(".pdf", ignoreCase = true)
+                val ehImagem =
+                    arq.imagem != null ||
+                        TipoArquivoMidia.ehImagemRaster(arq.mime, arq.caminho) ||
+                        TipoArquivoMidia.ehSvg(arq.mime, arq.caminho)
                 Linha(
                     when {
-                        grande -> Icons.Outlined.Download
-                        arq.imagem != null -> Icons.Outlined.Image
+                        grande -> Icons.Outlined.PictureAsPdf
+                        ehImagem -> Icons.Outlined.Image
                         else -> Icons.Outlined.Description
                     },
                     arq.caminho.substringAfterLast('/'),

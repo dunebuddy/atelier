@@ -22,10 +22,16 @@ import br.com.atelier.companion.model.EscopoDetalhe
 import br.com.atelier.companion.model.EstadoConexao
 import br.com.atelier.companion.model.EventoConversa
 import br.com.atelier.companion.model.ItemFila
+import br.com.atelier.companion.model.LIMITE_INLINE_MIDIA_BYTES
 import br.com.atelier.companion.model.MandatarioInfo
 import br.com.atelier.companion.model.MensagemSwarm
 import br.com.atelier.companion.model.MesaResumo
 import br.com.atelier.companion.model.NomeAgente
+import br.com.atelier.companion.model.ORIGEM_ABA_BANCADA
+import br.com.atelier.companion.model.ORIGEM_ANEXOS_CONVERSA
+import br.com.atelier.companion.model.ORIGEM_CITADO_NA_CONVERSA
+import br.com.atelier.companion.model.ORIGEM_CITADO_NO_DOCUMENTO
+import br.com.atelier.companion.model.ORIGEM_PASTA_TRABALHO
 import br.com.atelier.companion.model.PaginaConversas
 import br.com.atelier.companion.model.ParRede
 import br.com.atelier.companion.model.PendenciaAtencao
@@ -35,10 +41,12 @@ import br.com.atelier.companion.model.SessaoDitadoPc
 import br.com.atelier.companion.model.TarefaOrquestrador
 import br.com.atelier.companion.model.Tema
 import br.com.atelier.companion.model.TerminalResumo
+import br.com.atelier.companion.model.TipoArquivoMidia
 import br.com.atelier.companion.model.TipoPendencia
 import br.com.atelier.companion.model.TransferenciaP0
 import br.com.atelier.companion.model.abrirAba
 import br.com.atelier.companion.model.aoVivo
+import br.com.atelier.companion.model.formatarTamanhoAnexo
 import br.com.atelier.companion.model.referencia
 import br.com.atelier.companion.model.validarQuantidadeAnexos
 import br.com.atelier.companion.model.validarTamanhoAnexo
@@ -51,6 +59,7 @@ import br.com.atelier.companion.platform.network.RotaRede
 import br.com.atelier.companion.platform.network.UploadFinalizadoTransporte
 import br.com.atelier.companion.model.AVISO_ANEXOS_INCOMPATIVEIS
 import br.com.atelier.companion.model.AVISO_RECONEXAO
+import java.io.File
 import java.util.Base64
 import java.util.TreeMap
 import java.util.UUID
@@ -114,6 +123,7 @@ class RpcCompanionRepository(
     private val filaTexto: FilaTextoPendente = FilaTextoPendente(),
     private val prazoPrimeiraFotoMs: Long = 8_000L,
     private val prazoGracaOtimistaMs: Long = PRAZO_GRACA_OTIMISTA_MS,
+    private val diretorioCacheP0: File? = null,
 ) : CompanionRepository {
 
     override val tema = MutableStateFlow(temaInicial)
@@ -148,7 +158,10 @@ class RpcCompanionRepository(
     override val progressoUploadAnexo: StateFlow<ProgressoUploadAnexo?> = _progressoUploadAnexo
     private val _suportaDitadoNativoPc = MutableStateFlow(false)
     override val suportaDitadoNativoPc: StateFlow<Boolean> = _suportaDitadoNativoPc
+    private val _suportaArquivoMidia = MutableStateFlow(false)
+    override val suportaArquivoMidia: StateFlow<Boolean> = _suportaArquivoMidia
     private val travaUpload = Mutex()
+    private val travaDownloadP0 = Mutex()
     private val epocaConexao = AtomicLong()
     private val _helloConfirmado = MutableStateFlow(false)
     override val helloConfirmado: StateFlow<Boolean> = _helloConfirmado
@@ -545,6 +558,7 @@ class RpcCompanionRepository(
         capacidades.value = anunciadas
         _suportaUploadAnexo.value = CAPACIDADE_UPLOAD_ANEXO in anunciadas.orEmpty()
         _suportaDitadoNativoPc.value = CAPACIDADE_DITADO_NATIVO in anunciadas.orEmpty()
+        _suportaArquivoMidia.value = CAPACIDADE_ARQUIVO_MIDIA in anunciadas.orEmpty()
         val semWorkspace = workspaceId.isEmpty()
 
         // A tela principal abre assim que `conexao` existe: avisa antes que a lista ainda vem.
@@ -1382,6 +1396,7 @@ class RpcCompanionRepository(
         capacidades.value = null
         _suportaUploadAnexo.value = false
         _suportaDitadoNativoPc.value = false
+        _suportaArquivoMidia.value = false
     }
 
     override fun cancelarUploadAnexos(conversa: String) {
@@ -2043,35 +2058,305 @@ class RpcCompanionRepository(
         return resp.entradas.map { it.paraModelo() }
     }
 
-    override suspend fun abrirArquivo(caminho: String): EntradaPastaTrabalho? {
-        if (!caminhoRelativoSeguro(caminho)) return null
-        val conversaId = conversaAtualParaPastaTrabalho() ?: return null
+    override suspend fun abrirArquivo(caminho: String): EntradaPastaTrabalho? =
+        abrirArquivo(caminho = caminho, origem = ORIGEM_PASTA_TRABALHO)
+
+    override suspend fun abrirArquivo(
+        caminho: String,
+        origem: String,
+        caminhoCitado: String?,
+        abaId: String?,
+        documentoCodigo: String?,
+        permitirFallbackP0: Boolean,
+        aoProgredir: ((Float) -> Unit)?,
+    ): EntradaPastaTrabalho? {
+        val suportaMidia = _suportaArquivoMidia.value
         val reqId = gerarUuid()
+        val requisicao =
+            montarRequisicaoAbrirArquivo(
+                reqId = reqId,
+                caminho = caminho,
+                origem = origem,
+                caminhoCitado = caminhoCitado,
+                abaId = abaId,
+                documentoCodigo = documentoCodigo,
+                suportaMidia = suportaMidia,
+            ) ?: return null
         val resp =
             requisitar<QuadroRpc.ConversaArquivoAbrirResp>(
                 reqId,
-                QuadroRpc.ConversaArquivoAbrirReq(
-                    reqId,
-                    workspaceId,
-                    conversaId,
-                    caminho,
-                    incluirDiff = true,
-                ),
+                requisicao,
                 mutante = false,
             ) ?: return null
         if (!resp.ok) return null
-        resp.diff?.let { diffsCache[caminho] = it.paraModelo() }
-        val bytes =
-            resp.dadosB64?.let { b64 ->
-                runCatching { Base64.getDecoder().decode(b64).toList() }.getOrNull()
+        resp.diff?.let {
+            val modelo = it.paraModelo()
+            diffsCache[resp.caminhoRelativo] = modelo
+            if (caminho.isNotBlank()) diffsCache[caminho] = modelo
+        }
+        val caminhoFinal = resp.caminhoRelativo.ifBlank { caminho }
+        val mimeResolvido = resp.mime ?: TipoArquivoMidia.mimeResolvido(null, caminhoFinal)
+        val tamanhoTexto =
+            resp.tamanho.ifBlank {
+                resp.tamanhoBytes?.let { formatarTamanhoAnexo(it) }.orEmpty()
             }
+
+        // 1) Conteúdo texto inline pronto
+        if (resp.conteudo != null) {
+            return EntradaPastaTrabalho(
+                caminho = caminhoFinal,
+                pasta = false,
+                tamanho = tamanhoTexto,
+                conteudo = resp.conteudo,
+                mime = mimeResolvido,
+                tamanhoBytes = resp.tamanhoBytes ?: resp.conteudo.toByteArray(Charsets.UTF_8).size.toLong(),
+            )
+        }
+
+        // 2) Conteúdo binário/imagem inline em Base64 (até 2 MiB)
+        if (resp.dadosB64 != null) {
+            val raw = runCatching { Base64.getDecoder().decode(resp.dadosB64) }.getOrNull() ?: return null
+            val ehTexto = TipoArquivoMidia.ehTextoOuSvg(mimeResolvido, caminhoFinal)
+            val texto = if (ehTexto) String(raw, Charsets.UTF_8) else ""
+            val imagemLista =
+                if (!ehTexto && TipoArquivoMidia.ehImagemRaster(mimeResolvido, caminhoFinal) && raw.size <= LIMITE_LISTA_BYTE_LEGADO) {
+                    raw.toList()
+                } else {
+                    null
+                }
+            return EntradaPastaTrabalho(
+                caminho = caminhoFinal,
+                pasta = false,
+                tamanho = tamanhoTexto.ifBlank { formatarTamanhoAnexo(raw.size.toLong()) },
+                conteudo = texto,
+                imagem = imagemLista,
+                mime = mimeResolvido,
+                tamanhoBytes = resp.tamanhoBytes ?: raw.size.toLong(),
+                dadosBytes = raw,
+            )
+        }
+
+        // 3) Fallback automático P0 (arquivos > 64 KiB em servidores antigos ou > 2 MiB até 64 MiB).
+        // Quando desativado (ex.: miniaturas automáticas do chat), arquivos grandes não disparam P0.
+        if (!permitirFallbackP0 && (resp.tamanhoBytes ?: 0L) > 0L) {
+            return null
+        }
+        val descritor = montarDescritorP0(resp)
+        if (descritor != null && (resp.tamanhoBytes ?: 0L) > 0L) {
+            val chaveCache = chaveCacheArquivoP0(resp.transferenciaId, caminhoFinal)
+            val progredir: (Float) -> Unit = { p -> aoProgredir?.invoke(p.coerceIn(0f, 1f)) }
+            val bytes = baixarViaP0ComFallback(chaveCache, descritor, progredir) ?: return null
+            val arquivoLocal =
+                diretorioCacheP0?.let { pasta ->
+                    withContext(Dispatchers.IO) {
+                        pasta.mkdirs()
+                        TipoArquivoMidia.podarCacheP0Antigos(pasta)
+                        val destino = TipoArquivoMidia.arquivoCacheP0(pasta, chaveCache)
+                        if (!destino.exists() || destino.length() != bytes.size.toLong()) {
+                            destino.writeBytes(bytes)
+                        }
+                        destino
+                    }
+                }
+            val ehTexto = TipoArquivoMidia.ehTextoOuSvg(mimeResolvido, caminhoFinal)
+            val texto =
+                if (ehTexto && bytes.size <= LIMITE_TEXTO_MEMORIA_BYTES) {
+                    String(bytes, Charsets.UTF_8)
+                } else {
+                    ""
+                }
+            return EntradaPastaTrabalho(
+                caminho = caminhoFinal,
+                pasta = false,
+                tamanho = tamanhoTexto.ifBlank { formatarTamanhoAnexo(bytes.size.toLong()) },
+                conteudo = texto,
+                mime = mimeResolvido,
+                tamanhoBytes = resp.tamanhoBytes ?: bytes.size.toLong(),
+                arquivoLocalCache = arquivoLocal,
+                // Se já está salvo no cache em disco, evita duplicar arquivos grandes em RAM.
+                dadosBytes = if (arquivoLocal == null) bytes else null,
+                transferenciaId = resp.transferenciaId,
+            )
+        }
+
+        // 4) Arquivo vazio (0 bytes) ou resposta sem payload nem descritor
         return EntradaPastaTrabalho(
-            caminho = resp.caminhoRelativo,
+            caminho = caminhoFinal,
             pasta = false,
-            tamanho = resp.tamanho,
-            conteudo = resp.conteudo.orEmpty(),
-            imagem = bytes,
+            tamanho = tamanhoTexto,
+            conteudo = "",
+            mime = mimeResolvido,
+            tamanhoBytes = resp.tamanhoBytes,
         )
+    }
+
+    private fun montarRequisicaoAbrirArquivo(
+        reqId: String,
+        caminho: String,
+        origem: String,
+        caminhoCitado: String?,
+        abaId: String?,
+        documentoCodigo: String?,
+        suportaMidia: Boolean,
+    ): QuadroRpc.ConversaArquivoAbrirReq? {
+        val limiteInline = if (suportaMidia) LIMITE_INLINE_MIDIA_BYTES else null
+        return when (origem) {
+            ORIGEM_ABA_BANCADA -> {
+                if (suportaMidia && !abaId.isNullOrBlank()) {
+                    QuadroRpc.ConversaArquivoAbrirReq(
+                        requestUuid = reqId,
+                        workspaceId = workspaceId,
+                        conversaUuid = "",
+                        caminhoRelativo = caminho,
+                        incluirDiff = false,
+                        origem = ORIGEM_ABA_BANCADA,
+                        abaId = abaId,
+                        inlineAteBytes = limiteInline,
+                    )
+                } else {
+                    // Fallback para servidor antigo sem conversa_arquivo_midia: tenta pasta_trabalho se relativo seguro.
+                    if (!caminhoRelativoSeguro(caminho)) return null
+                    val conversaId = conversaAtualParaPastaTrabalho() ?: return null
+                    QuadroRpc.ConversaArquivoAbrirReq(
+                        requestUuid = reqId,
+                        workspaceId = workspaceId,
+                        conversaUuid = conversaId,
+                        caminhoRelativo = caminho,
+                        incluirDiff = true,
+                    )
+                }
+            }
+            ORIGEM_CITADO_NO_DOCUMENTO -> {
+                val citado = caminhoCitado?.takeIf { it.isNotBlank() } ?: caminho
+                if (suportaMidia && !documentoCodigo.isNullOrBlank()) {
+                    QuadroRpc.ConversaArquivoAbrirReq(
+                        requestUuid = reqId,
+                        workspaceId = workspaceId,
+                        conversaUuid = "",
+                        caminhoRelativo = caminho,
+                        incluirDiff = false,
+                        origem = ORIGEM_CITADO_NO_DOCUMENTO,
+                        caminhoCitado = citado,
+                        documentoCodigo = documentoCodigo,
+                        inlineAteBytes = limiteInline,
+                    )
+                } else {
+                    // Fallback para servidor antigo: só aceita se for caminho relativo seguro na conversa atual.
+                    val candidato = citado.substringBefore('#').substringBefore('?')
+                    if (!caminhoRelativoSeguro(candidato)) return null
+                    val conversaId = conversaAtualParaPastaTrabalho() ?: return null
+                    QuadroRpc.ConversaArquivoAbrirReq(
+                        requestUuid = reqId,
+                        workspaceId = workspaceId,
+                        conversaUuid = conversaId,
+                        caminhoRelativo = candidato,
+                        incluirDiff = true,
+                    )
+                }
+            }
+            ORIGEM_CITADO_NA_CONVERSA -> {
+                val conversaId = conversaAtualParaPastaTrabalho() ?: return null
+                val citado = caminhoCitado?.takeIf { it.isNotBlank() } ?: caminho
+                if (suportaMidia) {
+                    QuadroRpc.ConversaArquivoAbrirReq(
+                        requestUuid = reqId,
+                        workspaceId = workspaceId,
+                        conversaUuid = conversaId,
+                        caminhoRelativo = caminho,
+                        incluirDiff = false,
+                        origem = ORIGEM_CITADO_NA_CONVERSA,
+                        caminhoCitado = citado,
+                        inlineAteBytes = limiteInline,
+                    )
+                } else {
+                    // Fallback para servidor antigo: só aceita se for caminho relativo seguro da pasta de trabalho.
+                    val candidato = citado.substringBefore('#').substringBefore('?')
+                    if (!caminhoRelativoSeguro(candidato)) return null
+                    QuadroRpc.ConversaArquivoAbrirReq(
+                        requestUuid = reqId,
+                        workspaceId = workspaceId,
+                        conversaUuid = conversaId,
+                        caminhoRelativo = candidato,
+                        incluirDiff = true,
+                    )
+                }
+            }
+            ORIGEM_ANEXOS_CONVERSA -> {
+                val conversaId = conversaAtualParaPastaTrabalho() ?: return null
+                if (suportaMidia) {
+                    QuadroRpc.ConversaArquivoAbrirReq(
+                        requestUuid = reqId,
+                        workspaceId = workspaceId,
+                        conversaUuid = conversaId,
+                        caminhoRelativo = caminho,
+                        incluirDiff = false,
+                        origem = ORIGEM_ANEXOS_CONVERSA,
+                        caminhoCitado = caminhoCitado,
+                        inlineAteBytes = limiteInline,
+                    )
+                } else {
+                    if (!caminhoRelativoSeguro(caminho)) return null
+                    QuadroRpc.ConversaArquivoAbrirReq(
+                        requestUuid = reqId,
+                        workspaceId = workspaceId,
+                        conversaUuid = conversaId,
+                        caminhoRelativo = caminho,
+                        incluirDiff = true,
+                    )
+                }
+            }
+            else -> {
+                if (!caminhoRelativoSeguro(caminho)) return null
+                val conversaId = conversaAtualParaPastaTrabalho() ?: return null
+                QuadroRpc.ConversaArquivoAbrirReq(
+                    requestUuid = reqId,
+                    workspaceId = workspaceId,
+                    conversaUuid = conversaId,
+                    caminhoRelativo = caminho,
+                    incluirDiff = true,
+                    origem = if (suportaMidia) ORIGEM_PASTA_TRABALHO else null,
+                    inlineAteBytes = limiteInline,
+                )
+            }
+        }
+    }
+
+    private suspend fun baixarViaP0ComFallback(
+        chaveCache: String,
+        descritorJson: String,
+        aoProgredir: (Float) -> Unit,
+    ): ByteArray? =
+        travaDownloadP0.withLock {
+            if (ponte.suportaTransferenciaP0Bytes) {
+                return@withLock ponte.baixarTransferenciaP0Bytes(chaveCache, descritorJson, aoProgredir)
+            }
+            val bytesDiretos = ponte.baixarTransferenciaP0Bytes(chaveCache, descritorJson, aoProgredir)
+            if (bytesDiretos != null) return@withLock bytesDiretos
+            val baixou = ponte.baixarTransferenciaP0(chaveCache, descritorJson, aoProgredir)
+            if (!baixou) return@withLock null
+            val arquivo = diretorioCacheP0?.let { TipoArquivoMidia.arquivoCacheP0(it, chaveCache) }
+            if (arquivo != null && arquivo.exists()) {
+                withContext(Dispatchers.IO) { arquivo.readBytes() }
+            } else {
+                ByteArray(0)
+            }
+        }
+
+    private fun chaveCacheArquivoP0(transferenciaId: String?, caminho: String): String {
+        val prefixo = transferenciaId?.take(12)?.replace(Regex("[^A-Za-z0-9_-]"), "").orEmpty()
+        val nome = caminho.substringBefore('#').substringBefore('?').substringAfterLast('/').ifBlank { "arquivo" }
+        return if (prefixo.isNotEmpty()) "${prefixo}_$nome" else nome
+    }
+
+    private fun montarDescritorP0(resp: QuadroRpc.ConversaArquivoAbrirResp): String? {
+        return JSONObject()
+            .put("transferencia_id", resp.transferenciaId ?: return null)
+            .put("tamanho_bytes", resp.tamanhoBytes ?: return null)
+            .put("tamanho_chunk", resp.tamanhoChunk ?: return null)
+            .put("total_chunks", resp.totalChunks ?: return null)
+            .put("sha256", resp.sha256 ?: return null)
+            .put("expira_em", resp.expiraEm ?: return null)
+            .toString()
     }
 
     override suspend fun abrirDiff(caminho: String): DiffUnificado? {
@@ -2085,7 +2370,8 @@ class RpcCompanionRepository(
         if (!caminhoRelativoSeguro(caminho)) return
         val anterior = transferencia.value
         if (anterior != null && !anterior.cancelada && anterior.progresso < 1f) return
-        transferencia.value = TransferenciaP0(caminho, 0f)
+        val mimeInicial = TipoArquivoMidia.mimeResolvido(null, caminho)
+        transferencia.value = TransferenciaP0(caminho, 0f, mime = mimeInicial)
         val tarefa =
             escopoRepo.launch {
                 try {
@@ -2095,13 +2381,53 @@ class RpcCompanionRepository(
                             else atual.copy(progresso = progresso.coerceIn(0f, 1f))
                         }
                     }
-                    val descritor = descritorP0(caminho)
+                    val respMeta = metaDescritorP0(caminho)
+                    val descritor = respMeta?.let(::montarDescritorP0)
+                    val tamanhoRotulo =
+                        respMeta?.tamanho?.ifBlank { null }
+                            ?: respMeta?.tamanhoBytes?.let { formatarTamanhoAnexo(it) }
+                    val mime = respMeta?.mime ?: mimeInicial
+                    if (tamanhoRotulo != null) {
+                        transferencia.update { atual ->
+                            if (atual == null || atual.cancelada) atual
+                            else atual.copy(tamanho = tamanhoRotulo, mime = mime)
+                        }
+                    }
+                    var arquivoLocal: File? = null
                     val concluido =
-                        if (descritor != null) ponte.baixarTransferenciaP0(caminho, descritor, aoProgredir)
-                        else ponte.baixarCargaP0(workspaceId, caminho, aoProgredir)
+                        if (descritor != null) {
+                            val bytes = baixarViaP0ComFallback(caminho, descritor, aoProgredir)
+                            if (bytes != null) {
+                                arquivoLocal =
+                                    diretorioCacheP0?.let { pasta ->
+                                        withContext(Dispatchers.IO) {
+                                            pasta.mkdirs()
+                                            TipoArquivoMidia.podarCacheP0Antigos(pasta)
+                                            val destino = TipoArquivoMidia.arquivoCacheP0(pasta, caminho)
+                                            if (!destino.exists() || (bytes.isNotEmpty() && destino.length() != bytes.size.toLong())) {
+                                                destino.writeBytes(bytes)
+                                            }
+                                            destino
+                                        }
+                                    }
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            travaDownloadP0.withLock {
+                                ponte.baixarCargaP0(workspaceId, caminho, aoProgredir)
+                            }
+                        }
                     if (concluido) {
                         transferencia.update { atual ->
-                            if (atual == null || atual.cancelada) atual else atual.copy(progresso = 1f)
+                            if (atual == null || atual.cancelada) atual
+                            else atual.copy(
+                                progresso = 1f,
+                                tamanho = tamanhoRotulo ?: atual.tamanho,
+                                arquivoLocal = arquivoLocal,
+                                mime = mime,
+                            )
                         }
                     }
                 } catch (_: CancellationException) {
@@ -2112,8 +2438,8 @@ class RpcCompanionRepository(
         tarefa.join()
     }
 
-    /** Pede ao PC o descritor P0 do arquivo (`conversa_arquivo_abrir_resp`) em JSON para a ponte. */
-    private suspend fun descritorP0(caminho: String): String? {
+    /** Pede ao PC o descritor P0 do arquivo (`conversa_arquivo_abrir_resp`). */
+    private suspend fun metaDescritorP0(caminho: String): QuadroRpc.ConversaArquivoAbrirResp? {
         val conversaId = conversaAtualParaPastaTrabalho() ?: return null
         val reqId = gerarUuid()
         val resp =
@@ -2128,15 +2454,7 @@ class RpcCompanionRepository(
                 ),
                 mutante = false,
             ) ?: return null
-        if (!resp.ok) return null
-        return JSONObject()
-            .put("transferencia_id", resp.transferenciaId ?: return null)
-            .put("tamanho_bytes", resp.tamanhoBytes ?: return null)
-            .put("tamanho_chunk", resp.tamanhoChunk ?: return null)
-            .put("total_chunks", resp.totalChunks ?: return null)
-            .put("sha256", resp.sha256 ?: return null)
-            .put("expira_em", resp.expiraEm ?: return null)
-            .toString()
+        return resp.takeIf { it.ok }
     }
 
     override suspend fun cancelarTransferencia() {
@@ -3216,6 +3534,8 @@ class RpcCompanionRepository(
         const val LIMITE_PAGINA = 15
         private const val ESPERA_NOVA_GERACAO_MS = 2_000L
         private const val PRAZO_GRACA_OTIMISTA_MS = 3_000L
+        private const val LIMITE_LISTA_BYTE_LEGADO = 262_144
+        private const val LIMITE_TEXTO_MEMORIA_BYTES = 4 * 1024 * 1024
         private val ESTADOS_FINAIS = setOf("pronta", "falhou", "parada", "interrompida", "cancelada")
         const val CODIGO_NAO_EH_MANDATARIO = "nao_eh_mandatario"
         const val CODIGO_GERACAO_DIVERGENTE = "geracao_divergente"

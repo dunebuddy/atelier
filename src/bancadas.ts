@@ -346,12 +346,23 @@ export function sessoesDe(e: EstadoPainel): { sessao: number; titulo: string; pr
 
 type TipoAbaTela = "documento" | "conversa" | "terminal" | "visao" | "mapa" | "arquivo" | "outro";
 
+export interface AbaAbertaTela {
+  tipo: TipoAbaTela;
+  titulo: string;
+  ref_id: string;
+  ativa: boolean;
+  arquivo_caminho?: string;
+  arquivo_legivel?: boolean;
+  /** Caminho real no disco (enviado só ao núcleo em `/api/tela`; nunca sai no fio para o Companion). */
+  arquivo_real?: string;
+}
+
 export interface MesaAbertaTela {
   chave: string;
   titulo: string;
   doc_codigo: string | null;
   ativa: boolean;
-  abas: { tipo: TipoAbaTela; titulo: string; ref_id: string; ativa: boolean }[];
+  abas: AbaAbertaTela[];
 }
 
 function referenciaDaAba(rota: Rota, id: string): [TipoAbaTela, string] {
@@ -365,6 +376,19 @@ function referenciaDaAba(rota: Rota, id: string): [TipoAbaTela, string] {
     case "pastas": return ["arquivo", id];
     default: return ["outro", id];
   }
+}
+
+function exibirCaminhoAba(raiz: string, arquivo: string): string {
+  const arqNorm = arquivo.trim().replaceAll("\\", "/");
+  const raizNorm = raiz.trim().replaceAll("\\", "/").replace(/\/+$/, "");
+  if (raizNorm && arqNorm.length > raizNorm.length + 1) {
+    const pref = `${raizNorm}/`;
+    if (arqNorm.toLowerCase().startsWith(pref.toLowerCase())) {
+      const rel = arqNorm.slice(pref.length).replace(/^\/+/, "");
+      if (rel) return rel;
+    }
+  }
+  return arqNorm.split("/").filter(Boolean).pop() ?? arqNorm;
 }
 
 export function fotografarAbertas(w: Bancadas): MesaAbertaTela[] {
@@ -381,7 +405,20 @@ export function fotografarAbertas(w: Bancadas): MesaAbertaTela[] {
         const rota = P.rotaDe(j);
         const [tipo, ref_id] = referenciaDaAba(rota, j.id);
         const titulo = rota.v === "cofre" ? "Cofre" : j.titulo ?? tipo;
-        return { tipo, ref_id, titulo, ativa: j.id === emFoco };
+        const aba: AbaAbertaTela = { tipo, ref_id, titulo, ativa: j.id === emFoco };
+        if (rota.v === "arquivos") {
+          const arquivoReal = rota.arquivo?.trim();
+          if (arquivoReal) {
+            aba.arquivo_caminho = exibirCaminhoAba(rota.raiz, arquivoReal);
+            aba.arquivo_legivel = true;
+            aba.arquivo_real = arquivoReal;
+          } else {
+            aba.arquivo_legivel = false;
+          }
+        } else if (rota.v === "pastas") {
+          aba.arquivo_legivel = false;
+        }
+        return aba;
       })),
     }];
   });

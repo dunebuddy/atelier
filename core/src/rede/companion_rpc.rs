@@ -54,7 +54,7 @@ use super::rpc::{
 pub const VERSAO_PROTOCOLO_COMPANION: u32 = 1;
 
 /// Capacidades que este servidor anuncia em `companion_hello_resp`.
-pub const CAPACIDADES_SERVIDOR: [&str; 13] = [
+pub const CAPACIDADES_SERVIDOR: [&str; 14] = [
     "conversa_listar",
     "conversa_explorar",
     "conversa_arquivo_p0",
@@ -68,11 +68,15 @@ pub const CAPACIDADES_SERVIDOR: [&str; 13] = [
     "conversa_historico",
     "conversa_upload_anexo",
     "companion_ditado_nativo",
+    "conversa_arquivo_midia",
 ];
 
 pub use super::{MAX_BYTES_ARQUIVO_COMPANION, TAMANHO_CHUNK_COMPANION};
-/// Até este tamanho o `conversa_arquivo_abrir_resp` já leva o conteúdo (`conteudo`/`dados_b64`).
+/// Até este tamanho o `conversa_arquivo_abrir_resp` já leva o conteúdo (`conteudo`/`dados_b64`) por padrão.
 pub const LIMITE_INLINE_BYTES: u64 = 64 * 1024;
+/// Teto máximo de entrega inline quando o cliente informa `inline_ate_bytes` (2 MiB brutos ≈ 2,67 MiB em Base64,
+/// cabendo com folga em `LIMITE_FRAME_PADRAO` = 4 MiB).
+pub const LIMITE_INLINE_MAX_BYTES: u64 = 2 * 1024 * 1024;
 /// Validade de uma sessão de transferência.
 pub const TTL_TRANSFERENCIA_SEGS: i64 = 600;
 /// Validade de um `entrada_id` opaco.
@@ -632,6 +636,50 @@ pub fn nome_excluido(nome: &str) -> bool {
     NOMES_EXCLUIDOS.contains(&baixo.as_str()) || baixo.starts_with("cofre.db")
 }
 
+/// Bloqueio estrito anti-LFI por segmento de caminho, aplicado em TODAS as origens do Companion.
+pub fn eh_componente_sensivel_companion(seg: &str) -> bool {
+    let baixo = seg.to_lowercase();
+    if nome_excluido(&baixo) {
+        return true;
+    }
+    if baixo.starts_with("catalogo_dono.db")
+        || baixo.starts_with("atelier.db")
+        || baixo.starts_with("chat.db")
+        || baixo == "companion_p256.json"
+        || baixo == ".env"
+        || baixo.starts_with(".env.")
+        || baixo.ends_with(".pem")
+        || baixo.ends_with(".key")
+        || baixo.ends_with(".p12")
+        || baixo.ends_with(".pfx")
+        || baixo.starts_with("id_rsa")
+        || baixo.starts_with("id_ed25519")
+        || baixo.starts_with("id_ecdsa")
+    {
+        return true;
+    }
+    matches!(
+        baixo.as_str(),
+        "credentials.json" | ".netrc" | "shadow" | "passwd" | ".ssh" | ".gnupg" | ".aws"
+    )
+}
+
+/// `true` se qualquer componente do caminho for sensível/proibido para exposição ao Companion
+/// (em qualquer origem: `pasta_trabalho`, `anexos_conversa`, `citado_na_conversa` ou `aba_bancada`).
+pub fn eh_arquivo_sensivel_companion(caminho: &Path) -> bool {
+    for comp in caminho.components() {
+        if let std::path::Component::Normal(os) = comp {
+            let Some(s) = os.to_str() else {
+                return true;
+            };
+            if eh_componente_sensivel_companion(s) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Detecta nomes curtos 8.3 do Windows (ex.: `COFRE~1.DB`, `ATELIE~1`, `GIT~1`).
 fn parece_nome_curto_83(seg: &str) -> bool {
     let base = seg.split('.').next().unwrap_or(seg);
@@ -664,7 +712,7 @@ pub fn normalizar_caminho_pasta_trabalho(rel: &str) -> Result<Vec<String>, ErroC
         if seg.ends_with('.') || seg.ends_with(' ') {
             return Err(invalido("nome terminado em ponto ou espaço proibido"));
         }
-        if nome_excluido(seg) || parece_nome_curto_83(seg) {
+        if eh_componente_sensivel_companion(seg) || parece_nome_curto_83(seg) {
             return Err(ErroCompanion::novo(
                 "caminho_proibido",
                 "este caminho não é exposto ao companion",
@@ -749,7 +797,7 @@ fn validar_componentes_canonicos(
                 "nome de arquivo não-UTF-8 na pasta de trabalho",
             ));
         };
-        if nome_excluido(s) || s.ends_with('.') || s.ends_with(' ') || parece_nome_curto_83(s) {
+        if eh_componente_sensivel_companion(s) || s.ends_with('.') || s.ends_with(' ') || parece_nome_curto_83(s) {
             return Err(ErroCompanion::novo(
                 "caminho_proibido",
                 "este caminho não é exposto ao companion",
@@ -828,6 +876,12 @@ pub fn abrir_arquivo_confinado(
     partes: &[String],
 ) -> Result<(std::fs::File, std::fs::Metadata, PathBuf), ErroCompanion> {
     let (abs, _) = resolver_confinado(raiz, partes)?;
+    if eh_arquivo_sensivel_companion(&abs) {
+        return Err(ErroCompanion::novo(
+            "caminho_proibido",
+            "este caminho não é exposto ao companion",
+        ));
+    }
     let file = abrir_sem_seguir_link(&abs).map_err(|e| {
         #[cfg(unix)]
         if e.raw_os_error() == Some(libc::ELOOP) {
@@ -860,15 +914,161 @@ pub fn abrir_arquivo_confinado(
     Ok((file, meta, abs))
 }
 
-/// Lê o handle aberto uma única vez para calcular SHA-256 e (quando `tamanho_esperado <= LIMITE_INLINE_BYTES`)
+/// Verifica se algum diretório pai de usuário no caminho é symlink/reparse point.
+/// No Unix ignora o nível 1 da raiz (ex.: `/tmp` -> `/private/tmp` no macOS), bloqueando qualquer symlink em profundidade >= 2.
+fn tem_symlink_em_pais_usuario(caminho: &Path) -> bool {
+    let Some(pai) = caminho.parent() else {
+        return false;
+    };
+    let mut atual = PathBuf::new();
+    let mut profundidade_normal = 0usize;
+    for comp in pai.components() {
+        atual.push(comp.as_os_str());
+        if matches!(comp, std::path::Component::Normal(_)) {
+            profundidade_normal += 1;
+            if profundidade_normal >= 2 {
+                if let Ok(m) = std::fs::symlink_metadata(&atual)
+                    && eh_link_ou_reparse(&m)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Abre um arquivo já autorizado por política (`citado_na_conversa` ou `aba_bancada`) sem seguir symlinks/reparse points,
+/// bloqueando arquivos sensíveis, diretórios, symlinks nos pais de usuário e hardlinks (`nlink > 1`).
+fn abrir_arquivo_autorizado(
+    caminho: &Path,
+) -> Result<(std::fs::File, std::fs::Metadata, PathBuf), ErroCompanion> {
+    if eh_arquivo_sensivel_companion(caminho) {
+        return Err(ErroCompanion::novo(
+            "caminho_proibido",
+            "este caminho não é exposto ao companion",
+        ));
+    }
+    if tem_symlink_em_pais_usuario(caminho) {
+        return Err(ErroCompanion::novo(
+            "caminho_proibido",
+            "symlinks e pontos de reanálise são proibidos no acesso remoto",
+        ));
+    }
+    let lmeta = std::fs::symlink_metadata(caminho)
+        .map_err(|_| ErroCompanion::novo("nao_encontrado", "arquivo não encontrado"))?;
+    if eh_link_ou_reparse(&lmeta) {
+        return Err(ErroCompanion::novo(
+            "caminho_proibido",
+            "symlinks e pontos de reanálise são proibidos no acesso remoto",
+        ));
+    }
+    if !lmeta.file_type().is_file() {
+        return Err(ErroCompanion::novo("nao_eh_arquivo", "o alvo não é um arquivo regular"));
+    }
+    let canon = caminho
+        .canonicalize()
+        .map_err(|_| ErroCompanion::novo("nao_encontrado", "arquivo não encontrado"))?;
+    if eh_arquivo_sensivel_companion(&canon) {
+        return Err(ErroCompanion::novo(
+            "caminho_proibido",
+            "este caminho não é exposto ao companion",
+        ));
+    }
+    let file = abrir_sem_seguir_link(&canon).map_err(|e| {
+        #[cfg(unix)]
+        if e.raw_os_error() == Some(libc::ELOOP) {
+            return ErroCompanion::novo(
+                "caminho_proibido",
+                "symlinks e pontos de reanálise são proibidos no acesso remoto",
+            );
+        }
+        let _ = e;
+        ErroCompanion::novo("nao_encontrado", "arquivo indisponível")
+    })?;
+    let meta = file
+        .metadata()
+        .map_err(|_| ErroCompanion::novo("nao_encontrado", "falha ao ler metadados do arquivo"))?;
+    if eh_link_ou_reparse(&meta) {
+        return Err(ErroCompanion::novo(
+            "caminho_proibido",
+            "symlinks e pontos de reanálise são proibidos no acesso remoto",
+        ));
+    }
+    if !meta.file_type().is_file() {
+        return Err(ErroCompanion::novo("nao_eh_arquivo", "o alvo não é um arquivo regular"));
+    }
+    if tem_multiplos_links(&meta) {
+        return Err(ErroCompanion::novo(
+            "caminho_proibido",
+            "hardlinks são proibidos no acesso remoto",
+        ));
+    }
+    Ok((file, meta, canon))
+}
+
+/// MIME garantido para tipos comuns de mídia/documentos, com fallback em `mime_guess::from_path`.
+pub fn detectar_mime_arquivo(caminho: &Path) -> String {
+    if let Some(ext) = caminho
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+    {
+        match ext.as_str() {
+            "png" => return "image/png".to_string(),
+            "jpg" | "jpeg" => return "image/jpeg".to_string(),
+            "webp" => return "image/webp".to_string(),
+            "gif" => return "image/gif".to_string(),
+            "bmp" => return "image/bmp".to_string(),
+            "svg" => return "image/svg+xml".to_string(),
+            "md" | "markdown" => return "text/markdown".to_string(),
+            "pdf" => return "application/pdf".to_string(),
+            _ => {}
+        }
+    }
+    mime_guess::from_path(caminho)
+        .first_or_octet_stream()
+        .essence_str()
+        .to_string()
+}
+
+fn eh_binario_inline_forcado(mime: &str) -> bool {
+    matches!(
+        mime,
+        "image/png"
+            | "image/jpeg"
+            | "image/webp"
+            | "image/gif"
+            | "image/bmp"
+            | "image/x-icon"
+            | "image/avif"
+            | "image/heic"
+            | "image/heif"
+            | "application/pdf"
+    )
+}
+
+/// Decide se bytes inline vão em `conteudo` (texto UTF-8 / `.svg` / `.md` / código) ou `dados_b64` (imagens binárias / PDF / binários).
+fn separar_conteudo_inline(bytes: Vec<u8>, mime: &str) -> (Option<String>, Option<String>) {
+    if eh_binario_inline_forcado(mime) {
+        return (None, Some(b64(&bytes)));
+    }
+    match String::from_utf8(bytes) {
+        Ok(t) => (Some(t), None),
+        Err(e) => (None, Some(b64(e.as_bytes()))),
+    }
+}
+
+/// Lê o handle aberto uma única vez para calcular SHA-256 e (quando `tamanho_esperado <= limite_inline`)
 /// devolver os bytes inline, validando que o tamanho lido e o `fstat` final batem (sem TOCTOU).
 fn ler_sha256_e_inline(
     f: &mut std::fs::File,
     tamanho_esperado: u64,
     modificado_esperado: Option<SystemTime>,
+    limite_inline: u64,
 ) -> Result<(String, Option<Vec<u8>>), ErroCompanion> {
     use std::io::Read;
-    let guardar_inline = tamanho_esperado <= LIMITE_INLINE_BYTES;
+    let guardar_inline = tamanho_esperado <= limite_inline;
     let mut inline = if guardar_inline {
         Vec::with_capacity(tamanho_esperado as usize)
     } else {
@@ -1056,6 +1256,1317 @@ pub fn resolver_pasta_trabalho(
     Ok(canon)
 }
 
+/// Resolve estritamente `<ws>/conversas/<conversa_uuid>` (sem symlinks, confinado sob `<ws>/conversas/`).
+pub fn resolver_pasta_conversa_estrita(
+    workspace: &Path,
+    conversa_uuid: &str,
+) -> Result<PathBuf, ErroCompanion> {
+    let indisponivel = || {
+        ErroCompanion::novo(
+            "workspace_indisponivel",
+            "esta conversa não tem pasta de anexos",
+        )
+    };
+    let seg = conversa_uuid.trim();
+    if seg.is_empty()
+        || seg == "."
+        || seg == ".."
+        || seg.contains(['/', '\\', ':', '\0'])
+        || seg.ends_with('.')
+        || seg.ends_with(' ')
+        || eh_componente_sensivel_companion(seg)
+        || parece_nome_curto_83(seg)
+    {
+        return Err(indisponivel());
+    }
+    let workspace_canon = workspace.canonicalize().map_err(|_| indisponivel())?;
+    let base = workspace.join("conversas");
+    let meta_base = std::fs::symlink_metadata(&base).map_err(|_| indisponivel())?;
+    if eh_link_ou_reparse(&meta_base) || !meta_base.is_dir() {
+        return Err(indisponivel());
+    }
+    let pasta = base.join(seg);
+    let meta = std::fs::symlink_metadata(&pasta).map_err(|_| indisponivel())?;
+    if eh_link_ou_reparse(&meta) || !meta.is_dir() {
+        return Err(indisponivel());
+    }
+    let base_canon = base.canonicalize().map_err(|_| indisponivel())?;
+    if !base_canon.starts_with(&workspace_canon) || base_canon == workspace_canon {
+        return Err(indisponivel());
+    }
+    let canon = pasta.canonicalize().map_err(|_| indisponivel())?;
+    if !canon.starts_with(&base_canon) || canon == base_canon {
+        return Err(indisponivel());
+    }
+    let comps = validar_componentes_canonicos(&workspace_canon, &canon).map_err(|_| indisponivel())?;
+    if comps.len() < 2 {
+        return Err(indisponivel());
+    }
+    Ok(canon)
+}
+
+/// Valida `conversa.cwd` (pasta de trabalho explícita configurada pelo usuário na conversa).
+/// Rejeita symlinks, diretórios sensíveis, a própria raiz do workspace e raízes proibidas internas (`itens`, `conversas`, `.git`...).
+fn resolver_pasta_cwd_conversa(workspace: &Path, cwd: Option<&str>) -> Option<PathBuf> {
+    let bruto = cwd?.trim();
+    if bruto.is_empty() || bruto.contains('\0') {
+        return None;
+    }
+    let p = PathBuf::from(bruto);
+    if eh_arquivo_sensivel_companion(&p) || tem_symlink_em_pais_usuario(&p) {
+        return None;
+    }
+    let meta = std::fs::symlink_metadata(&p).ok()?;
+    if eh_link_ou_reparse(&meta) || !meta.is_dir() {
+        return None;
+    }
+    let canon = p.canonicalize().ok()?;
+    if eh_arquivo_sensivel_companion(&canon) {
+        return None;
+    }
+    if let Ok(ws_canon) = workspace.canonicalize() {
+        if canon == ws_canon {
+            return None;
+        }
+        if canon.starts_with(&ws_canon) {
+            let comps = validar_componentes_canonicos(&ws_canon, &canon).ok()?;
+            // Dentro do workspace, exige subpasta real (nunca `itens` raiz ou `conversas` raiz)
+            if comps.len() < 2 {
+                return None;
+            }
+        }
+    }
+    Some(canon)
+}
+
+/// Decodifica percent-encoding `%XX` de URLs `file://` e links Markdown para UTF-8.
+fn percent_decode_utf8(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let h1 = (bytes[i + 1] as char).to_digit(16);
+            let h2 = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(a), Some(b)) = (h1, h2) {
+                out.push(((a << 4) | b) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    let texto = String::from_utf8(out).ok()?;
+    (!texto.contains('\0')).then_some(texto)
+}
+
+/// Remove `<...>`, âncora `#L...` / query `?`, prefixo `file://` (`file://localhost/` / `file:///` / `/C:/...`)
+/// e decodifica `%20` etc. Rejeita URLs web (`http://`, `https://`, `data:`, `atelier://`) e UNC remoto.
+pub fn limpar_caminho_citado(bruto: &str) -> Option<String> {
+    let mut s = bruto.trim();
+    if s.starts_with('<') && s.ends_with('>') && s.len() >= 2 {
+        s = s[1..s.len() - 1].trim();
+    }
+    if s.is_empty() || s.contains('\0') {
+        return None;
+    }
+    let baixo = s.to_ascii_lowercase();
+    for esquema_nao_arquivo in ["http://", "https://", "data:", "javascript:", "mailto:", "atelier://"] {
+        if baixo.starts_with(esquema_nao_arquivo) {
+            return None;
+        }
+    }
+    // Remove âncora `#L...` e query `?...` antes de decodificar `%XX`
+    if let Some(pos) = s.find(['#', '?']) {
+        s = &s[..pos];
+    }
+    let baixo = s.to_ascii_lowercase();
+    if baixo.starts_with("file://") {
+        let resto = &s[7..];
+        let rb = resto.as_bytes();
+        if resto.len() >= 10 && resto[..10].eq_ignore_ascii_case("localhost/") {
+            s = &resto[9..]; // mantém a `/` inicial
+        } else if resto.starts_with('/') {
+            s = resto;
+        } else if rb.len() >= 3
+            && rb[0].is_ascii_alphabetic()
+            && rb[1] == b':'
+            && (rb[2] == b'/' || rb[2] == b'\\')
+        {
+            // Windows com 2 barras: `file://C:/...` ou `file://C:\...`
+            s = resto;
+        } else {
+            // `file://host/...` (remoto/UNC): recusado
+            return None;
+        }
+        // Windows: `/C:/Users/...` ou `/C:\Users\...` → `C:/Users/...`
+        let b = s.as_bytes();
+        if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
+            s = &s[1..];
+        }
+    }
+    let decodificado = percent_decode_utf8(s)?;
+    let limpo = decodificado.trim();
+    if limpo.is_empty() || limpo.contains('\0') {
+        return None;
+    }
+    Some(limpo.to_string())
+}
+
+fn contem_parent_dir(p: &Path) -> bool {
+    p.components().any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
+/// Extrai URLs `file://...`, destinos Markdown `](...)` e caminhos absolutos delimitados de uma string livre.
+fn extrair_candidatos_texto(s: &str, saida: &mut Vec<String>) {
+    // 1. Links `file://...`
+    let mut inicio = 0usize;
+    let baixo = s.to_ascii_lowercase();
+    while let Some(rel) = baixo[inicio..].find("file://") {
+        let pos = inicio + rel;
+        let fatia = &s[pos..];
+        let fim = fatia
+            .find(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | '>' | '"' | '\'' | '`'))
+            .unwrap_or(fatia.len());
+        let cand = fatia[..fim].trim_end_matches([',', ';', '.']);
+        if !cand.is_empty() {
+            saida.push(cand.to_string());
+        }
+        inicio = pos + fim.max(7);
+    }
+
+    // 2. Destinos Markdown `](...)` (cobre `[texto](caminho)` e `![alt](caminho)`)
+    let mut i = 0usize;
+    let bytes = s.as_bytes();
+    while let Some(rel) = s[i..].find("](") {
+        let ini_alvo = i + rel + 2;
+        if ini_alvo >= s.len() {
+            break;
+        }
+        if bytes[ini_alvo] == b'<' {
+            if let Some(fecha) = s[ini_alvo + 1..].find('>') {
+                saida.push(s[ini_alvo + 1..ini_alvo + 1 + fecha].to_string());
+                i = ini_alvo + 2 + fecha;
+                continue;
+            }
+        }
+        let mut prof = 1usize;
+        let mut fim = None;
+        for (off, ch) in s[ini_alvo..].char_indices() {
+            match ch {
+                '(' => prof += 1,
+                ')' => {
+                    prof -= 1;
+                    if prof == 0 {
+                        fim = Some(ini_alvo + off);
+                        break;
+                    }
+                }
+                '\n' | '\r' => break,
+                _ => {}
+            }
+        }
+        if let Some(fim) = fim {
+            let mut alvo = s[ini_alvo..fim].trim();
+            // Título opcional de link markdown: `(caminho "título")`
+            if let Some(sp) = alvo.find(" \"") {
+                alvo = alvo[..sp].trim();
+            } else if let Some(sp) = alvo.find(" '") {
+                alvo = alvo[..sp].trim();
+            }
+            if !alvo.is_empty() {
+                saida.push(alvo.to_string());
+            }
+            i = fim + 1;
+        } else {
+            i = ini_alvo;
+        }
+    }
+
+    // 3. Caminhos absolutos entre aspas ou crases (`"/tmp/x.png"`, `'/tmp/x.md'`, `` `/tmp/x.rs` ``)
+    for delim in ['"', '\'', '`'] {
+        let mut pos = 0usize;
+        while let Some(rel) = s[pos..].find(delim) {
+            let a = pos + rel + 1;
+            let Some(rel_b) = s[a..].find(delim) else { break };
+            let trecho = s[a..a + rel_b].trim();
+            if parece_caminho_absoluto(trecho) {
+                saida.push(trecho.to_string());
+            }
+            pos = a + rel_b + 1;
+        }
+    }
+}
+
+fn parece_caminho_absoluto(s: &str) -> bool {
+    if s.len() < 3 || s.len() > 2048 || s.contains('\n') || s.contains('\r') || s.contains('\0') {
+        return false;
+    }
+    if s.starts_with('/') && !s.starts_with("//") {
+        return s[1..].contains('/') || s.contains('.');
+    }
+    let b = s.as_bytes();
+    b.len() >= 4 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
+}
+
+/// Remove prefixos `./` repetidos de caminhos relativos (ex.: `./artefatos/doc.md` → `artefatos/doc.md`).
+fn remover_prefixo_ponto_barra(rel: &str) -> &str {
+    let mut s = rel;
+    while let Some(resto) = s.strip_prefix("./") {
+        s = resto;
+    }
+    s
+}
+
+/// Remove prefixo `@bancada/` (case-insensitive) se presente.
+fn extrair_caminho_arroba_bancada(limpo: &str) -> Option<String> {
+    let norm = limpo.replace('\\', "/");
+    if norm.len() > 9 && norm[..9].eq_ignore_ascii_case("@bancada/") {
+        Some(remover_prefixo_ponto_barra(&norm[9..]).to_string())
+    } else {
+        None
+    }
+}
+
+/// Normalização lexical pura (sem tocar no filesystem) para comparar caminhos citados com o alvo.
+fn normalizar_caminho_citado_para_match(limpo: &str) -> String {
+    let mut s = limpo.trim().replace('\\', "/");
+    if let Some(resto) = extrair_caminho_arroba_bancada(&s) {
+        let limpo_rel: Vec<&str> = resto.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
+        return format!("@bancada/{}", limpo_rel.join("/"));
+    }
+    let eh_abs_unix = s.starts_with('/');
+    let b = s.as_bytes();
+    let tem_drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'/';
+    if tem_drive {
+        // Normaliza letra de drive para maiúscula; no Windows o FS é case-insensitive.
+        let letra = (b[0] as char).to_ascii_uppercase();
+        let resto: Vec<&str> = s[3..].split('/').filter(|p| !p.is_empty() && *p != ".").collect();
+        let montado = format!("{letra}:/{}", resto.join("/"));
+        #[cfg(windows)]
+        return montado.to_lowercase();
+        #[cfg(not(windows))]
+        return montado;
+    }
+    if eh_abs_unix {
+        let partes: Vec<&str> = s.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
+        return format!("/{}", partes.join("/"));
+    }
+    let partes: Vec<&str> = remover_prefixo_ponto_barra(&s)
+        .split('/')
+        .filter(|p| !p.is_empty() && *p != ".")
+        .collect();
+    s = partes.join("/");
+    s
+}
+
+/// Verifica se um candidato bruto combina lexicalmente com o alvo normalizado (sem tocar no disco).
+fn candidato_combina_alvo(bruto: &str, alvo_norm: &str) -> bool {
+    let Some(limpo) = limpar_caminho_citado(bruto) else {
+        return false;
+    };
+    let p = Path::new(&limpo);
+    if contem_parent_dir(p) || eh_arquivo_sensivel_companion(p) {
+        return false;
+    }
+    normalizar_caminho_citado_para_match(&limpo) == alvo_norm
+}
+
+/// Verifica se uma string livre cita o alvo (parando imediatamente no 1º match).
+fn texto_cita_alvo(s: &str, alvo_norm: &str) -> bool {
+    let mut candidatos = Vec::new();
+    extrair_candidatos_texto(s, &mut candidatos);
+    candidatos.iter().any(|c| candidato_combina_alvo(c, alvo_norm))
+}
+
+/// Percorre recursivamente um evento JSON com parada imediata no 1º match de citação do alvo.
+/// Ignora eventos `pensamento` e campos binários inline (`base64`, `dados_b64`).
+fn valor_cita_alvo(v: &Value, chave: Option<&str>, alvo_norm: &str) -> bool {
+    match v {
+        Value::String(s) => {
+            if let Some(k) = chave {
+                if CAMPOS_BINARIOS_ANEXO.contains(&k) {
+                    return false;
+                }
+                if (matches!(
+                    k,
+                    "caminho"
+                        | "arquivo"
+                        | "path"
+                        | "file_path"
+                        | "Path"
+                        | "TargetFile"
+                        | "src"
+                        | "url"
+                        | "entrada_arquivo"
+                        | "saida_arquivo"
+                ) || parece_caminho_absoluto(s.trim()))
+                    && candidato_combina_alvo(s, alvo_norm)
+                {
+                    return true;
+                }
+            } else if parece_caminho_absoluto(s.trim()) && candidato_combina_alvo(s, alvo_norm) {
+                return true;
+            }
+            texto_cita_alvo(s, alvo_norm)
+        }
+        Value::Array(arr) => {
+            let direta = matches!(chave, Some("locais" | "alterados"));
+            for item in arr {
+                if direta && let Some(s) = item.as_str() && candidato_combina_alvo(s, alvo_norm) {
+                    return true;
+                }
+                if valor_cita_alvo(item, None, alvo_norm) {
+                    return true;
+                }
+            }
+            false
+        }
+        Value::Object(map) => {
+            if chave.is_none() && map.get("tipo").and_then(Value::as_str) == Some("pensamento") {
+                return false;
+            }
+            for (k, val) in map {
+                if CAMPOS_BINARIOS_ANEXO.contains(&k.as_str()) {
+                    continue;
+                }
+                if valor_cita_alvo(val, Some(k.as_str()), alvo_norm) {
+                    return true;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Verifica se o alvo (já limpo e normalizado lexicalmente) foi **literalmente citado** nos eventos
+/// da conversa, com parada imediata no 1º match:
+/// - Lê `VIVAS` in-place (sem clonar `Vec<Value>`) ignorando eventos `pensamento`.
+/// - Itera SQLite em streaming linha a linha apenas para eventos não cobertos pela memória.
+fn caminho_citado_na_conversa(
+    conn: &Connection,
+    workspace_caminho: &str,
+    conv_id: i64,
+    alvo_norm: &str,
+) -> bool {
+    let cobertos_mem = match crate::conversa::com_eventos_se_viva(workspace_caminho, conv_id, |_, evs| {
+        let achou = evs.iter().any(|ev| valor_cita_alvo(ev, None, alvo_norm));
+        (achou, evs.len())
+    }) {
+        Some((true, _)) => return true,
+        Some((false, n)) => Some(n as i64),
+        None => None,
+    };
+
+    if let Some(desde_seq) = cobertos_mem {
+        if let Ok(mut st) = conn.prepare(
+            "SELECT dados FROM conversa_eventos WHERE conversa_id = ?1 AND seq >= ?2 ORDER BY seq",
+        ) && let Ok(mut rows) = st.query(rusqlite::params![conv_id, desde_seq])
+        {
+            while let Ok(Some(row)) = rows.next() {
+                if let Ok(raw) = row.get::<_, String>(0)
+                    && let Ok(v) = serde_json::from_str::<Value>(&raw)
+                    && valor_cita_alvo(&v, None, alvo_norm)
+                {
+                    return true;
+                }
+            }
+        }
+    } else if let Ok(mut st) = conn.prepare(
+        "SELECT dados FROM conversa_eventos WHERE conversa_id = ?1 ORDER BY seq",
+    ) && let Ok(mut rows) = st.query([conv_id])
+    {
+        while let Ok(Some(row)) = rows.next() {
+            if let Ok(raw) = row.get::<_, String>(0)
+                && let Ok(v) = serde_json::from_str::<Value>(&raw)
+                && valor_cita_alvo(&v, None, alvo_norm)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Verifica se o alvo (já normalizado lexicalmente) foi citado no corpo ou em alguma nota ativa do documento.
+fn caminho_citado_no_documento(
+    conn: &Connection,
+    item_id: i64,
+    corpo: &str,
+    alvo_norm: &str,
+) -> bool {
+    if texto_cita_alvo(corpo, alvo_norm) {
+        return true;
+    }
+    if let Ok(mut st) = conn.prepare(
+        "SELECT texto FROM notas WHERE item_id = ?1 AND apagado_em IS NULL ORDER BY id",
+    ) && let Ok(mut rows) = st.query([item_id])
+    {
+        while let Ok(Some(row)) = rows.next() {
+            if let Ok(texto) = row.get::<_, String>(0)
+                && texto_cita_alvo(&texto, alvo_norm)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Tenta extrair as partes relativas de `p_abs` dentro de `raiz` (sem fazer `canonicalize` no alvo `p_abs`).
+fn partes_lexicais_sob_raiz(p_abs: &Path, raiz: &Path, ws_path: &Path) -> Option<Vec<String>> {
+    let rel_opt = p_abs.strip_prefix(raiz).ok().or_else(|| {
+        let ws_canon = ws_path.canonicalize().ok()?;
+        let sub = raiz.strip_prefix(&ws_canon).ok()?;
+        let raiz_nao_canon = ws_path.join(sub);
+        p_abs.strip_prefix(&raiz_nao_canon).ok()
+    });
+    let rel = rel_opt?;
+    let mut partes = Vec::new();
+    for c in rel.components() {
+        match c {
+            std::path::Component::Normal(s) => partes.push(s.to_str()?.to_string()),
+            std::path::Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    (!partes.is_empty()).then_some(partes)
+}
+
+/// `true` se `partes` está dentro da área segura de anexos da pasta da conversa (`anexos/**` ou `imagem-*`).
+fn partes_permitidas_em_rc_restrito(partes: &[String]) -> bool {
+    (partes.len() >= 2 && partes[0] == "anexos")
+        || (partes.len() == 1 && partes[0].starts_with("imagem-"))
+}
+
+/// Resolve a pasta confinada de um documento (`itens.pasta`) sob `<ws>/itens/`, sem symlinks.
+fn resolver_pasta_documento_confinada(workspace: &Path, pasta_raw: Option<&str>) -> Option<PathBuf> {
+    let pasta = pasta_raw?.trim();
+    if pasta.is_empty() || pasta.contains('\0') {
+        return None;
+    }
+    let workspace_canon = workspace.canonicalize().ok()?;
+    let itens_base = workspace.join("itens");
+    let meta_itens = std::fs::symlink_metadata(&itens_base).ok()?;
+    if eh_link_ou_reparse(&meta_itens) || !meta_itens.is_dir() {
+        return None;
+    }
+    let itens_canon = itens_base.canonicalize().ok()?;
+    if !itens_canon.starts_with(&workspace_canon) || itens_canon == workspace_canon {
+        return None;
+    }
+    let p = PathBuf::from(pasta);
+    let alvo = if p.is_absolute() { p } else { workspace.join(p) };
+    let meta = std::fs::symlink_metadata(&alvo).ok()?;
+    if eh_link_ou_reparse(&meta) || !meta.is_dir() {
+        return None;
+    }
+    let canon = alvo.canonicalize().ok()?;
+    if !canon.starts_with(&itens_canon) || canon == itens_canon {
+        return None;
+    }
+    let comps = validar_componentes_canonicos(&workspace_canon, &canon).ok()?;
+    if comps.len() < 2 {
+        return None;
+    }
+    let mut cursor = workspace.to_path_buf();
+    for c in &comps {
+        cursor.push(c);
+        let m = std::fs::symlink_metadata(&cursor).ok()?;
+        if eh_link_ou_reparse(&m) || !m.is_dir() {
+            return None;
+        }
+    }
+    Some(canon)
+}
+
+/// Caminho real no disco associado a uma aba de arquivo da foto da tela.
+pub(super) fn caminho_real_da_aba(a: &AbaMesaWire, workspace_caminho: &str) -> Option<PathBuf> {
+    if let Some(real) = a.arquivo_real.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let p = Path::new(real);
+        return Some(if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            Path::new(workspace_caminho).join(p)
+        });
+    }
+    let exib = a.arquivo_caminho.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+    let p = Path::new(exib);
+    Some(if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        Path::new(workspace_caminho).join(p)
+    })
+}
+
+/// `true` quando o caminho da aba aponta para um arquivo real legível, não-sensível, sem symlink/hardlink.
+pub(super) fn arquivo_de_aba_legivel(caminho: &Path) -> bool {
+    abrir_arquivo_autorizado(caminho).is_ok()
+}
+
+/// Nome/caminho de exibição seguro (relativo ao workspace se estiver dentro dele; senão apenas o nome do arquivo).
+pub(super) fn nome_exibicao_arquivo(caminho: &Path, workspace: &Path) -> String {
+    if let (Ok(ws_canon), Ok(c_canon)) = (workspace.canonicalize(), caminho.canonicalize())
+        && let Ok(rel) = c_canon.strip_prefix(&ws_canon)
+    {
+        let partes: Vec<String> = rel
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(s) => s.to_str().map(str::to_owned),
+                _ => None,
+            })
+            .collect();
+        if !partes.is_empty() {
+            return partes.join("/");
+        }
+    }
+    caminho
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("arquivo")
+        .to_string()
+}
+
+/// Resolve uma aba aberta (`tipo == Arquivo`) pelo `aba_id` exclusivamente pelo estado da tela do desktop
+/// registrado para este workspace. Nunca usa caminhos enviados pelo cliente.
+fn resolver_caminho_aba_bancada(
+    workspace_caminho: &str,
+    aba_id: &str,
+) -> Result<(PathBuf, String), ErroCompanion> {
+    let aba_id = aba_id.trim();
+    if aba_id.is_empty() {
+        return Err(ErroCompanion::novo("aba_invalida", "aba_id vazio"));
+    }
+    let fontes = [
+        crate::api::foto_viva_da_tela(workspace_caminho).map(|(_, m)| m),
+        crate::api::ultima_foto_da_tela(workspace_caminho).map(|(_, m)| m),
+    ];
+    for mesas in fontes.into_iter().flatten() {
+        for mesa in mesas {
+            for a in mesa.abas {
+                if a.tipo != crate::api::TipoAbaTela::Arquivo {
+                    continue;
+                }
+                let id_efetivo = a
+                    .aba_id
+                    .clone()
+                    .unwrap_or_else(|| format!("{}:{}", a.tipo.nome_fio(), a.ref_id));
+                if id_efetivo != aba_id {
+                    continue;
+                }
+                let Some(real) = caminho_real_da_aba(&a, workspace_caminho) else {
+                    return Err(ErroCompanion::novo(
+                        "nao_encontrado",
+                        "esta aba não aponta para um arquivo legível",
+                    ));
+                };
+                let exib = a
+                    .arquivo_caminho
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !Path::new(s).is_absolute())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| nome_exibicao_arquivo(&real, Path::new(workspace_caminho)));
+                return Ok((real, exib));
+            }
+        }
+    }
+    Err(ErroCompanion::novo(
+        "nao_encontrado",
+        "aba de arquivo não encontrada neste workspace",
+    ))
+}
+
+/// Resolve `caminho_relativo` / `caminho_citado` sob `<ws>/conversas/<uuid>` confinando estritamente
+/// em `anexos/` ou em `imagem-*` na raiz da pasta da conversa.
+fn resolver_partes_anexo_conversa(
+    workspace: &Path,
+    raiz_conv: &Path,
+    conversa_uuid: &str,
+    caminho_relativo: &str,
+    caminho_citado: Option<&str>,
+) -> Result<Vec<String>, ErroCompanion> {
+    let bruto = if !caminho_relativo.trim().is_empty() {
+        caminho_relativo.trim()
+    } else if let Some(c) = caminho_citado.map(str::trim).filter(|s| !s.is_empty()) {
+        c
+    } else {
+        return Err(ErroCompanion::novo("caminho_invalido", "informe o caminho do anexo"));
+    };
+    let limpo = limpar_caminho_citado(bruto)
+        .ok_or_else(|| ErroCompanion::novo("caminho_invalido", "caminho de anexo inválido"))?;
+    let p_limpo = Path::new(&limpo);
+    if contem_parent_dir(p_limpo) {
+        return Err(ErroCompanion::novo("caminho_invalido", "path traversal proibido"));
+    }
+    let rel_str = if p_limpo.is_absolute() {
+        let ws_conv = workspace.join("conversas").join(conversa_uuid.trim());
+        let rel = p_limpo
+            .strip_prefix(raiz_conv)
+            .or_else(|_| p_limpo.strip_prefix(&ws_conv))
+            .map_err(|_| {
+                ErroCompanion::novo(
+                    "caminho_proibido",
+                    "anexo fora da pasta de anexos desta conversa",
+                )
+            })?;
+        rel.components()
+            .map(|c| match c {
+                std::path::Component::Normal(s) => s
+                    .to_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| ErroCompanion::novo("caminho_invalido", "caminho não-UTF-8")),
+                _ => Err(ErroCompanion::novo("caminho_invalido", "componente de caminho inválido")),
+            })
+            .collect::<Result<Vec<_>, _>>()?
+            .join("/")
+    } else {
+        let norm = limpo.replace('\\', "/");
+        let pref = format!("conversas/{}/", conversa_uuid.trim());
+        norm.strip_prefix(&pref).unwrap_or(&norm).to_string()
+    };
+    let partes = normalizar_caminho_pasta_trabalho(&rel_str)?;
+    if partes.is_empty() {
+        return Err(ErroCompanion::novo("nao_eh_arquivo", "o caminho não é um arquivo"));
+    }
+    if partes[0] == "anexos" {
+        if partes.len() < 2 {
+            return Err(ErroCompanion::novo("nao_eh_arquivo", "o caminho não é um arquivo"));
+        }
+        Ok(partes)
+    } else if partes.len() == 1 && partes[0].starts_with("imagem-") {
+        Ok(partes)
+    } else {
+        let mut sob_anexos = Vec::with_capacity(partes.len() + 1);
+        sob_anexos.push("anexos".to_string());
+        sob_anexos.extend(partes);
+        Ok(sob_anexos)
+    }
+}
+
+/// Núcleo de `conversa_arquivo_abrir_req` (todas as 5 origens + teto inline dinâmico + transferência P0).
+/// Retornando `(resposta, transferencia_id)` para que `abrir_arquivo_sync` possa revogar o `tid` se a política mudar
+/// durante a leitura do arquivo.
+#[allow(clippy::too_many_arguments)]
+fn executar_abrir_arquivo_companion(
+    companion: &EstadoCompanion,
+    par_pub: [u8; 32],
+    request_uuid: &str,
+    workspace_id: &str,
+    workspace_caminho: &str,
+    conn: Option<&Connection>,
+    linha: Option<&crate::conversa::banco::Linha>,
+    caminho_relativo: &str,
+    entrada_id: Option<&str>,
+    incluir_diff: bool,
+    origem: Option<&str>,
+    caminho_citado: Option<&str>,
+    aba_id: Option<&str>,
+    documento_codigo: Option<&str>,
+    inline_ate_bytes: Option<u64>,
+) -> Result<(MensagemRpc, String), ErroCompanion> {
+    let limite_inline = inline_ate_bytes
+        .map(|solicitado| solicitado.min(LIMITE_INLINE_MAX_BYTES))
+        .unwrap_or(LIMITE_INLINE_BYTES);
+    let ws_path = Path::new(workspace_caminho);
+    let origem_efetiva = origem.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("pasta_trabalho");
+
+    let (mut file, meta, abs, sessao, destino, rel_exib, raiz_diff, conv_id_opt) = match origem_efetiva {
+        "pasta_trabalho" => {
+            let conn = conn.ok_or_else(|| ErroCompanion::novo("erro_interno", "banco indisponível"))?;
+            let linha = linha.ok_or_else(|| ErroCompanion::novo("conversa_nao_encontrada", "conversa ausente"))?;
+            let sessao = SessaoPastaTrabalho {
+                device_pub: par_pub,
+                workspace_id: workspace_id.to_string(),
+                conversa_uuid: linha.uuid.clone(),
+                geracao: linha.mandatario_geracao,
+            };
+            if let Some(eid) = entrada_id {
+                let raiz = resolver_pasta_trabalho(ws_path, conn, linha.item_id, &linha.uuid)?;
+                let (partes, _) = companion.resolver_entrada(eid, &sessao)?;
+                if partes.is_empty() {
+                    return Err(ErroCompanion::novo("nao_eh_arquivo", "o caminho não é um arquivo"));
+                }
+                let (f, m, a) = abrir_arquivo_confinado(&raiz, &partes)?;
+                let rel = partes.join("/");
+                (
+                    f,
+                    m,
+                    a,
+                    sessao,
+                    DestinoTransferencia::PastaTrabalho { partes },
+                    rel,
+                    Some(raiz),
+                    Some(linha.id),
+                )
+            } else {
+                let partes = normalizar_caminho_pasta_trabalho(caminho_relativo)?;
+                if partes.is_empty() {
+                    return Err(ErroCompanion::novo("nao_eh_arquivo", "o caminho não é um arquivo"));
+                }
+                match resolver_pasta_trabalho(ws_path, conn, linha.item_id, &linha.uuid) {
+                    Ok(raiz) => match abrir_arquivo_confinado(&raiz, &partes) {
+                        Ok((f, m, a)) => {
+                            let rel = partes.join("/");
+                            (
+                                f,
+                                m,
+                                a,
+                                sessao,
+                                DestinoTransferencia::PastaTrabalho { partes },
+                                rel,
+                                Some(raiz),
+                                Some(linha.id),
+                            )
+                        }
+                        Err(e) if e.codigo == "nao_encontrado" => {
+                            if let Some(cwd_raiz) = resolver_pasta_cwd_conversa(ws_path, linha.cwd.as_deref())
+                                && cwd_raiz != raiz
+                            {
+                                let (f, m, a) = abrir_arquivo_confinado(&cwd_raiz, &partes)?;
+                                let rel = partes.join("/");
+                                (
+                                    f,
+                                    m,
+                                    a,
+                                    sessao,
+                                    DestinoTransferencia::PastaCwd { partes },
+                                    rel,
+                                    Some(cwd_raiz),
+                                    Some(linha.id),
+                                )
+                            } else {
+                                return Err(e);
+                            }
+                        }
+                        Err(e) => return Err(e),
+                    },
+                    Err(e_ws) => {
+                        let item_tem_pasta = linha
+                            .item_id
+                            .and_then(|iid| crate::db::ler_item(conn, iid).ok())
+                            .and_then(|it| it.pasta)
+                            .is_some_and(|p| !p.trim().is_empty());
+                        if !item_tem_pasta
+                            && let Some(cwd_raiz) = resolver_pasta_cwd_conversa(ws_path, linha.cwd.as_deref())
+                        {
+                            let (f, m, a) = abrir_arquivo_confinado(&cwd_raiz, &partes)?;
+                            let rel = partes.join("/");
+                            (
+                                f,
+                                m,
+                                a,
+                                sessao,
+                                DestinoTransferencia::PastaCwd { partes },
+                                rel,
+                                Some(cwd_raiz),
+                                Some(linha.id),
+                            )
+                        } else {
+                            return Err(e_ws);
+                        }
+                    }
+                }
+            }
+        }
+        "anexos_conversa" => {
+            let linha = linha.ok_or_else(|| ErroCompanion::novo("conversa_nao_encontrada", "conversa ausente"))?;
+            let raiz_conv = resolver_pasta_conversa_estrita(ws_path, &linha.uuid)?;
+            let partes = resolver_partes_anexo_conversa(
+                ws_path,
+                &raiz_conv,
+                &linha.uuid,
+                caminho_relativo,
+                caminho_citado,
+            )?;
+            let (f, m, a) = abrir_arquivo_confinado(&raiz_conv, &partes)?;
+            let sessao = SessaoPastaTrabalho {
+                device_pub: par_pub,
+                workspace_id: workspace_id.to_string(),
+                conversa_uuid: linha.uuid.clone(),
+                geracao: linha.mandatario_geracao,
+            };
+            let rel = partes.join("/");
+            (
+                f,
+                m,
+                a,
+                sessao,
+                DestinoTransferencia::AnexosConversa { partes },
+                rel,
+                None,
+                Some(linha.id),
+            )
+        }
+        "citado_na_conversa" => {
+            let conn = conn.ok_or_else(|| ErroCompanion::novo("erro_interno", "banco indisponível"))?;
+            let linha = linha.ok_or_else(|| ErroCompanion::novo("conversa_nao_encontrada", "conversa ausente"))?;
+            let bruto = caminho_citado
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| caminho_relativo.trim());
+            let limpo = limpar_caminho_citado(bruto)
+                .ok_or_else(|| ErroCompanion::novo("caminho_invalido", "caminho citado inválido"))?;
+            let p_limpo = Path::new(&limpo);
+            if eh_arquivo_sensivel_companion(p_limpo) {
+                return Err(ErroCompanion::novo(
+                    "caminho_proibido",
+                    "este caminho não é exposto ao companion",
+                ));
+            }
+            if contem_parent_dir(p_limpo) {
+                return Err(ErroCompanion::novo("caminho_invalido", "path traversal proibido"));
+            }
+
+            let item_tem_pasta = linha
+                .item_id
+                .and_then(|iid| crate::db::ler_item(conn, iid).ok())
+                .and_then(|it| it.pasta)
+                .is_some_and(|p| !p.trim().is_empty());
+
+            let mut pastas_trabalho: Vec<PathBuf> = Vec::new();
+            let mut add_pasta = |p: PathBuf| {
+                if !pastas_trabalho.contains(&p) {
+                    pastas_trabalho.push(p);
+                }
+            };
+            if let Ok(r) = resolver_pasta_trabalho(ws_path, conn, linha.item_id, &linha.uuid) {
+                add_pasta(r);
+            }
+            if let Some(c) = resolver_pasta_cwd_conversa(ws_path, linha.cwd.as_deref()) {
+                add_pasta(c);
+            }
+            // Quando a conversa pertence a um documento com `item.pasta`, restringe `rc` apenas a `anexos/**` e `imagem-*`
+            // (não expõe `ferramentas/*` sem citação explícita).
+            let rc_estrito = resolver_pasta_conversa_estrita(ws_path, &linha.uuid).ok();
+            if !item_tem_pasta
+                && let Some(rc) = rc_estrito.clone()
+            {
+                add_pasta(rc);
+            }
+
+            let sessao = SessaoPastaTrabalho {
+                device_pub: par_pub,
+                workspace_id: workspace_id.to_string(),
+                conversa_uuid: linha.uuid.clone(),
+                geracao: linha.mandatario_geracao,
+            };
+
+            if let Some(resto_bancada) = extrair_caminho_arroba_bancada(&limpo) {
+                let partes = normalizar_caminho_pasta_trabalho(&resto_bancada)?;
+                if partes.is_empty() {
+                    return Err(ErroCompanion::novo("nao_eh_arquivo", "o caminho não é um arquivo"));
+                }
+                let alvo_norm = format!("@bancada/{}", partes.join("/"));
+                let citado = caminho_citado_na_conversa(conn, workspace_caminho, linha.id, &alvo_norm);
+                if !citado {
+                    return Err(ErroCompanion::novo(
+                        "nao_autorizado",
+                        "arquivo não citado nesta conversa",
+                    ));
+                }
+                let (f, m, a) = abrir_arquivo_confinado(ws_path, &partes)?;
+                let alvo_canon = a
+                    .canonicalize()
+                    .map_err(|_| ErroCompanion::novo("nao_encontrado", "arquivo não encontrado"))?;
+                let exib = partes.join("/");
+                (
+                    f,
+                    m,
+                    alvo_canon.clone(),
+                    sessao,
+                    DestinoTransferencia::Citado { caminho_canon: alvo_canon },
+                    exib,
+                    None,
+                    Some(linha.id),
+                )
+            } else if p_limpo.is_absolute() {
+                // 1) Verifica se o caminho absoluto cai sintaticamente sob alguma raiz autorizada (`pastas_trabalho`
+                //    ou `rc` restrito a `anexos/**` / `imagem-*`), sem abrir FD fora dessas raízes.
+                let mut resolvido_interno: Option<(std::fs::File, std::fs::Metadata, PathBuf, Option<PathBuf>, String)> =
+                    None;
+                for raiz in &pastas_trabalho {
+                    if let Some(partes_raw) = partes_lexicais_sob_raiz(p_limpo, raiz, ws_path) {
+                        let rel_norm = partes_raw.join("/");
+                        let partes = normalizar_caminho_pasta_trabalho(&rel_norm)?;
+                        let (f, m, a) = abrir_arquivo_confinado(raiz, &partes)?;
+                        let canon = a
+                            .canonicalize()
+                            .map_err(|_| ErroCompanion::novo("nao_encontrado", "arquivo não encontrado"))?;
+                        resolvido_interno = Some((f, m, canon, Some(raiz.clone()), partes.join("/")));
+                        break;
+                    }
+                }
+                if resolvido_interno.is_none()
+                    && item_tem_pasta
+                    && let Some(rc) = rc_estrito.as_ref()
+                    && let Some(partes_raw) = partes_lexicais_sob_raiz(p_limpo, rc, ws_path)
+                    && partes_permitidas_em_rc_restrito(&partes_raw)
+                {
+                    let rel_norm = partes_raw.join("/");
+                    let partes = normalizar_caminho_pasta_trabalho(&rel_norm)?;
+                    let (f, m, a) = abrir_arquivo_confinado(rc, &partes)?;
+                    let canon = a
+                        .canonicalize()
+                        .map_err(|_| ErroCompanion::novo("nao_encontrado", "arquivo não encontrado"))?;
+                    resolvido_interno = Some((f, m, canon, None, partes.join("/")));
+                }
+
+                if let Some((f, m, alvo_canon, raiz_para_diff, exib)) = resolvido_interno {
+                    (
+                        f,
+                        m,
+                        alvo_canon.clone(),
+                        sessao,
+                        DestinoTransferencia::Citado { caminho_canon: alvo_canon },
+                        exib,
+                        raiz_para_diff,
+                        Some(linha.id),
+                    )
+                } else {
+                    // 2) Fora de `pastas_trabalho`: valida pertença à allowlist de citados ANTES de abrir FD no SO
+                    //    (elimina oráculo de filesystem — devolve `nao_autorizado` uniforme para não citados).
+                    let alvo_norm = normalizar_caminho_citado_para_match(&limpo);
+                    if !caminho_citado_na_conversa(conn, workspace_caminho, linha.id, &alvo_norm) {
+                        return Err(ErroCompanion::novo(
+                            "nao_autorizado",
+                            "arquivo não citado nesta conversa",
+                        ));
+                    }
+                    let (f, m, alvo_canon) = abrir_arquivo_autorizado(p_limpo)?;
+                    let exib = nome_exibicao_arquivo(&alvo_canon, ws_path);
+                    (
+                        f,
+                        m,
+                        alvo_canon.clone(),
+                        sessao,
+                        DestinoTransferencia::Citado { caminho_canon: alvo_canon },
+                        exib,
+                        None,
+                        Some(linha.id),
+                    )
+                }
+            } else {
+                let rel_slash = limpo.replace('\\', "/");
+                let rel_limpo = remover_prefixo_ponto_barra(&rel_slash);
+                let partes = normalizar_caminho_pasta_trabalho(rel_limpo)?;
+                if partes.is_empty() {
+                    return Err(ErroCompanion::novo("nao_eh_arquivo", "o caminho não é um arquivo"));
+                }
+                let mut achado = None;
+                for raiz in &pastas_trabalho {
+                    match abrir_arquivo_confinado(raiz, &partes) {
+                        Ok((f, m, a)) => {
+                            achado = Some((f, m, a, Some(raiz.clone()), partes.join("/")));
+                            break;
+                        }
+                        Err(e) if e.codigo == "nao_encontrado" => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+                if achado.is_none()
+                    && let Some(rc) = rc_estrito.as_ref()
+                {
+                    if partes_permitidas_em_rc_restrito(&partes) {
+                        match abrir_arquivo_confinado(rc, &partes) {
+                            Ok((f, m, a)) => {
+                                achado = Some((f, m, a, None, partes.join("/")));
+                            }
+                            Err(e) if e.codigo == "nao_encontrado" => {}
+                            Err(e) => return Err(e),
+                        }
+                    } else if partes[0] != "anexos" {
+                        let mut sob_anexos = Vec::with_capacity(partes.len() + 1);
+                        sob_anexos.push("anexos".to_string());
+                        sob_anexos.extend(partes.iter().cloned());
+                        if let Ok((f, m, a)) = abrir_arquivo_confinado(rc, &sob_anexos) {
+                            achado = Some((f, m, a, None, sob_anexos.join("/")));
+                        }
+                    }
+                }
+                let Some((f, m, a, raiz, exib)) = achado else {
+                    return Err(ErroCompanion::novo("nao_encontrado", "arquivo citado não encontrado"));
+                };
+                let alvo_canon = a
+                    .canonicalize()
+                    .map_err(|_| ErroCompanion::novo("nao_encontrado", "arquivo não encontrado"))?;
+                (
+                    f,
+                    m,
+                    alvo_canon.clone(),
+                    sessao,
+                    DestinoTransferencia::Citado { caminho_canon: alvo_canon },
+                    exib,
+                    raiz,
+                    Some(linha.id),
+                )
+            }
+        }
+        "citado_no_documento" => {
+            let conn = conn.ok_or_else(|| ErroCompanion::novo("erro_interno", "banco indisponível"))?;
+            let codigo_raw = documento_codigo
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ErroCompanion::novo(
+                        "documento_nao_encontrado",
+                        "informe documento_codigo para origem citado_no_documento",
+                    )
+                })?;
+            let item_id_chave = crate::terminal::item_da_mesa(codigo_raw);
+            let codigo_limpo = codigo_raw.strip_prefix('#').unwrap_or(codigo_raw);
+            let (doc_id, corpo, pasta_raw): (i64, String, Option<String>) = conn
+                .query_row(
+                    "SELECT id, corpo, pasta FROM itens
+                     WHERE apagado_em IS NULL AND (id = ?1 OR (?1 IS NULL AND codigo = ?2 COLLATE NOCASE))",
+                    rusqlite::params![item_id_chave, codigo_limpo],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .map_err(|e| ErroCompanion::novo("erro_interno", e.to_string()))?
+                .ok_or_else(|| ErroCompanion::novo("documento_nao_encontrado", "documento não encontrado"))?;
+
+            let bruto = caminho_citado
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| caminho_relativo.trim());
+            let limpo = limpar_caminho_citado(bruto)
+                .ok_or_else(|| ErroCompanion::novo("caminho_invalido", "caminho citado inválido"))?;
+            let p_limpo = Path::new(&limpo);
+            if eh_arquivo_sensivel_companion(p_limpo) {
+                return Err(ErroCompanion::novo(
+                    "caminho_proibido",
+                    "este caminho não é exposto ao companion",
+                ));
+            }
+            if contem_parent_dir(p_limpo) {
+                return Err(ErroCompanion::novo("caminho_invalido", "path traversal proibido"));
+            }
+
+            let pasta_doc = resolver_pasta_documento_confinada(ws_path, pasta_raw.as_deref());
+            let sessao = SessaoPastaTrabalho {
+                device_pub: par_pub,
+                workspace_id: workspace_id.to_string(),
+                conversa_uuid: String::new(),
+                geracao: 0,
+            };
+
+            if let Some(resto_bancada) = extrair_caminho_arroba_bancada(&limpo) {
+                let partes = normalizar_caminho_pasta_trabalho(&resto_bancada)?;
+                if partes.is_empty() {
+                    return Err(ErroCompanion::novo("nao_eh_arquivo", "o caminho não é um arquivo"));
+                }
+                let alvo_norm = format!("@bancada/{}", partes.join("/"));
+                if !caminho_citado_no_documento(conn, doc_id, &corpo, &alvo_norm) {
+                    return Err(ErroCompanion::novo(
+                        "nao_autorizado",
+                        "arquivo não citado neste documento",
+                    ));
+                }
+                let (f, m, a) = abrir_arquivo_confinado(ws_path, &partes)?;
+                let alvo_canon = a
+                    .canonicalize()
+                    .map_err(|_| ErroCompanion::novo("nao_encontrado", "arquivo não encontrado"))?;
+                (
+                    f,
+                    m,
+                    alvo_canon.clone(),
+                    sessao,
+                    DestinoTransferencia::CitadoDocumento {
+                        documento_id: doc_id,
+                        caminho_canon: alvo_canon,
+                    },
+                    partes.join("/"),
+                    None,
+                    None,
+                )
+            } else if p_limpo.is_absolute() {
+                if let Some(raiz) = pasta_doc.as_ref()
+                    && let Some(partes_raw) = partes_lexicais_sob_raiz(p_limpo, raiz, ws_path)
+                {
+                    let rel_norm = partes_raw.join("/");
+                    let partes = normalizar_caminho_pasta_trabalho(&rel_norm)?;
+                    let (f, m, a) = abrir_arquivo_confinado(raiz, &partes)?;
+                    let alvo_canon = a
+                        .canonicalize()
+                        .map_err(|_| ErroCompanion::novo("nao_encontrado", "arquivo não encontrado"))?;
+                    (
+                        f,
+                        m,
+                        alvo_canon.clone(),
+                        sessao,
+                        DestinoTransferencia::CitadoDocumento {
+                            documento_id: doc_id,
+                            caminho_canon: alvo_canon,
+                        },
+                        partes.join("/"),
+                        None,
+                        None,
+                    )
+                } else {
+                    // Fora de `itens.pasta`: valida citação em `itens.corpo`/`notas` ANTES de tocar no filesystem.
+                    let alvo_norm = normalizar_caminho_citado_para_match(&limpo);
+                    if !caminho_citado_no_documento(conn, doc_id, &corpo, &alvo_norm) {
+                        return Err(ErroCompanion::novo(
+                            "nao_autorizado",
+                            "arquivo não citado neste documento",
+                        ));
+                    }
+                    let (f, m, alvo_canon) = abrir_arquivo_autorizado(p_limpo)?;
+                    let exib = nome_exibicao_arquivo(&alvo_canon, ws_path);
+                    (
+                        f,
+                        m,
+                        alvo_canon.clone(),
+                        sessao,
+                        DestinoTransferencia::CitadoDocumento {
+                            documento_id: doc_id,
+                            caminho_canon: alvo_canon,
+                        },
+                        exib,
+                        None,
+                        None,
+                    )
+                }
+            } else {
+                let rel_slash = limpo.replace('\\', "/");
+                let rel_limpo = remover_prefixo_ponto_barra(&rel_slash);
+                let partes = normalizar_caminho_pasta_trabalho(rel_limpo)?;
+                if partes.is_empty() {
+                    return Err(ErroCompanion::novo("nao_eh_arquivo", "o caminho não é um arquivo"));
+                }
+                let Some(raiz) = pasta_doc.as_ref() else {
+                    return Err(ErroCompanion::novo(
+                        "nao_encontrado",
+                        "este documento não tem pasta de arquivos",
+                    ));
+                };
+                let (f, m, a) = abrir_arquivo_confinado(raiz, &partes)?;
+                let alvo_canon = a
+                    .canonicalize()
+                    .map_err(|_| ErroCompanion::novo("nao_encontrado", "arquivo não encontrado"))?;
+                (
+                    f,
+                    m,
+                    alvo_canon.clone(),
+                    sessao,
+                    DestinoTransferencia::CitadoDocumento {
+                        documento_id: doc_id,
+                        caminho_canon: alvo_canon,
+                    },
+                    partes.join("/"),
+                    None,
+                    None,
+                )
+            }
+        }
+        "aba_bancada" => {
+            let aba_id_str = aba_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| ErroCompanion::novo("aba_invalida", "informe aba_id para origem aba_bancada"))?;
+            let (caminho_real, exib) = resolver_caminho_aba_bancada(workspace_caminho, aba_id_str)?;
+            let (f, m, canon) = abrir_arquivo_autorizado(&caminho_real)?;
+            let sessao = SessaoPastaTrabalho {
+                device_pub: par_pub,
+                workspace_id: workspace_id.to_string(),
+                conversa_uuid: String::new(),
+                geracao: 0,
+            };
+            (
+                f,
+                m,
+                canon.clone(),
+                sessao,
+                DestinoTransferencia::AbaBancada {
+                    aba_id: aba_id_str.to_string(),
+                    caminho_canon: canon,
+                },
+                exib,
+                None,
+                None,
+            )
+        }
+        outra => {
+            return Err(ErroCompanion::novo(
+                "origem_invalida",
+                format!("origem de arquivo desconhecida: {outra}"),
+            ));
+        }
+    };
+
+    let tamanho = meta.len();
+    if tamanho > MAX_BYTES_ARQUIVO_COMPANION {
+        return Err(ErroCompanion::novo(
+            "arquivo_grande",
+            format!(
+                "arquivo acima do limite de {} MiB",
+                MAX_BYTES_ARQUIVO_COMPANION / (1024 * 1024)
+            ),
+        ));
+    }
+    let modificado = meta.modified().ok();
+    let (sha, inline_bytes) = ler_sha256_e_inline(&mut file, tamanho, modificado, limite_inline)?;
+    let (tid, expira_em, total) = companion.abrir_transferencia_destino(&sessao, destino, tamanho, &sha, modificado)?;
+    let mime = detectar_mime_arquivo(&abs);
+    let (conteudo, dados_b64) = match inline_bytes {
+        Some(bytes) => separar_conteudo_inline(bytes, &mime),
+        None => (None, None),
+    };
+    let diff = if incluir_diff
+        && let (Some(conv_id), Some(raiz)) = (conv_id_opt, raiz_diff.as_ref())
+    {
+        crate::conversa::com_eventos_se_viva(workspace_caminho, conv_id, |_, ev| {
+            diff_do_arquivo(ev, &rel_exib, raiz)
+        })
+        .unwrap_or_else(|| {
+            crate::conversa::resumo_para_rpc(workspace_caminho, conv_id)
+                .ok()
+                .and_then(|(_, ev)| diff_do_arquivo(&ev, &rel_exib, raiz))
+        })
+    } else {
+        None
+    };
+    let mut resp = MensagemRpc::ConversaArquivoAbrirResp {
+        request_uuid: request_uuid.to_string(),
+        ok: true,
+        caminho_relativo: rel_exib,
+        tamanho: formatar_tamanho(tamanho),
+        mime: Some(mime),
+        conteudo,
+        dados_b64,
+        diff,
+        erro: None,
+        codigo: None,
+        transferencia_id: Some(tid.clone()),
+        tamanho_bytes: Some(tamanho),
+        sha256: Some(sha),
+        tamanho_chunk: Some(TAMANHO_CHUNK_COMPANION),
+        total_chunks: Some(total),
+        expira_em: Some(expira_em),
+    };
+    // C1: garante que o quadro JSON serializado nunca exceda `TETO_QUADRO_STREAMING_COMPANION` (bem abaixo
+    // de `LIMITE_FRAME_PADRAO = 4 MiB`), mesmo para UTF-8 cheio de escapes JSON ou `diff` grande.
+    // Preservando `transferencia_id`, o Companion baixa automaticamente via P0.
+    if serde_json::to_vec(&resp).map_or(true, |b| b.len() > TETO_QUADRO_STREAMING_COMPANION) {
+        if let MensagemRpc::ConversaArquivoAbrirResp {
+            conteudo, dados_b64, ..
+        } = &mut resp
+        {
+            *conteudo = None;
+            *dados_b64 = None;
+        }
+        if serde_json::to_vec(&resp).map_or(true, |b| b.len() > TETO_QUADRO_STREAMING_COMPANION)
+            && let MensagemRpc::ConversaArquivoAbrirResp { diff, .. } = &mut resp
+        {
+            *diff = None;
+        }
+    }
+    Ok((resp, tid))
+}
+
 // ---------- Estado em memória: entradas opacas, transferências, sinais de atenção, chaves P-256 ----------
 
 /// Contexto da sessão a que um `entrada_id`/`transferencia_id` está preso.
@@ -1077,9 +2588,19 @@ struct EntradaOpaca {
 }
 
 #[derive(Clone, Debug)]
+enum DestinoTransferencia {
+    PastaTrabalho { partes: Vec<String> },
+    PastaCwd { partes: Vec<String> },
+    AnexosConversa { partes: Vec<String> },
+    Citado { caminho_canon: PathBuf },
+    CitadoDocumento { documento_id: i64, caminho_canon: PathBuf },
+    AbaBancada { aba_id: String, caminho_canon: PathBuf },
+}
+
+#[derive(Clone, Debug)]
 struct Transferencia {
     sessao: SessaoPastaTrabalho,
-    partes: Vec<String>,
+    destino: DestinoTransferencia,
     tamanho: u64,
     sha256: String,
     total_chunks: u64,
@@ -1372,12 +2893,30 @@ impl EstadoCompanion {
 
     // ----- transferências -----
 
-    /// Abre uma sessão de transferência de arquivo e devolve `(transferencia_id, expira_em)`.
+    /// Abre uma sessão de transferência de arquivo na pasta de trabalho e devolve `(transferencia_id, expira_em, total_chunks)`.
     #[allow(clippy::too_many_arguments)]
     pub fn abrir_transferencia(
         &self,
         sessao: &SessaoPastaTrabalho,
         partes: &[String],
+        tamanho: u64,
+        sha256: &str,
+        modificado: Option<SystemTime>,
+    ) -> Result<(String, i64, u64), ErroCompanion> {
+        self.abrir_transferencia_destino(
+            sessao,
+            DestinoTransferencia::PastaTrabalho { partes: partes.to_vec() },
+            tamanho,
+            sha256,
+            modificado,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn abrir_transferencia_destino(
+        &self,
+        sessao: &SessaoPastaTrabalho,
+        destino: DestinoTransferencia,
         tamanho: u64,
         sha256: &str,
         modificado: Option<SystemTime>,
@@ -1399,7 +2938,7 @@ impl EstadoCompanion {
             id.clone(),
             Transferencia {
                 sessao: sessao.clone(),
-                partes: partes.to_vec(),
+                destino,
                 tamanho,
                 sha256: sha256.to_string(),
                 total_chunks: total,
@@ -1463,6 +3002,27 @@ impl EstadoCompanion {
         geracao_atual: i64,
         raiz: &Path,
     ) -> Result<(Vec<u8>, u64), ErroCompanion> {
+        self.servir_chunk_com_abridor(id, device_pub, indice, Some(geracao_atual), |destino| match destino {
+            DestinoTransferencia::PastaTrabalho { partes }
+            | DestinoTransferencia::PastaCwd { partes }
+            | DestinoTransferencia::AnexosConversa { partes } => abrir_arquivo_confinado(raiz, partes),
+            DestinoTransferencia::Citado { caminho_canon }
+            | DestinoTransferencia::CitadoDocumento { caminho_canon, .. }
+            | DestinoTransferencia::AbaBancada { caminho_canon, .. } => abrir_arquivo_autorizado(caminho_canon),
+        })
+    }
+
+    fn servir_chunk_com_abridor<F>(
+        &self,
+        id: &str,
+        device_pub: &[u8; 32],
+        indice: u64,
+        geracao_atual: Option<i64>,
+        abrir: F,
+    ) -> Result<(Vec<u8>, u64), ErroCompanion>
+    where
+        F: FnOnce(&DestinoTransferencia) -> Result<(std::fs::File, std::fs::Metadata, PathBuf), ErroCompanion>,
+    {
         let t = {
             let g = self.transferencias.lock().unwrap_or_else(|e| e.into_inner());
             g.get(id).cloned()
@@ -1478,7 +3038,9 @@ impl EstadoCompanion {
             self.transferencias.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
             return Err(ErroCompanion::novo("transferencia_expirada", "transferência expirada"));
         }
-        if t.sessao.geracao != geracao_atual {
+        if let Some(g_atual) = geracao_atual
+            && t.sessao.geracao != g_atual
+        {
             self.transferencias.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
             return Err(ErroCompanion::novo(
                 "geracao_divergente",
@@ -1488,7 +3050,7 @@ impl EstadoCompanion {
         if indice >= t.total_chunks {
             return Err(ErroCompanion::novo("indice_invalido", "índice de chunk fora do arquivo"));
         }
-        let (mut f, meta, _abs) = abrir_arquivo_confinado(raiz, &t.partes)?;
+        let (mut f, meta, _abs) = abrir(&t.destino)?;
         if meta.len() != t.tamanho || meta.modified().ok() != t.modificado {
             self.transferencias.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
             return Err(ErroCompanion::novo(
@@ -1504,6 +3066,15 @@ impl EstadoCompanion {
             .and_then(|_| f.read_exact(&mut buf))
             .map_err(|_| ErroCompanion::novo("erro_interno", "falha ao ler o arquivo"))?;
         Ok((buf, t.total_chunks))
+    }
+
+    fn transferencia_do_par(&self, id: &str, device_pub: &[u8; 32]) -> Option<Transferencia> {
+        self.transferencias
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .filter(|t| &t.sessao.device_pub == device_pub)
+            .cloned()
     }
 
     /// SHA-256 total prometido na abertura (para o teste conferir o que o servidor anunciou).
@@ -3299,7 +4870,7 @@ impl RedeGerente {
             .flatten()
         {
             let nome = ent.file_name().to_string_lossy().into_owned();
-            if nome_excluido(&nome)
+            if eh_componente_sensivel_companion(&nome)
                 || parece_nome_curto_83(&nome)
                 || nome.ends_with('.')
                 || nome.ends_with(' ')
@@ -3371,34 +4942,50 @@ impl RedeGerente {
         entrada_id: Option<&str>,
         geracao_esperada: Option<i64>,
         incluir_diff: bool,
+        origem: Option<&str>,
+        caminho_citado: Option<&str>,
+        aba_id: Option<&str>,
+        documento_codigo: Option<&str>,
+        inline_ate_bytes: Option<u64>,
     ) -> Result<MensagemRpc, ErroCompanion> {
-        let (ctx, _conn, _linha, conv_id, raiz, sessao, partes, _) = self.preparar_pasta_trabalho(
+        let ctx = self.ctx_companion(par_pub, workspace_id)?;
+        let origem_norm = origem.map(str::trim).filter(|s| !s.is_empty());
+        let (conn_opt, linha_opt) = match origem_norm {
+            Some("aba_bancada") => (None, None),
+            Some("citado_no_documento") => {
+                let conn = Self::abrir_banco_leitura(&ctx)?;
+                (Some(conn), None)
+            }
+            _ => {
+                let conn = Self::abrir_banco_leitura(&ctx)?;
+                let (_, linha) = Self::conversa_sob_mandato(&conn, &ctx, conversa_uuid)?;
+                if let Some(g) = geracao_esperada
+                    && g != linha.mandatario_geracao
+                {
+                    return Err(ErroCompanion::novo(
+                        "geracao_divergente",
+                        format!("geração esperada {g} diverge da atual {}", linha.mandatario_geracao),
+                    ));
+                }
+                (Some(conn), Some(linha))
+            }
+        };
+        let (resp, tid) = executar_abrir_arquivo_companion(
+            &self.companion,
             par_pub,
+            request_uuid,
             workspace_id,
-            conversa_uuid,
-            geracao_esperada,
-            entrada_id,
+            &ctx.caminho,
+            conn_opt.as_ref(),
+            linha_opt.as_ref(),
             caminho_relativo,
-        )?;
-        if partes.is_empty() {
-            return Err(ErroCompanion::novo("nao_eh_arquivo", "o caminho não é um arquivo"));
-        }
-        let (mut file, meta, abs) = abrir_arquivo_confinado(&raiz, &partes)?;
-        let tamanho = meta.len();
-        if tamanho > MAX_BYTES_ARQUIVO_COMPANION {
-            return Err(ErroCompanion::novo(
-                "arquivo_grande",
-                format!("arquivo acima do limite de {} MiB", MAX_BYTES_ARQUIVO_COMPANION / (1024 * 1024)),
-            ));
-        }
-        let modificado = meta.modified().ok();
-        let (sha, inline_bytes) = ler_sha256_e_inline(&mut file, tamanho, modificado)?;
-        let (tid, expira_em, total) = self.companion.abrir_transferencia(
-            &sessao,
-            &partes,
-            tamanho,
-            &sha,
-            modificado,
+            entrada_id,
+            incluir_diff,
+            origem_norm,
+            caminho_citado,
+            aba_id,
+            documento_codigo,
+            inline_ate_bytes,
         )?;
         // A leitura do arquivo pode ter demorado enquanto o Workspace era revogado.
         if let Err(e) = self.ctx_companion(par_pub, workspace_id) {
@@ -3409,43 +4996,7 @@ impl RedeGerente {
                 .remove(&tid);
             return Err(e);
         }
-        let rel = partes.join("/");
-        let mime = mime_guess::from_path(&abs).first_or_octet_stream().essence_str().to_string();
-        let (mut conteudo, mut dados_b64) = (None, None);
-        if let Some(bytes) = inline_bytes {
-            match String::from_utf8(bytes) {
-                Ok(t) => conteudo = Some(t),
-                Err(e) => dados_b64 = Some(b64(e.as_bytes())),
-            }
-        }
-        let diff = if incluir_diff {
-            crate::conversa::com_eventos_se_viva(&ctx.caminho, conv_id, |_, ev| diff_do_arquivo(ev, &rel, &raiz))
-                .unwrap_or_else(|| {
-                    crate::conversa::resumo_para_rpc(&ctx.caminho, conv_id)
-                        .ok()
-                        .and_then(|(_, ev)| diff_do_arquivo(&ev, &rel, &raiz))
-                })
-        } else {
-            None
-        };
-        Ok(MensagemRpc::ConversaArquivoAbrirResp {
-            request_uuid: request_uuid.to_string(),
-            ok: true,
-            caminho_relativo: rel,
-            tamanho: formatar_tamanho(tamanho),
-            mime: Some(mime),
-            conteudo,
-            dados_b64,
-            diff,
-            erro: None,
-            codigo: None,
-            transferencia_id: Some(tid),
-            tamanho_bytes: Some(tamanho),
-            sha256: Some(sha),
-            tamanho_chunk: Some(TAMANHO_CHUNK_COMPANION),
-            total_chunks: Some(total),
-            expira_em: Some(expira_em),
-        })
+        Ok(resp)
     }
 
     fn chunk_sync(
@@ -3455,22 +5006,96 @@ impl RedeGerente {
         transferencia_id: &str,
         indice: u64,
     ) -> Result<MensagemRpc, ErroCompanion> {
-        let sessao = self
+        let t = self
             .companion
-            .sessao_da_transferencia(transferencia_id, &par_pub)
+            .transferencia_do_par(transferencia_id, &par_pub)
             .ok_or_else(|| ErroCompanion::novo("transferencia_invalida", "transferência desconhecida"))?;
         // política + kill-switch + bancada autorizada/visível a cada chunk
-        let ctx = self.ctx_companion(par_pub, &sessao.workspace_id)?;
-        let conn = Self::abrir_banco_leitura(&ctx)?;
-        let (_, linha) = Self::conversa_sob_mandato(&conn, &ctx, &sessao.conversa_uuid)?;
-        let raiz = resolver_pasta_trabalho(Path::new(&ctx.caminho), &conn, linha.item_id, &linha.uuid)?;
-        let (dados, total) = self.companion.servir_chunk(
-            transferencia_id,
-            &par_pub,
-            indice,
-            linha.mandatario_geracao,
-            &raiz,
-        )?;
+        let ctx = self.ctx_companion(par_pub, &t.sessao.workspace_id)?;
+        let ws_path = PathBuf::from(&ctx.caminho);
+        let (dados, total) = match &t.destino {
+            DestinoTransferencia::AbaBancada { aba_id, caminho_canon } => {
+                let (atual_real, _) = resolver_caminho_aba_bancada(&ctx.caminho, aba_id)?;
+                let atual_canon = atual_real
+                    .canonicalize()
+                    .map_err(|_| ErroCompanion::novo("nao_encontrado", "arquivo da aba indisponível"))?;
+                if &atual_canon != caminho_canon {
+                    self.companion
+                        .transferencias
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(transferencia_id);
+                    return Err(ErroCompanion::novo(
+                        "arquivo_alterado",
+                        "a aba mudou de arquivo: abra de novo",
+                    ));
+                }
+                self.companion.servir_chunk_com_abridor(
+                    transferencia_id,
+                    &par_pub,
+                    indice,
+                    None,
+                    |_| abrir_arquivo_autorizado(&atual_real),
+                )?
+            }
+            DestinoTransferencia::CitadoDocumento { documento_id, caminho_canon } => {
+                let conn = Self::abrir_banco_leitura(&ctx)?;
+                let existe: Option<i64> = conn
+                    .query_row(
+                        "SELECT id FROM itens WHERE id = ?1 AND apagado_em IS NULL",
+                        [documento_id],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| ErroCompanion::novo("erro_interno", e.to_string()))?;
+                if existe.is_none() {
+                    return Err(ErroCompanion::novo(
+                        "documento_nao_encontrado",
+                        "documento não encontrado",
+                    ));
+                }
+                self.companion.servir_chunk_com_abridor(
+                    transferencia_id,
+                    &par_pub,
+                    indice,
+                    None,
+                    |_| abrir_arquivo_autorizado(caminho_canon),
+                )?
+            }
+            _ => {
+                let conn = Self::abrir_banco_leitura(&ctx)?;
+                let (_, linha) = Self::conversa_sob_mandato(&conn, &ctx, &t.sessao.conversa_uuid)?;
+                self.companion.servir_chunk_com_abridor(
+                    transferencia_id,
+                    &par_pub,
+                    indice,
+                    Some(linha.mandatario_geracao),
+                    |destino| match destino {
+                        DestinoTransferencia::PastaTrabalho { partes } => {
+                            let raiz = resolver_pasta_trabalho(&ws_path, &conn, linha.item_id, &linha.uuid)?;
+                            abrir_arquivo_confinado(&raiz, partes)
+                        }
+                        DestinoTransferencia::PastaCwd { partes } => {
+                            let raiz = resolver_pasta_cwd_conversa(&ws_path, linha.cwd.as_deref())
+                                .ok_or_else(|| {
+                                    ErroCompanion::novo(
+                                        "workspace_indisponivel",
+                                        "esta conversa não tem pasta de trabalho",
+                                    )
+                                })?;
+                            abrir_arquivo_confinado(&raiz, partes)
+                        }
+                        DestinoTransferencia::AnexosConversa { partes } => {
+                            let raiz = resolver_pasta_conversa_estrita(&ws_path, &linha.uuid)?;
+                            abrir_arquivo_confinado(&raiz, partes)
+                        }
+                        DestinoTransferencia::Citado { caminho_canon } => abrir_arquivo_autorizado(caminho_canon),
+                        DestinoTransferencia::CitadoDocumento { .. }
+                        | DestinoTransferencia::AbaBancada { .. } => unreachable!(),
+                    },
+                )?
+            }
+        };
         Ok(MensagemRpc::ConversaArquivoChunkResp {
             request_uuid: request_uuid.to_string(),
             ok: true,
@@ -3849,6 +5474,11 @@ impl RedeGerente {
                 incluir_diff,
                 entrada_id,
                 geracao_esperada,
+                origem,
+                caminho_citado,
+                aba_id,
+                documento_codigo,
+                inline_ate_bytes,
             } => self
                 .abrir_arquivo_sync(
                     par_pub,
@@ -3859,6 +5489,11 @@ impl RedeGerente {
                     entrada_id.as_deref(),
                     geracao_esperada,
                     incluir_diff,
+                    origem.as_deref(),
+                    caminho_citado.as_deref(),
+                    aba_id.as_deref(),
+                    documento_codigo.as_deref(),
+                    inline_ate_bytes,
                 )
                 .unwrap_or_else(|e| MensagemRpc::ConversaArquivoAbrirResp {
                     request_uuid,
@@ -5194,11 +6829,11 @@ mod testes {
         // as capacidades novas estão anunciadas
         for c in [
             "escopos_detalhe", "mesas_v2", "documento_listar", "conversa_historico", "conversa_upload_anexo",
-            "companion_ditado_nativo",
+            "companion_ditado_nativo", "conversa_arquivo_midia",
         ] {
             assert!(CAPACIDADES_SERVIDOR.contains(&c), "{c}");
         }
-        assert_eq!(CAPACIDADES_SERVIDOR.len(), 13);
+        assert_eq!(CAPACIDADES_SERVIDOR.len(), 14);
     }
 
     #[test]
@@ -5355,5 +6990,870 @@ mod testes {
         assert_eq!(evs[2]["seq"], 502);
         assert_eq!(foto["primeiro_seq"], 500);
         assert_eq!(foto["tem_mais"], true);
+    }
+
+    // ---------- Testes v0.9.2-rc.9: conversa_arquivo_midia, origens e segurança anti-LFI ----------
+
+    fn criar_ambiente_arquivo_teste(prefixo: &str) -> (PathBuf, Connection, crate::conversa::banco::Linha, EstadoCompanion) {
+        let dir = std::env::temp_dir().join(format!("atelier-rc9-{prefixo}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = crate::db::abrir_em_memoria();
+        let cid = crate::conversa::banco::criar(&conn, None, "claude", None, "Conv Teste", &json!({})).unwrap();
+        let uuid = crate::conversa::banco::uuid_da_conversa(&conn, cid).unwrap();
+        std::fs::create_dir_all(dir.join("conversas").join(&uuid)).unwrap();
+        let linha = crate::conversa::banco::ler(&conn, cid).unwrap();
+        let est = EstadoCompanion::novo(&dir);
+        (dir, conn, linha, est)
+    }
+
+    #[test]
+    fn inline_ate_bytes_entrega_png_200kib_e_md_150kib_e_mantem_64kib_para_cliente_antigo() {
+        let (dir, conn, linha, est) = criar_ambiente_arquivo_teste("inline");
+        let pasta_conv = dir.join("conversas").join(&linha.uuid);
+        let ws_str = dir.to_string_lossy().into_owned();
+        let pk = [7u8; 32];
+
+        // PNG binário de 200 KiB
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        png.resize(200 * 1024, 0xAB);
+        std::fs::write(pasta_conv.join("diagrama.png"), &png).unwrap();
+
+        // Markdown UTF-8 de 150 KiB
+        let md = format!("# Título\n{}", "linha de texto markdown\n".repeat(6400));
+        assert!(md.len() >= 150 * 1024 && md.len() < 200 * 1024);
+        std::fs::write(pasta_conv.join("guia.md"), &md).unwrap();
+
+        // SVG UTF-8 de 100 KiB
+        let svg = format!("<svg>{}</svg>", "<!-- x -->".repeat(10_000));
+        std::fs::write(pasta_conv.join("icone.svg"), &svg).unwrap();
+
+        // 1) Cliente novo com inline_ate_bytes = 2 MiB: PNG de 200 KiB vai em dados_b64 (conteudo = None)
+        let (resp_png, _) = executar_abrir_arquivo_companion(
+            &est, pk, "r1", "ws1", &ws_str, Some(&conn), Some(&linha),
+            "diagrama.png", None, false, None, None, None, None, Some(2 * 1024 * 1024),
+        ).unwrap();
+        match resp_png {
+            MensagemRpc::ConversaArquivoAbrirResp { ok, mime, conteudo, dados_b64, tamanho_bytes, .. } => {
+                assert!(ok);
+                assert_eq!(mime.as_deref(), Some("image/png"));
+                assert!(conteudo.is_none(), "imagem binária nunca vai em conteudo");
+                let dec = BASE64_STD.decode(dados_b64.expect("dados_b64 esperado")).unwrap();
+                assert_eq!(dec, png);
+                assert_eq!(tamanho_bytes, Some(png.len() as u64));
+            }
+            o => panic!("{o:?}"),
+        }
+
+        // 2) Cliente novo com inline_ate_bytes = 2 MiB: .md de 150 KiB vai em conteudo (dados_b64 = None)
+        let (resp_md, _) = executar_abrir_arquivo_companion(
+            &est, pk, "r2", "ws1", &ws_str, Some(&conn), Some(&linha),
+            "guia.md", None, false, None, None, None, None, Some(2 * 1024 * 1024),
+        ).unwrap();
+        match resp_md {
+            MensagemRpc::ConversaArquivoAbrirResp { ok, mime, conteudo, dados_b64, .. } => {
+                assert!(ok);
+                assert_eq!(mime.as_deref(), Some("text/markdown"));
+                assert_eq!(conteudo.as_deref(), Some(md.as_str()));
+                assert!(dados_b64.is_none());
+            }
+            o => panic!("{o:?}"),
+        }
+
+        // 3) SVG UTF-8 vai em conteudo com image/svg+xml
+        let (resp_svg, _) = executar_abrir_arquivo_companion(
+            &est, pk, "r3", "ws1", &ws_str, Some(&conn), Some(&linha),
+            "icone.svg", None, false, None, None, None, None, Some(2 * 1024 * 1024),
+        ).unwrap();
+        match resp_svg {
+            MensagemRpc::ConversaArquivoAbrirResp { ok, mime, conteudo, dados_b64, .. } => {
+                assert!(ok);
+                assert_eq!(mime.as_deref(), Some("image/svg+xml"));
+                assert_eq!(conteudo.as_deref(), Some(svg.as_str()));
+                assert!(dados_b64.is_none());
+            }
+            o => panic!("{o:?}"),
+        }
+
+        // 4) Cliente antigo (inline_ate_bytes = None): respeita LIMITE_INLINE_BYTES (64 KiB)
+        let (resp_antigo_png, _) = executar_abrir_arquivo_companion(
+            &est, pk, "r4", "ws1", &ws_str, Some(&conn), Some(&linha),
+            "diagrama.png", None, false, None, None, None, None, None,
+        ).unwrap();
+        match resp_antigo_png {
+            MensagemRpc::ConversaArquivoAbrirResp { ok, conteudo, dados_b64, transferencia_id, .. } => {
+                assert!(ok);
+                assert!(conteudo.is_none() && dados_b64.is_none(), "cliente antigo limita em 64 KiB");
+                assert!(transferencia_id.is_some());
+            }
+            o => panic!("{o:?}"),
+        }
+        let (resp_antigo_md, _) = executar_abrir_arquivo_companion(
+            &est, pk, "r5", "ws1", &ws_str, Some(&conn), Some(&linha),
+            "guia.md", None, false, None, None, None, None, None,
+        ).unwrap();
+        match resp_antigo_md {
+            MensagemRpc::ConversaArquivoAbrirResp { ok, conteudo, dados_b64, transferencia_id, .. } => {
+                assert!(ok);
+                assert!(conteudo.is_none() && dados_b64.is_none(), "cliente antigo limita em 64 KiB");
+                assert!(transferencia_id.is_some());
+            }
+            o => panic!("{o:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn arquivo_2_5_mib_retorna_sem_inline_e_transferencia_p0_funcional() {
+        let (dir, conn, linha, est) = criar_ambiente_arquivo_teste("grande");
+        let pasta_conv = dir.join("conversas").join(&linha.uuid);
+        let ws_str = dir.to_string_lossy().into_owned();
+        let pk = [8u8; 32];
+
+        // 2,5 MiB (5 chunks de 512 KiB)
+        let tam = 2 * 1024 * 1024 + 512 * 1024;
+        let dados: Vec<u8> = (0..tam).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
+        std::fs::write(pasta_conv.join("foto_grande.png"), &dados).unwrap();
+
+        // Mesmo pedindo inline_ate_bytes = 5 MiB, o servidor capa em 2 MiB e devolve transferência P0
+        let (resp, tid) = executar_abrir_arquivo_companion(
+            &est, pk, "r1", "ws1", &ws_str, Some(&conn), Some(&linha),
+            "foto_grande.png", None, false, None, None, None, None, Some(5 * 1024 * 1024),
+        ).unwrap();
+        let (sha_esperado, total_chunks) = match resp {
+            MensagemRpc::ConversaArquivoAbrirResp {
+                ok, conteudo, dados_b64, transferencia_id, tamanho_bytes, sha256, total_chunks, tamanho_chunk, ..
+            } => {
+                assert!(ok);
+                assert!(conteudo.is_none() && dados_b64.is_none(), "2,5 MiB não pode vir inline");
+                assert_eq!(transferencia_id.as_deref(), Some(tid.as_str()));
+                assert_eq!(tamanho_bytes, Some(tam as u64));
+                assert_eq!(tamanho_chunk, Some(TAMANHO_CHUNK_COMPANION));
+                assert_eq!(total_chunks, Some(5));
+                (sha256.unwrap(), total_chunks.unwrap())
+            }
+            o => panic!("{o:?}"),
+        };
+
+        // Remonta todos os 5 chunks via transferência P0 e confere SHA-256
+        let raiz_canon = pasta_conv.canonicalize().unwrap();
+        let mut montado = Vec::new();
+        for idx in 0..total_chunks {
+            let (chunk, tot) = est
+                .servir_chunk(&tid, &pk, idx, linha.mandatario_geracao, &raiz_canon)
+                .unwrap();
+            assert_eq!(tot, total_chunks);
+            montado.extend_from_slice(&chunk);
+        }
+        assert_eq!(montado.len(), dados.len());
+        assert_eq!(sha256_chunk_hex(&montado), sha_esperado);
+        assert_eq!(montado, dados);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn origem_anexos_conversa_abre_mesmo_com_item_pasta_em_itens_doc() {
+        let (dir, conn, _, est) = criar_ambiente_arquivo_teste("anexos");
+        let ws_str = dir.to_string_lossy().into_owned();
+        let pk = [9u8; 32];
+
+        // Cria documento com pasta `<ws>/itens/doc-projeto` e vincula a conversa a esse documento
+        let pasta_item = dir.join("itens").join("doc-projeto");
+        std::fs::create_dir_all(&pasta_item).unwrap();
+        let tipo_id: i64 = conn.query_row("SELECT id FROM tipos LIMIT 1", [], |r| r.get(0)).unwrap();
+        let item_id = crate::db::criar_item(&conn, &json!({ "titulo": "Doc", "tipo_id": tipo_id })).unwrap();
+        conn.execute(
+            "UPDATE itens SET pasta = ?1 WHERE id = ?2",
+            rusqlite::params![pasta_item.to_string_lossy().as_ref(), item_id],
+        ).unwrap();
+        let cid = crate::conversa::banco::criar(&conn, Some(item_id), "claude", None, "Conv Doc", &json!({})).unwrap();
+        let uuid = crate::conversa::banco::uuid_da_conversa(&conn, cid).unwrap();
+        let linha = crate::conversa::banco::ler(&conn, cid).unwrap();
+
+        // Grava anexos em `<ws>/conversas/<uuid>/anexos/` e `imagem-*` na raiz da conversa
+        let pasta_anexos = dir.join("conversas").join(&uuid).join("anexos");
+        std::fs::create_dir_all(&pasta_anexos).unwrap();
+        let foto = b"\x89PNG\r\n\x1a\nANEXO_OK";
+        std::fs::write(pasta_anexos.join("captura.png"), foto).unwrap();
+        let img_agente = b"\x89PNG\r\n\x1a\nIMG_AGENTE";
+        std::fs::write(dir.join("conversas").join(&uuid).join("imagem-0123456789abcdef.png"), img_agente).unwrap();
+        // Arquivo fora de `anexos/` que NÃO é `imagem-*` (ex.: `ferramentas/saida.txt`)
+        let pasta_ferr = dir.join("conversas").join(&uuid).join("ferramentas");
+        std::fs::create_dir_all(&pasta_ferr).unwrap();
+        std::fs::write(pasta_ferr.join("saida.txt"), b"privado").unwrap();
+        // Arquivo sensível dentro de `anexos/`
+        std::fs::write(pasta_anexos.join(".env"), b"SECRET=1").unwrap();
+
+        // Pela origem padrão (`pasta_trabalho`), a raiz é `<ws>/itens/doc-projeto`, então `anexos/captura.png` falha
+        let err_padrao = executar_abrir_arquivo_companion(
+            &est, pk, "r0", "ws1", &ws_str, Some(&conn), Some(&linha),
+            "anexos/captura.png", None, false, None, None, None, None, Some(LIMITE_INLINE_MAX_BYTES),
+        ).unwrap_err();
+        assert_eq!(err_padrao.codigo, "nao_encontrado");
+
+        // Pela origem `anexos_conversa`, abre tanto por relativo (`anexos/captura.png` e `captura.png`) quanto por caminho absoluto
+        for cam in [
+            "anexos/captura.png".to_string(),
+            "captura.png".to_string(),
+            pasta_anexos.join("captura.png").to_string_lossy().into_owned(),
+        ] {
+            let (resp, _) = executar_abrir_arquivo_companion(
+                &est, pk, "r1", "ws1", &ws_str, Some(&conn), Some(&linha),
+                &cam, None, false, Some("anexos_conversa"), None, None, None, Some(LIMITE_INLINE_MAX_BYTES),
+            ).unwrap();
+            match resp {
+                MensagemRpc::ConversaArquivoAbrirResp { ok, mime, dados_b64, conteudo, .. } => {
+                    assert!(ok);
+                    assert_eq!(mime.as_deref(), Some("image/png"));
+                    assert!(conteudo.is_none());
+                    assert_eq!(BASE64_STD.decode(dados_b64.unwrap()).unwrap(), foto);
+                }
+                o => panic!("{o:?}"),
+            }
+        }
+
+        // Também aceita `imagem-*` criado por `guardar_imagem`
+        let (resp_img, _) = executar_abrir_arquivo_companion(
+            &est, pk, "r2", "ws1", &ws_str, Some(&conn), Some(&linha),
+            "imagem-0123456789abcdef.png", None, false, Some("anexos_conversa"), None, None, None, Some(LIMITE_INLINE_MAX_BYTES),
+        ).unwrap();
+        match resp_img {
+            MensagemRpc::ConversaArquivoAbrirResp { ok, dados_b64, .. } => {
+                assert!(ok);
+                assert_eq!(BASE64_STD.decode(dados_b64.unwrap()).unwrap(), img_agente);
+            }
+            o => panic!("{o:?}"),
+        }
+
+        // Recusa arquivo sensível e tentativa de escape
+        assert_eq!(
+            executar_abrir_arquivo_companion(
+                &est, pk, "r3", "ws1", &ws_str, Some(&conn), Some(&linha),
+                "anexos/.env", None, false, Some("anexos_conversa"), None, None, None, Some(LIMITE_INLINE_MAX_BYTES),
+            ).unwrap_err().codigo,
+            "caminho_proibido"
+        );
+        assert!(
+            executar_abrir_arquivo_companion(
+                &est, pk, "r4", "ws1", &ws_str, Some(&conn), Some(&linha),
+                "ferramentas/saida.txt", None, false, Some("anexos_conversa"), None, None, None, Some(LIMITE_INLINE_MAX_BYTES),
+            ).is_err()
+        );
+        assert!(
+            executar_abrir_arquivo_companion(
+                &est, pk, "r5", "ws1", &ws_str, Some(&conn), Some(&linha),
+                "../cofre.db", None, false, Some("anexos_conversa"), None, None, None, Some(LIMITE_INLINE_MAX_BYTES),
+            ).is_err()
+        );
+
+        // M2: com `item.pasta`, `citado_na_conversa` NÃO expõe `ferramentas/*` de `<ws>/conversas/<uuid>` sem citação explícita
+        let ferr_abs = pasta_ferr.join("saida.txt").to_string_lossy().into_owned();
+        assert_eq!(
+            executar_abrir_arquivo_companion(
+                &est, pk, "r6", "ws1", &ws_str, Some(&conn), Some(&linha),
+                "", None, false, Some("citado_na_conversa"), Some(&ferr_abs), None, None, Some(LIMITE_INLINE_MAX_BYTES),
+            ).unwrap_err().codigo,
+            "nao_autorizado"
+        );
+        assert_eq!(
+            executar_abrir_arquivo_companion(
+                &est, pk, "r7", "ws1", &ws_str, Some(&conn), Some(&linha),
+                "", None, false, Some("citado_na_conversa"), Some("ferramentas/saida.txt"), None, None, Some(LIMITE_INLINE_MAX_BYTES),
+            ).unwrap_err().codigo,
+            "nao_encontrado"
+        );
+        // Mas `anexos/captura.png` e `imagem-*` continuam abrindo por `citado_na_conversa`!
+        let (resp_anx_cit, _) = executar_abrir_arquivo_companion(
+            &est, pk, "r8", "ws1", &ws_str, Some(&conn), Some(&linha),
+            "", None, false, Some("citado_na_conversa"), Some("anexos/captura.png"), None, None, Some(LIMITE_INLINE_MAX_BYTES),
+        ).unwrap();
+        assert!(matches!(resp_anx_cit, MensagemRpc::ConversaArquivoAbrirResp { ok: true, .. }));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn origem_citado_na_conversa_abre_citados_e_recusa_nao_citados_sensiveis_e_symlinks() {
+        let (dir, conn, linha, est) = criar_ambiente_arquivo_teste("citado");
+        let ws_str = dir.to_string_lossy().into_owned();
+        let pk = [10u8; 32];
+
+        // Pasta externa (tipo /tmp/... ou artifact dir) fora do workspace
+        let dir_ext = std::env::temp_dir().join(format!("atelier-rc9-ext-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir_ext).unwrap();
+        let fig_citada = dir_ext.join("meu diagrama.png");
+        let md_citado = dir_ext.join("relatorio.md");
+        let nao_citado = dir_ext.join("outro_segredo.txt");
+        let env_citado = dir_ext.join(".env");
+        let key_citada = dir_ext.join("privada.key");
+        let cofre_falso = dir_ext.join("cofre.db");
+        let chat_db = dir_ext.join("chat.db");
+        let atelier_db = dir_ext.join("atelier.db");
+        let p256_json = dir_ext.join("companion_p256.json");
+        let ecdsa_key = dir_ext.join("id_ecdsa");
+        let pensamento_arq = dir_ext.join("so_no_pensamento.txt");
+        std::fs::write(&fig_citada, b"\x89PNG\r\n\x1a\nFIGURA_EXT").unwrap();
+        std::fs::write(&md_citado, "# Relatório Externo\nConteúdo ok").unwrap();
+        std::fs::write(&nao_citado, "NAO PODE VAZAR").unwrap();
+        std::fs::write(&env_citado, "API_KEY=segredo").unwrap();
+        std::fs::write(&key_citada, "PRIVATE KEY").unwrap();
+        std::fs::write(&cofre_falso, "COFRE").unwrap();
+        std::fs::write(&chat_db, "SQLITE_CHAT").unwrap();
+        std::fs::write(&atelier_db, "SQLITE_ATELIER").unwrap();
+        std::fs::write(&p256_json, "{}").unwrap();
+        std::fs::write(&ecdsa_key, "ECDSA").unwrap();
+        std::fs::write(&pensamento_arq, "INTERNO").unwrap();
+
+        // Grava eventos citando fig_citada (via file:// com %20 e âncora #L10), md_citado (via markdown),
+        // e até tentando citar .env / privada.key / cofre.db / chat.db / atelier.db (que NUNCA podem abrir mesmo se citados!)
+        let url_fig = format!(
+            "file://{}#L10-L20",
+            fig_citada.to_string_lossy().replace(' ', "%20")
+        );
+        crate::conversa::banco::gravar_evento(
+            &conn,
+            linha.id,
+            0,
+            &json!({
+                "tipo": "texto",
+                "texto": format!(
+                    "Veja o [diagrama]({url_fig}) e o ![rel]({}) e {} e {} e {}",
+                    md_citado.to_string_lossy(),
+                    env_citado.to_string_lossy(),
+                    chat_db.to_string_lossy(),
+                    atelier_db.to_string_lossy(),
+                ),
+            }),
+        ).unwrap();
+        crate::conversa::banco::gravar_evento(
+            &conn,
+            linha.id,
+            1,
+            &json!({
+                "tipo": "ferramenta",
+                "entrada": { "path": key_citada.to_string_lossy() },
+                "saida": format!("citou {} {} {}", cofre_falso.to_string_lossy(), p256_json.to_string_lossy(), ecdsa_key.to_string_lossy()),
+            }),
+        ).unwrap();
+        // M3: evento `pensamento` é ignorado na allowlist de citados
+        crate::conversa::banco::gravar_evento(
+            &conn,
+            linha.id,
+            2,
+            &json!({
+                "tipo": "pensamento",
+                "texto": format!("talvez ler [arq](file://{})", pensamento_arq.to_string_lossy()),
+            }),
+        ).unwrap();
+
+        // 1) Abre a figura citada via URL file:// com %20 e #L10-L20
+        let (resp_fig, _) = executar_abrir_arquivo_companion(
+            &est, pk, "c1", "ws1", &ws_str, Some(&conn), Some(&linha),
+            "", None, false, Some("citado_na_conversa"), Some(&url_fig), None, None, Some(LIMITE_INLINE_MAX_BYTES),
+        ).unwrap();
+        match resp_fig {
+            MensagemRpc::ConversaArquivoAbrirResp { ok, mime, dados_b64, conteudo, .. } => {
+                assert!(ok);
+                assert_eq!(mime.as_deref(), Some("image/png"));
+                assert!(conteudo.is_none());
+                assert_eq!(BASE64_STD.decode(dados_b64.unwrap()).unwrap(), b"\x89PNG\r\n\x1a\nFIGURA_EXT");
+            }
+            o => panic!("{o:?}"),
+        }
+
+        // 2) Abre o .md citado
+        let (resp_md, _) = executar_abrir_arquivo_companion(
+            &est, pk, "c2", "ws1", &ws_str, Some(&conn), Some(&linha),
+            "", None, false, Some("citado_na_conversa"), Some(&md_citado.to_string_lossy()), None, None, Some(LIMITE_INLINE_MAX_BYTES),
+        ).unwrap();
+        match resp_md {
+            MensagemRpc::ConversaArquivoAbrirResp { ok, mime, conteudo, .. } => {
+                assert!(ok);
+                assert_eq!(mime.as_deref(), Some("text/markdown"));
+                assert_eq!(conteudo.as_deref(), Some("# Relatório Externo\nConteúdo ok"));
+            }
+            o => panic!("{o:?}"),
+        }
+
+        // 3) RECUSA arquivo existente E inexistente não citados com `nao_autorizado` uniforme (sem oráculo de filesystem - M2)
+        let err_nao_citado = executar_abrir_arquivo_companion(
+            &est, pk, "c3", "ws1", &ws_str, Some(&conn), Some(&linha),
+            "", None, false, Some("citado_na_conversa"), Some(&nao_citado.to_string_lossy()), None, None, Some(LIMITE_INLINE_MAX_BYTES),
+        ).unwrap_err();
+        assert_eq!(err_nao_citado.codigo, "nao_autorizado");
+
+        let inexistente_ext = dir_ext.join("absolutamente_nao_existe_999.txt");
+        let err_inex_ext = executar_abrir_arquivo_companion(
+            &est, pk, "c3b", "ws1", &ws_str, Some(&conn), Some(&linha),
+            "", None, false, Some("citado_na_conversa"), Some(&inexistente_ext.to_string_lossy()), None, None, Some(LIMITE_INLINE_MAX_BYTES),
+        ).unwrap_err();
+        assert_eq!(err_inex_ext.codigo, "nao_autorizado", "deve devolver nao_autorizado uniforme sem oráculo de existência");
+
+        // M3: citado apenas em `pensamento` NÃO autoriza
+        let err_pensamento = executar_abrir_arquivo_companion(
+            &est, pk, "c3c", "ws1", &ws_str, Some(&conn), Some(&linha),
+            "", None, false, Some("citado_na_conversa"), Some(&pensamento_arq.to_string_lossy()), None, None, Some(LIMITE_INLINE_MAX_BYTES),
+        ).unwrap_err();
+        assert_eq!(err_pensamento.codigo, "nao_autorizado");
+
+        // 4) RECUSA sensíveis mesmo quando citados ou pedidos diretamente (M1)
+        for sensivel in [
+            "/etc/passwd".to_string(),
+            "/home/user/.ssh/id_ed25519".to_string(),
+            "/home/user/.ssh/id_ecdsa".to_string(),
+            env_citado.to_string_lossy().into_owned(),
+            key_citada.to_string_lossy().into_owned(),
+            cofre_falso.to_string_lossy().into_owned(),
+            chat_db.to_string_lossy().into_owned(),
+            atelier_db.to_string_lossy().into_owned(),
+            p256_json.to_string_lossy().into_owned(),
+            ecdsa_key.to_string_lossy().into_owned(),
+            dir_ext.join("catalogo_dono.db").to_string_lossy().into_owned(),
+            dir_ext.join("ATELIER.DB-WAL").to_string_lossy().into_owned(),
+            dir_ext.join("CHAT.DB-SHM").to_string_lossy().into_owned(),
+        ] {
+            let err = executar_abrir_arquivo_companion(
+                &est, pk, "c4", "ws1", &ws_str, Some(&conn), Some(&linha),
+                "", None, false, Some("citado_na_conversa"), Some(&sensivel), None, None, Some(LIMITE_INLINE_MAX_BYTES),
+            ).unwrap_err();
+            assert_eq!(err.codigo, "caminho_proibido", "deveria recusar sensível: {sensivel}");
+        }
+
+        // 5) RECUSA symlinks (mesmo que o symlink esteja citado no evento ou dentro da pasta de trabalho!)
+        #[cfg(unix)]
+        {
+            let link_arq = dir.join("conversas").join(&linha.uuid).join("link_fora.txt");
+            std::os::unix::fs::symlink(&nao_citado, &link_arq).unwrap();
+            crate::conversa::banco::gravar_evento(
+                &conn,
+                linha.id,
+                3,
+                &json!({ "tipo": "texto", "texto": format!("[link](file://{})", link_arq.to_string_lossy()) }),
+            ).unwrap();
+            let err_link = executar_abrir_arquivo_companion(
+                &est, pk, "c5", "ws1", &ws_str, Some(&conn), Some(&linha),
+                "", None, false, Some("citado_na_conversa"), Some(&link_arq.to_string_lossy()), None, None, Some(LIMITE_INLINE_MAX_BYTES),
+            ).unwrap_err();
+            assert_eq!(err_link.codigo, "caminho_proibido");
+
+            // Symlink de diretório apontando para fora:
+            // - se NÃO citado: devolve `nao_autorizado` uniforme (sem oráculo de symlink)
+            let link_dir = dir_ext.join("dir_link");
+            std::os::unix::fs::symlink(&dir_ext, &link_dir).unwrap();
+            let via_dir_link = link_dir.join("outro_segredo.txt");
+            let err_dir_link_nao_citado = executar_abrir_arquivo_companion(
+                &est, pk, "c6a", "ws1", &ws_str, Some(&conn), Some(&linha),
+                "", None, false, Some("citado_na_conversa"), Some(&via_dir_link.to_string_lossy()), None, None, Some(LIMITE_INLINE_MAX_BYTES),
+            ).unwrap_err();
+            assert_eq!(err_dir_link_nao_citado.codigo, "nao_autorizado");
+
+            // - mesmo se CITADO, `abrir_arquivo_autorizado` bloqueia o symlink de diretório pai com `caminho_proibido`
+            crate::conversa::banco::gravar_evento(
+                &conn,
+                linha.id,
+                4,
+                &json!({ "tipo": "texto", "texto": format!("[via](file://{})", via_dir_link.to_string_lossy()) }),
+            ).unwrap();
+            let err_dir_link = executar_abrir_arquivo_companion(
+                &est, pk, "c6b", "ws1", &ws_str, Some(&conn), Some(&linha),
+                "", None, false, Some("citado_na_conversa"), Some(&via_dir_link.to_string_lossy()), None, None, Some(LIMITE_INLINE_MAX_BYTES),
+            ).unwrap_err();
+            assert_eq!(err_dir_link.codigo, "caminho_proibido");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir_ext);
+    }
+
+    #[test]
+    fn origem_aba_bancada_abre_arquivo_de_mesas_v2_e_recusa_inexistente_ou_sensivel() {
+        let (dir, conn, _linha, est) = criar_ambiente_arquivo_teste("aba");
+        let ws_str = dir.to_string_lossy().into_owned();
+        let pk = [11u8; 32];
+
+        let docs_dir = dir.join("docs");
+        std::fs::create_dir_all(&docs_dir).unwrap();
+        let arq_md = docs_dir.join("arquitetura.md");
+        let arq_env = docs_dir.join(".env");
+        std::fs::write(&arq_md, "# Arquitetura\nTudo ok").unwrap();
+        std::fs::write(&arq_env, "SECRET=nao_vazar").unwrap();
+
+        let mesa = crate::api::MesaAbertaTela {
+            chave: "geral".into(),
+            titulo: "Geral".into(),
+            doc_codigo: None,
+            ativa: true,
+            abas: vec![
+                crate::api::AbaAbertaTela {
+                    tipo: crate::api::TipoAbaTela::Arquivo,
+                    titulo: "arquitetura.md".into(),
+                    ref_id: "j_ok".into(),
+                    ativa: true,
+                    aba_id: None,
+                    doc_codigo: None,
+                    conversa_uuid: None,
+                    terminal_id: None,
+                    agente: None,
+                    em_andamento: false,
+                    pendencias: 0,
+                    arquivo_caminho: Some("docs/arquitetura.md".into()),
+                    arquivo_legivel: Some(true),
+                    arquivo_real: Some(arq_md.to_string_lossy().into_owned()),
+                },
+                crate::api::AbaAbertaTela {
+                    tipo: crate::api::TipoAbaTela::Arquivo,
+                    titulo: ".env".into(),
+                    ref_id: "j_env".into(),
+                    ativa: false,
+                    aba_id: None,
+                    doc_codigo: None,
+                    conversa_uuid: None,
+                    terminal_id: None,
+                    agente: None,
+                    em_andamento: false,
+                    pendencias: 0,
+                    arquivo_caminho: Some("docs/.env".into()),
+                    arquivo_legivel: Some(true),
+                    arquivo_real: Some(arq_env.to_string_lossy().into_owned()),
+                },
+                crate::api::AbaAbertaTela {
+                    tipo: crate::api::TipoAbaTela::Arquivo,
+                    titulo: "Pasta do projeto".into(),
+                    ref_id: "j_pasta".into(),
+                    ativa: false,
+                    aba_id: None,
+                    doc_codigo: None,
+                    conversa_uuid: None,
+                    terminal_id: None,
+                    agente: None,
+                    em_andamento: false,
+                    pendencias: 0,
+                    arquivo_caminho: None,
+                    arquivo_legivel: None,
+                    arquivo_real: None,
+                },
+            ],
+        };
+        crate::api::registrar_foto_tela_para_teste(&ws_str, vec![mesa]);
+
+        // 1) `mesas_v2` marca a aba legível com `arquivo_legivel = Some(true)`, omite `arquivo_real` do fio
+        //    e marca `.env` e abas de pasta (sem arquivo) com `arquivo_legivel = Some(false)` (M4)!
+        let mesas = mesas::listar_mesas_v2_para_teste(&conn, &ws_str).unwrap();
+        let geral = mesas.iter().find(|m| m.chave == "geral").unwrap();
+        let aba_ok = geral.abas.iter().find(|a| a.ref_id == "j_ok").unwrap();
+        assert_eq!(aba_ok.aba_id.as_deref(), Some("arquivo:j_ok"));
+        assert_eq!(aba_ok.arquivo_caminho.as_deref(), Some("docs/arquitetura.md"));
+        assert_eq!(aba_ok.arquivo_legivel, Some(true));
+        let fio_ok = serde_json::to_value(aba_ok).unwrap();
+        assert!(fio_ok.get("arquivo_real").is_none(), "arquivo_real jamais pode ir para o fio");
+
+        let aba_env = geral.abas.iter().find(|a| a.ref_id == "j_env").unwrap();
+        assert_eq!(aba_env.arquivo_legivel, Some(false));
+        assert_eq!(aba_env.arquivo_caminho, None);
+
+        let aba_pasta = geral.abas.iter().find(|a| a.ref_id == "j_pasta").unwrap();
+        assert_eq!(aba_pasta.arquivo_legivel, Some(false));
+
+        // 2) `origem = "aba_bancada"` com `conversa_uuid = ""` (sem conversa/conn) abre `arquivo:j_ok`
+        let (resp, _) = executar_abrir_arquivo_companion(
+            &est, pk, "a1", "ws1", &ws_str, None, None,
+            "/etc/passwd", // ignorado propositalmente: origem aba_bancada nunca usa caminho do cliente!
+            None, false, Some("aba_bancada"), Some("/etc/passwd"), Some("arquivo:j_ok"), None, Some(LIMITE_INLINE_MAX_BYTES),
+        ).unwrap();
+        match resp {
+            MensagemRpc::ConversaArquivoAbrirResp { ok, caminho_relativo, mime, conteudo, .. } => {
+                assert!(ok);
+                assert_eq!(caminho_relativo, "docs/arquitetura.md");
+                assert_eq!(mime.as_deref(), Some("text/markdown"));
+                assert_eq!(conteudo.as_deref(), Some("# Arquitetura\nTudo ok"));
+            }
+            o => panic!("{o:?}"),
+        }
+
+        // 3) Recusa `aba_id` inexistente
+        let err_inex = executar_abrir_arquivo_companion(
+            &est, pk, "a2", "ws1", &ws_str, None, None,
+            "", None, false, Some("aba_bancada"), None, Some("arquivo:nao_existe"), None, Some(LIMITE_INLINE_MAX_BYTES),
+        ).unwrap_err();
+        assert_eq!(err_inex.codigo, "nao_encontrado");
+
+        // 4) Recusa aba apontando para arquivo sensível (`.env`)
+        let err_env = executar_abrir_arquivo_companion(
+            &est, pk, "a3", "ws1", &ws_str, None, None,
+            "", None, false, Some("aba_bancada"), None, Some("arquivo:j_env"), None, Some(LIMITE_INLINE_MAX_BYTES),
+        ).unwrap_err();
+        assert_eq!(err_env.codigo, "caminho_proibido");
+
+        crate::api::esquecer_foto_da_tela(&ws_str);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn c1_arquivo_utf8_cheio_de_escapes_json_e_diff_grande_respeitam_teto_do_quadro() {
+        let (dir, conn, linha, est) = criar_ambiente_arquivo_teste("c1-teto");
+        let pasta_conv = dir.join("conversas").join(&linha.uuid);
+        let ws_str = dir.to_string_lossy().into_owned();
+        let pk = [12u8; 32];
+
+        // 1) Arquivo UTF-8 de ~1,8 MiB cheio de escapes JSON (`"`, `\`, `\x1b`):
+        //    em JSON, `\x1b` expande 6x (`\u001b`), passando facilmente de 3,5 MiB (e até de 4 MiB)!
+        let padrao = "\"\\\x1b"; // 3 bytes UTF-8 → 10 bytes em JSON
+        let repeticoes = (1_800_000 / padrao.len()) + 1;
+        let texto_escapes = padrao.repeat(repeticoes);
+        assert!(texto_escapes.len() >= 1_800_000 && texto_escapes.len() < LIMITE_INLINE_MAX_BYTES as usize);
+        std::fs::write(pasta_conv.join("escapes.txt"), &texto_escapes).unwrap();
+
+        let (resp, tid) = executar_abrir_arquivo_companion(
+            &est, pk, "c1-1", "ws1", &ws_str, Some(&conn), Some(&linha),
+            "escapes.txt", None, false, None, None, None, None, Some(LIMITE_INLINE_MAX_BYTES),
+        ).unwrap();
+        let serializado = serde_json::to_vec(&resp).unwrap();
+        assert!(
+            serializado.len() <= TETO_QUADRO_STREAMING_COMPANION,
+            "quadro serializado excedeu teto: {} bytes",
+            serializado.len()
+        );
+        match resp {
+            MensagemRpc::ConversaArquivoAbrirResp {
+                ok, conteudo, dados_b64, transferencia_id, tamanho_bytes, ..
+            } => {
+                assert!(ok);
+                assert!(conteudo.is_none(), "conteudo deve ser zerado quando JSON estoura o teto");
+                assert!(dados_b64.is_none());
+                assert_eq!(transferencia_id.as_deref(), Some(tid.as_str()));
+                assert_eq!(tamanho_bytes, Some(texto_escapes.len() as u64));
+            }
+            o => panic!("{o:?}"),
+        }
+
+        // 2) Arquivo pequeno com diff gigantesco (> 3,5 MiB) no banco em disco também deve respeitar o teto zerando diff
+        let dir_diff = std::env::temp_dir().join(format!("atelier-rc9-c1-diff-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir_diff).unwrap();
+        let conn_disco = crate::db::abrir(&dir_diff.join("atelier.db")).unwrap();
+        let cid_d = crate::conversa::banco::criar(&conn_disco, None, "claude", None, "Conv Diff", &json!({})).unwrap();
+        let uuid_d = crate::conversa::banco::uuid_da_conversa(&conn_disco, cid_d).unwrap();
+        let linha_d = crate::conversa::banco::ler(&conn_disco, cid_d).unwrap();
+        let pasta_conv_d = dir_diff.join("conversas").join(&uuid_d);
+        std::fs::create_dir_all(&pasta_conv_d).unwrap();
+        let ws_diff_str = dir_diff.to_string_lossy().into_owned();
+        let est_d = EstadoCompanion::novo(&dir_diff);
+
+        let arq_diff = pasta_conv_d.join("grande_diff.txt");
+        std::fs::write(&arq_diff, "novo\n").unwrap();
+        let antes_enorme = "linha_antiga_enorme_para_estourar_teto_json_1234567890\n".repeat(75_000);
+        crate::conversa::banco::gravar_evento(
+            &conn_disco,
+            linha_d.id,
+            0,
+            &json!({
+                "tipo": "ferramenta",
+                "diffs": [{
+                    "caminho": arq_diff.to_string_lossy(),
+                    "antes": antes_enorme,
+                    "depois": "novo\n",
+                }],
+            }),
+        ).unwrap();
+        let (resp_diff, tid_diff) = executar_abrir_arquivo_companion(
+            &est_d, pk, "c1-2", "ws1", &ws_diff_str, Some(&conn_disco), Some(&linha_d),
+            "grande_diff.txt", None, true, None, None, None, None, Some(LIMITE_INLINE_MAX_BYTES),
+        ).unwrap();
+        let serializado_diff = serde_json::to_vec(&resp_diff).unwrap();
+        assert!(
+            serializado_diff.len() <= TETO_QUADRO_STREAMING_COMPANION,
+            "quadro com diff grande excedeu teto: {} bytes",
+            serializado_diff.len()
+        );
+        match resp_diff {
+            MensagemRpc::ConversaArquivoAbrirResp {
+                ok, conteudo, diff, transferencia_id, ..
+            } => {
+                assert!(ok);
+                assert!(conteudo.is_none());
+                assert!(diff.is_none(), "diff gigante deve ser zerado se ainda exceder o teto");
+                assert_eq!(transferencia_id.as_deref(), Some(tid_diff.as_str()));
+            }
+            o => panic!("{o:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir_diff);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m5_origem_citado_no_documento_abre_sem_conversa_e_valida_corpo_notas_e_pasta() {
+        let (dir, conn, _linha, est) = criar_ambiente_arquivo_teste("doc-citado");
+        let ws_str = dir.to_string_lossy().into_owned();
+        let pk = [13u8; 32];
+
+        let dir_ext = std::env::temp_dir().join(format!("atelier-rc9-docext-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir_ext).unwrap();
+        let arq_corpo = dir_ext.join("plano_ext.md");
+        let arq_nota = dir_ext.join("nota_fig.png");
+        let arq_nao_citado = dir_ext.join("segredo.txt");
+        let arq_chat_db = dir_ext.join("chat.db");
+        std::fs::write(&arq_corpo, "# Plano externo").unwrap();
+        std::fs::write(&arq_nota, b"\x89PNG\r\n\x1a\nNOTA").unwrap();
+        std::fs::write(&arq_nao_citado, "NAO CITADO").unwrap();
+        std::fs::write(&arq_chat_db, "DB").unwrap();
+
+        let pasta_item = dir.join("itens").join("doc-99");
+        std::fs::create_dir_all(pasta_item.join("artefatos")).unwrap();
+        std::fs::write(pasta_item.join("artefatos").join("local.md"), "Conteudo local").unwrap();
+        let docs_ws = dir.join("docs");
+        std::fs::create_dir_all(&docs_ws).unwrap();
+        std::fs::write(docs_ws.join("guia.md"), "Guia do workspace").unwrap();
+
+        let tipo_id: i64 = conn.query_row("SELECT id FROM tipos LIMIT 1", [], |r| r.get(0)).unwrap();
+        let item_id = crate::db::criar_item(&conn, &json!({
+            "titulo": "Doc Revisao",
+            "tipo_id": tipo_id,
+            "corpo": format!(
+                "Veja [plano](file://{}) e [guia](@bancada/docs/guia.md) e {}",
+                arq_corpo.to_string_lossy(),
+                arq_chat_db.to_string_lossy()
+            ),
+        })).unwrap();
+        conn.execute(
+            "UPDATE itens SET pasta = ?1 WHERE id = ?2",
+            rusqlite::params![pasta_item.to_string_lossy().as_ref(), item_id],
+        ).unwrap();
+        let doc_codigo: String = conn
+            .query_row("SELECT codigo FROM itens WHERE id = ?1", [item_id], |r| r.get(0))
+            .unwrap();
+        conn.execute(
+            "INSERT INTO notas (item_id, texto, autor, criado_em) VALUES (?1, ?2, 'paulo', '2026-01-01T00:00:00Z')",
+            rusqlite::params![item_id, format!("Anexo na nota: ![fig]({})", arq_nota.to_string_lossy())],
+        ).unwrap();
+
+        // 1) Abre arquivo citado no corpo (sem conversa = linha None!)
+        let (r1, _) = executar_abrir_arquivo_companion(
+            &est, pk, "d1", "ws1", &ws_str, Some(&conn), None,
+            "", None, false, Some("citado_no_documento"), Some(&arq_corpo.to_string_lossy()), None, Some(&doc_codigo), Some(LIMITE_INLINE_MAX_BYTES),
+        ).unwrap();
+        assert!(matches!(r1, MensagemRpc::ConversaArquivoAbrirResp { ok: true, ref conteudo, .. } if conteudo.as_deref() == Some("# Plano externo")));
+
+        // 2) Abre arquivo citado em nota do documento
+        let (r2, _) = executar_abrir_arquivo_companion(
+            &est, pk, "d2", "ws1", &ws_str, Some(&conn), None,
+            "", None, false, Some("citado_no_documento"), Some(&arq_nota.to_string_lossy()), None, Some(&doc_codigo), Some(LIMITE_INLINE_MAX_BYTES),
+        ).unwrap();
+        assert!(matches!(r2, MensagemRpc::ConversaArquivoAbrirResp { ok: true, dados_b64: Some(_), .. }));
+
+        // 3) Abre relativo com prefixo `./` em `itens.pasta`
+        let (r3, _) = executar_abrir_arquivo_companion(
+            &est, pk, "d3", "ws1", &ws_str, Some(&conn), None,
+            "", None, false, Some("citado_no_documento"), Some("./artefatos/local.md"), None, Some(&doc_codigo), Some(LIMITE_INLINE_MAX_BYTES),
+        ).unwrap();
+        assert!(matches!(r3, MensagemRpc::ConversaArquivoAbrirResp { ok: true, ref conteudo, .. } if conteudo.as_deref() == Some("Conteudo local")));
+
+        // 4) Abre `@bancada/docs/guia.md` citado no corpo
+        let (r4, _) = executar_abrir_arquivo_companion(
+            &est, pk, "d4", "ws1", &ws_str, Some(&conn), None,
+            "", None, false, Some("citado_no_documento"), Some("@bancada/docs/guia.md"), None, Some(&doc_codigo), Some(LIMITE_INLINE_MAX_BYTES),
+        ).unwrap();
+        assert!(matches!(r4, MensagemRpc::ConversaArquivoAbrirResp { ok: true, ref conteudo, .. } if conteudo.as_deref() == Some("Guia do workspace")));
+
+        // 5) Recusa arquivo não citado (uniforme para existente e inexistente)
+        assert_eq!(
+            executar_abrir_arquivo_companion(
+                &est, pk, "d5", "ws1", &ws_str, Some(&conn), None,
+                "", None, false, Some("citado_no_documento"), Some(&arq_nao_citado.to_string_lossy()), None, Some(&doc_codigo), Some(LIMITE_INLINE_MAX_BYTES),
+            ).unwrap_err().codigo,
+            "nao_autorizado"
+        );
+        assert_eq!(
+            executar_abrir_arquivo_companion(
+                &est, pk, "d6", "ws1", &ws_str, Some(&conn), None,
+                "", None, false, Some("citado_no_documento"), Some(&dir_ext.join("nao_existe.txt").to_string_lossy()), None, Some(&doc_codigo), Some(LIMITE_INLINE_MAX_BYTES),
+            ).unwrap_err().codigo,
+            "nao_autorizado"
+        );
+
+        // 6) Recusa sensível (`chat.db`) mesmo citado no corpo
+        assert_eq!(
+            executar_abrir_arquivo_companion(
+                &est, pk, "d7", "ws1", &ws_str, Some(&conn), None,
+                "", None, false, Some("citado_no_documento"), Some(&arq_chat_db.to_string_lossy()), None, Some(&doc_codigo), Some(LIMITE_INLINE_MAX_BYTES),
+            ).unwrap_err().codigo,
+            "caminho_proibido"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir_ext);
+    }
+
+    #[test]
+    fn m6_m1_m2_limpar_caminhos_windows_null_req_e_relativos_bancada() {
+        // M6: file://C:/... e file://C:\... além de file:///C:/...
+        assert_eq!(
+            limpar_caminho_citado("file://C:/Users/paulo/fig.png#L1").as_deref(),
+            Some("C:/Users/paulo/fig.png")
+        );
+        assert_eq!(
+            limpar_caminho_citado(r"file://C:\Users\paulo\fig.png").as_deref(),
+            Some(r"C:\Users\paulo\fig.png")
+        );
+        assert_eq!(
+            limpar_caminho_citado("file:///C:/Users/paulo/meu%20doc.md").as_deref(),
+            Some("C:/Users/paulo/meu doc.md")
+        );
+        // UNC / host remoto continua recusado
+        assert!(limpar_caminho_citado("file://servidor/compartilhado/x.txt").is_none());
+
+        // m1: ConversaArquivoAbrirReq aceita `null` e omissão em `conversa_uuid` e `caminho_relativo`
+        let req_null: MensagemRpc = serde_json::from_str(
+            r#"{"tipo":"conversa_arquivo_abrir_req","request_uuid":"r-null","bancada_id":"ws1","conversa_uuid":null,"caminho_relativo":null,"origem":"citado_no_documento","documento_codigo":"DOC-1"}"#
+        ).unwrap();
+        match req_null {
+            MensagemRpc::ConversaArquivoAbrirReq {
+                conversa_uuid, caminho_relativo, origem, documento_codigo, ..
+            } => {
+                assert_eq!(conversa_uuid, "");
+                assert_eq!(caminho_relativo, "");
+                assert_eq!(origem.as_deref(), Some("citado_no_documento"));
+                assert_eq!(documento_codigo.as_deref(), Some("DOC-1"));
+            }
+            o => panic!("{o:?}"),
+        }
+
+        // m2: `./` e `@bancada/<rel>` em `citado_na_conversa`
+        let (dir, conn, linha, est) = criar_ambiente_arquivo_teste("m2-rel");
+        let ws_str = dir.to_string_lossy().into_owned();
+        let pk = [14u8; 32];
+        let pasta_conv = dir.join("conversas").join(&linha.uuid);
+        std::fs::create_dir_all(pasta_conv.join("sub")).unwrap();
+        std::fs::write(pasta_conv.join("sub").join("a.md"), "Rel ok").unwrap();
+        std::fs::create_dir_all(dir.join("docs")).unwrap();
+        std::fs::write(dir.join("docs").join("ws.md"), "Ws ok").unwrap();
+        crate::conversa::banco::gravar_evento(
+            &conn,
+            linha.id,
+            0,
+            &json!({ "tipo": "texto", "texto": "Veja [ws](@bancada/docs/ws.md)" }),
+        ).unwrap();
+
+        let (r_ponto, _) = executar_abrir_arquivo_companion(
+            &est, pk, "m2-1", "ws1", &ws_str, Some(&conn), Some(&linha),
+            "", None, false, Some("citado_na_conversa"), Some("./sub/a.md"), None, None, Some(LIMITE_INLINE_MAX_BYTES),
+        ).unwrap();
+        assert!(matches!(r_ponto, MensagemRpc::ConversaArquivoAbrirResp { ok: true, ref conteudo, .. } if conteudo.as_deref() == Some("Rel ok")));
+
+        let (r_banc, _) = executar_abrir_arquivo_companion(
+            &est, pk, "m2-2", "ws1", &ws_str, Some(&conn), Some(&linha),
+            "", None, false, Some("citado_na_conversa"), Some("@bancada/docs/ws.md"), None, None, Some(LIMITE_INLINE_MAX_BYTES),
+        ).unwrap();
+        assert!(matches!(r_banc, MensagemRpc::ConversaArquivoAbrirResp { ok: true, ref conteudo, .. } if conteudo.as_deref() == Some("Ws ok")));
+
+        assert_eq!(
+            executar_abrir_arquivo_companion(
+                &est, pk, "m2-3", "ws1", &ws_str, Some(&conn), Some(&linha),
+                "", None, false, Some("citado_na_conversa"), Some("@bancada/atelier.db"), None, None, Some(LIMITE_INLINE_MAX_BYTES),
+            ).unwrap_err().codigo,
+            "caminho_proibido"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

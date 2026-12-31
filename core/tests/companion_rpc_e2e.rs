@@ -532,10 +532,10 @@ async fn e2e_1_hello_negocia_e_p1_de_dados_e_chunk_generico_bloqueados() {
         [
             "conversa_listar", "conversa_explorar", "conversa_arquivo_p0", "conversa_plano", "swarm_leitura", "sinal_atencao",
             "permissao_p256_v2", "escopos_detalhe", "mesas_v2", "documento_listar", "conversa_historico",
-            "conversa_upload_anexo", "companion_ditado_nativo",
+            "conversa_upload_anexo", "companion_ditado_nativo", "conversa_arquivo_midia",
         ]
     );
-    assert_eq!(caps.len(), 13);
+    assert_eq!(caps.len(), 14);
     // `escopos_detalhe`: o nome humano de cada Workspace visível; `bancadas_autorizadas` segue só com os ids
     assert_eq!(r["escopos_detalhe"], json!([{ "id": c.bid, "nome": "Principal" }]), "{r}");
     let aut: Vec<&str> = r["bancadas_autorizadas"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();

@@ -26,6 +26,7 @@ class PreviewCompanionRepository(
     override val suportaUploadAnexo = MutableStateFlow(true)
     override val progressoUploadAnexo = MutableStateFlow<ProgressoUploadAnexo?>(null)
     override val suportaDitadoNativoPc = MutableStateFlow(false)
+    override val suportaArquivoMidia = MutableStateFlow(true)
     override val fila = MutableStateFlow<List<ItemFila>>(emptyList())
     override val alterados = MutableStateFlow(pastaTrabalho.alterados)
     override val transferencia = MutableStateFlow<TransferenciaP0?>(null)
@@ -248,6 +249,21 @@ class PreviewCompanionRepository(
 
     override suspend fun abrirArquivo(caminho: String) = pastaTrabalho.abrir(caminho)
 
+    override suspend fun abrirArquivo(
+        caminho: String,
+        origem: String,
+        caminhoCitado: String?,
+        abaId: String?,
+        documentoCodigo: String?,
+        permitirFallbackP0: Boolean,
+        aoProgredir: ((Float) -> Unit)?,
+    ): EntradaPastaTrabalho? {
+        val alvo = caminhoCitado?.removePrefix("file://")?.substringBefore('#')?.trimStart('/') ?: caminho
+        return pastaTrabalho.abrir(caminho)
+            ?: pastaTrabalho.abrir(alvo)
+            ?: pastaTrabalho.abrir(alvo.substringAfterLast('/'))
+    }
+
     override suspend fun abrirDiff(caminho: String) =
         pastaTrabalho.diff.takeIf { it.caminho == caminho }
 
@@ -261,11 +277,17 @@ class PreviewCompanionRepository(
         )
             return
         val numero = ++carga
-        transferencia.value = TransferenciaP0(caminho, 0f)
+        val info = pastaTrabalho.abrir(caminho)
+        transferencia.value = TransferenciaP0(caminho, 0f, tamanho = info?.tamanho?.ifBlank { null })
         for (passo in 1..100) {
             delay(140)
             if (numero != carga) return
-            transferencia.value = TransferenciaP0(caminho, passo / 100f)
+            transferencia.value = TransferenciaP0(
+                caminho = caminho,
+                progresso = passo / 100f,
+                tamanho = info?.tamanho?.ifBlank { null },
+                mime = TipoArquivoMidia.mimeResolvido(info?.mime, caminho),
+            )
         }
     }
 

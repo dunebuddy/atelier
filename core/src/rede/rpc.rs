@@ -38,6 +38,11 @@ pub const MAX_TTL_PERMISSAO_COMPANION_SEGS: i64 = 300;
 
 const DOMINIO_ASSINATURA_PERMISSAO: &[u8] = b"atelier-rpc-permissao-v1\0";
 
+/// Desserializa `String` aceitando tanto omissão quanto `null` como string vazia `""`.
+fn string_ou_vazio<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(d)?.unwrap_or_default())
+}
+
 // ---------- Mensagens do protocolo RPC ----------
 
 /// Assinatura Ed25519 obrigatória em aprovações de permissão enviadas por `Companion`.
@@ -469,8 +474,9 @@ pub enum MensagemRpc {
         request_uuid: String,
         #[serde(rename = "bancada_id")]
         workspace_id: String,
+        #[serde(default, deserialize_with = "string_ou_vazio")]
         conversa_uuid: String,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "string_ou_vazio")]
         caminho_relativo: String,
         #[serde(default = "companion_rpc::verdadeiro")]
         incluir_diff: bool,
@@ -478,6 +484,16 @@ pub enum MensagemRpc {
         entrada_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         geracao_esperada: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origem: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caminho_citado: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        aba_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        documento_codigo: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inline_ate_bytes: Option<u64>,
     },
     ConversaArquivoAbrirResp {
         request_uuid: String,

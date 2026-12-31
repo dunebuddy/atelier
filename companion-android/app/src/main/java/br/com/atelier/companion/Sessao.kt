@@ -14,6 +14,7 @@ import androidx.lifecycle.viewModelScope
 import br.com.atelier.companion.data.*
 import br.com.atelier.companion.model.PendenciaAtencao
 import br.com.atelier.companion.model.Tema
+import br.com.atelier.companion.model.TipoArquivoMidia
 import br.com.atelier.companion.model.TipoPendencia
 import br.com.atelier.companion.platform.notifications.AlertaPendencia
 import br.com.atelier.companion.platform.notifications.AtelierNotificacoes
@@ -134,6 +135,7 @@ class Sessao(private val app: Application) : AndroidViewModel(app) {
                     filaTexto = filaTexto,
                     temaInicial = repo.tema.value,
                     temaDesktopInicial = repo.temaDesktop.value,
+                    diretorioCacheP0 = File(app.cacheDir, "p0"),
                 )
             },
             escopo = escopoSessao,
@@ -321,9 +323,8 @@ class Sessao(private val app: Application) : AndroidViewModel(app) {
     private suspend fun guardarDownloadP0(caminho: String, dados: ByteArray) {
         withContext(Dispatchers.IO) {
             val pasta = File(app.cacheDir, "p0").apply { mkdirs() }
-            val nome =
-                caminho.replace(Regex("[^A-Za-z0-9._-]"), "_").trimStart('.').ifEmpty { "arquivo" }
-            File(pasta, nome).writeBytes(dados)
+            TipoArquivoMidia.podarCacheP0Antigos(pasta)
+            TipoArquivoMidia.arquivoCacheP0(pasta, caminho).writeBytes(dados)
         }
     }
 

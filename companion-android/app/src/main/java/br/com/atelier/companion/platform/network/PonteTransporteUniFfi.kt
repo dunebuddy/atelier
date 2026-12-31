@@ -287,23 +287,31 @@ class PonteTransporteUniFfi(
         aoProgredir: (Float) -> Unit,
     ): Boolean = false // sem descritor não há o que baixar; veja baixarTransferenciaP0
 
+    override val suportaTransferenciaP0Bytes: Boolean = true
+
     override suspend fun baixarTransferenciaP0(
         caminho: String,
         descritorJson: String,
         aoProgredir: (Float) -> Unit,
-    ): Boolean =
+    ): Boolean = baixarTransferenciaP0Bytes(caminho, descritorJson, aoProgredir) != null
+
+    override suspend fun baixarTransferenciaP0Bytes(
+        caminho: String,
+        descritorJson: String,
+        aoProgredir: (Float) -> Unit,
+    ): ByteArray? =
         withContext(io) {
             p0Cancelado = false
             aoProgredir(0f)
             try {
                 val dados = nativo.baixarTransferenciaP0(descritorJson)
-                if (p0Cancelado) return@withContext false
+                if (p0Cancelado) return@withContext null
                 salvarArquivo(caminho, dados)
                 aoProgredir(1f)
-                true
+                dados
             } catch (e: ErroTransporte) {
                 registrarFalha(e)
-                false
+                null
             }
         }
 

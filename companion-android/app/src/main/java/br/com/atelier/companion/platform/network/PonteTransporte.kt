@@ -63,6 +63,23 @@ fun interface PonteTransporte : TransporteCompanion {
         aoProgredir: (Float) -> Unit,
     ): Boolean = false
 
+    /**
+     * `true` quando [baixarTransferenciaP0Bytes] já executa a transferência real; nesse caso `null`
+     * significa falha/cancelamento e o repositório não deve repetir a chamada via [baixarTransferenciaP0].
+     */
+    val suportaTransferenciaP0Bytes: Boolean
+        get() = false
+
+    /**
+     * Baixa um arquivo pelo descritor P0 e devolve os bytes íntegros (`null` se falhar/cancelar),
+     * gravando no cache quando configurado. Fakes antigos podem implementar só [baixarTransferenciaP0].
+     */
+    suspend fun baixarTransferenciaP0Bytes(
+        caminho: String,
+        descritorJson: String,
+        aoProgredir: (Float) -> Unit,
+    ): ByteArray? = null
+
     /** Solicita cancelamento da transferência P0 ativa no transporte. */
     suspend fun cancelarCargaP0() {}
 

@@ -17,6 +17,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import br.com.atelier.companion.model.*
@@ -34,6 +35,9 @@ fun Mensagem(
     abrir: (String) -> Unit,
     agenteDaConversa: String? = null,
     rodapePensando: (@Composable () -> Unit)? = null,
+    abrirLinkArquivo: ((String) -> Unit)? = null,
+    abrirAnexo: ((AnexoMensagem) -> Unit)? = null,
+    carregarMiniatura: (suspend (String) -> ImageBitmap?)? = null,
 ) {
     if (evento.dePaulo) {
         BoxWithConstraints(Modifier.fillMaxWidth()) {
@@ -47,7 +51,12 @@ fun Mensagem(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 if (evento.texto.isNotBlank()) Text(evento.texto, style = tipos.bodyLarge)
-                evento.anexos.forEach { ChipAnexo(it) }
+                evento.anexos.forEach { anexo ->
+                    ChipAnexo(
+                        anexo = anexo,
+                        onClick = abrirAnexo?.let { cb -> { cb(anexo) } },
+                    )
+                }
             }
         }
         return
@@ -101,7 +110,11 @@ fun Mensagem(
         }
         if (evento.texto.isNotBlank() || evento.acoes.isEmpty()) {
             Spacer(Modifier.height(8.dp))
-            TextoMarkdown(evento.texto.ifBlank { "…" })
+            TextoMarkdown(
+                texto = evento.texto.ifBlank { "…" },
+                onAbrirArquivo = abrirLinkArquivo ?: abrir,
+                carregarMiniatura = carregarMiniatura,
+            )
         }
         val arquivos = evento.arquivos.ifEmpty { listOfNotNull(evento.arquivo) }
         arquivos.mapNotNull { caminho -> alterados.find { it.caminho == caminho } }.forEach { arquivo ->

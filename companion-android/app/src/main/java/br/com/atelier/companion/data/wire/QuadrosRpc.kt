@@ -117,6 +117,7 @@ data class AssinaturaPermissaoV2Wire(
 
 internal const val CAPACIDADE_UPLOAD_ANEXO = "conversa_upload_anexo"
 internal const val CAPACIDADE_DITADO_NATIVO = "companion_ditado_nativo"
+internal const val CAPACIDADE_ARQUIVO_MIDIA = "conversa_arquivo_midia"
 
 /**
  * Ações remotas aceitas em `conversa_cmd` (`core/src/rede/rpc.rs::AcaoConversaRemota`).
@@ -210,6 +211,8 @@ data class AbaMesaWire(
     val agente: String? = null,
     val emAndamento: Boolean = false,
     val pendencias: Int = 0,
+    val arquivoCaminho: String? = null,
+    val arquivoLegivel: Boolean? = null,
 ) {
     fun paraModelo(): AbaMesa =
         AbaMesa(
@@ -224,6 +227,8 @@ data class AbaMesaWire(
             agente = agente,
             emAndamento = emAndamento,
             pendencias = pendencias,
+            arquivoCaminho = arquivoCaminho,
+            arquivoLegivel = arquivoLegivel,
         )
 }
 
@@ -309,7 +314,7 @@ data class EntradaPastaTrabalhoWire(
     val mime: String? = null,
 ) {
     fun paraModelo(): EntradaPastaTrabalho =
-        EntradaPastaTrabalho(caminho = caminho, pasta = pasta, tamanho = tamanho)
+        EntradaPastaTrabalho(caminho = caminho, pasta = pasta, tamanho = tamanho, mime = mime)
 }
 
 data class ArquivoAlteradoWire(
@@ -804,6 +809,12 @@ sealed interface QuadroRpc {
         val conversaUuid: String,
         val caminhoRelativo: String,
         val incluirDiff: Boolean = true,
+        val entradaId: String? = null,
+        val origem: String? = null,
+        val caminhoCitado: String? = null,
+        val abaId: String? = null,
+        val documentoCodigo: String? = null,
+        val inlineAteBytes: Long? = null,
     ) : QuadroRpc {
         override val tipo: String = TIPO
 
@@ -1418,9 +1429,15 @@ object CodecQuadrosRpc {
                 QuadroRpc.ConversaArquivoAbrirReq(
                     requestUuid = obj.exigirString("request_uuid"),
                     workspaceId = obj.exigirString("bancada_id"),
-                    conversaUuid = obj.exigirString("conversa_uuid"),
-                    caminhoRelativo = obj.exigirString("caminho_relativo"),
+                    conversaUuid = obj.optStringOrNull("conversa_uuid").orEmpty(),
+                    caminhoRelativo = obj.optStringOrNull("caminho_relativo").orEmpty(),
                     incluirDiff = obj.optBoolean("incluir_diff", true),
+                    entradaId = obj.optStringOrNull("entrada_id"),
+                    origem = obj.optStringOrNull("origem"),
+                    caminhoCitado = obj.optStringOrNull("caminho_citado"),
+                    abaId = obj.optStringOrNull("aba_id"),
+                    documentoCodigo = obj.optStringOrNull("documento_codigo"),
+                    inlineAteBytes = obj.optLongOrNull("inline_ate_bytes"),
                 )
             QuadroRpc.ConversaArquivoAbrirResp.TIPO ->
                 QuadroRpc.ConversaArquivoAbrirResp(
@@ -1850,6 +1867,12 @@ object CodecQuadrosRpc {
                 obj.put("conversa_uuid", q.conversaUuid)
                 obj.put("caminho_relativo", q.caminhoRelativo)
                 obj.put("incluir_diff", q.incluirDiff)
+                q.entradaId?.let { obj.put("entrada_id", it) }
+                q.origem?.let { obj.put("origem", it) }
+                q.caminhoCitado?.let { obj.put("caminho_citado", it) }
+                q.abaId?.let { obj.put("aba_id", it) }
+                q.documentoCodigo?.let { obj.put("documento_codigo", it) }
+                q.inlineAteBytes?.let { obj.put("inline_ate_bytes", it) }
             }
             is QuadroRpc.ConversaArquivoAbrirResp -> {
                 obj.put("request_uuid", q.requestUuid)
@@ -2184,6 +2207,10 @@ object CodecQuadrosRpc {
             .put("titulo", a.titulo)
             .put("ref_id", a.refId)
             .put("ativa", a.ativa)
+            .apply {
+                a.arquivoCaminho?.let { put("arquivo_caminho", it) }
+                a.arquivoLegivel?.let { put("arquivo_legivel", it) }
+            }
 
     private fun lerAbaMesa(obj: JSONObject): AbaMesaWire =
         AbaMesaWire(
@@ -2198,6 +2225,13 @@ object CodecQuadrosRpc {
             agente = obj.optStringOrNull("agente"),
             emAndamento = obj.optBoolean("em_andamento", false),
             pendencias = obj.optInt("pendencias", 0),
+            arquivoCaminho = obj.optStringOrNull("arquivo_caminho"),
+            arquivoLegivel =
+                if (obj.has("arquivo_legivel") && !obj.isNull("arquivo_legivel")) {
+                    obj.optBoolean("arquivo_legivel")
+                } else {
+                    null
+                },
         )
 
     private fun escreverMesaResumo(m: MesaResumoWire): JSONObject =

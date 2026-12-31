@@ -32,6 +32,7 @@ import br.com.atelier.companion.ui.components.*
 fun DocumentoTab(
     sessao: Sessao,
     codigo: String,
+    onAbrirArquivo: ((String) -> Unit)? = null,
 ) {
     val repo = sessao.repo
     val documentos by repo.documentos.collectAsState()
@@ -193,7 +194,7 @@ fun DocumentoTab(
                     style = tipos.bodyMedium,
                 )
             } else {
-                TextoMarkdown(docAtual.corpo)
+                TextoMarkdown(docAtual.corpo, onAbrirArquivo = onAbrirArquivo)
             }
         }
 

@@ -23,22 +23,121 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import br.com.atelier.companion.Sessao
+import br.com.atelier.companion.data.wire.RpcCompanionRepository
 import br.com.atelier.companion.model.*
+import br.com.atelier.companion.platform.arquivos.AcoesArquivoAndroid
 import br.com.atelier.companion.theme.*
 import br.com.atelier.companion.ui.components.*
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 @Composable
 fun ConversaTab(
     sessao: Sessao,
     conversa: ConversaResumo,
     atencao: () -> Unit,
-    abrir: (String) -> Unit,
+    abrir: (PedidoArquivo) -> Unit,
 ) {
     val repo = sessao.repo
     val leitura by repo.somenteLeitura.collectAsState()
+    val suportaArquivoMidia by repo.suportaArquivoMidia.collectAsState()
+    val cacheMiniaturas = remember(conversa.id) { linkedMapOf<String, ImageBitmap>() }
+    val abrirPasta: (String) -> Unit = { caminho ->
+        abrir(PedidoArquivo(caminho = caminho, origem = ORIGEM_PASTA_TRABALHO))
+    }
+    val abrirLinkArquivo: (String) -> Unit = { destino ->
+        val limpo = destino.substringBefore('#').substringBefore('?')
+        val nome = limpo.substringAfterLast('/').ifBlank { destino }
+        val origem =
+            if (!suportaArquivoMidia && RpcCompanionRepository.caminhoRelativoSeguro(limpo)) {
+                ORIGEM_PASTA_TRABALHO
+            } else {
+                ORIGEM_CITADO_NA_CONVERSA
+            }
+        abrir(
+            PedidoArquivo(
+                caminho = if (origem == ORIGEM_PASTA_TRABALHO) limpo else nome,
+                origem = origem,
+                caminhoCitado = if (origem == ORIGEM_CITADO_NA_CONVERSA) destino else null,
+                titulo = nome,
+            )
+        )
+    }
+    val abrirAnexo: (AnexoMensagem) -> Unit = { anexo ->
+        val caminhoAnexo = anexo.caminho?.takeIf { it.isNotBlank() }
+        val pedido =
+            when {
+                caminhoAnexo != null && TipoArquivoMidia.ehCaminhoAbsolutoOuUrlArquivo(caminhoAnexo) ->
+                    PedidoArquivo(
+                        caminho = anexo.nome,
+                        origem = ORIGEM_CITADO_NA_CONVERSA,
+                        caminhoCitado = caminhoAnexo,
+                        titulo = anexo.nome,
+                    )
+                caminhoAnexo != null ->
+                    PedidoArquivo(
+                        caminho = caminhoAnexo,
+                        origem = ORIGEM_ANEXOS_CONVERSA,
+                        titulo = anexo.nome,
+                    )
+                else ->
+                    PedidoArquivo(
+                        caminho = "anexos/${anexo.nome}",
+                        origem = ORIGEM_ANEXOS_CONVERSA,
+                        titulo = anexo.nome,
+                    )
+            }
+        abrir(pedido)
+    }
+    val carregarMiniatura: (suspend (String) -> ImageBitmap?)? =
+        remember(conversa.id, repo, suportaArquivoMidia) {
+            if (!suportaArquivoMidia) {
+                null
+            } else {
+                { destino ->
+                    if (!TipoArquivoMidia.ehImagemRaster(null, destino)) {
+                        null
+                    } else {
+                        cacheMiniaturas[destino]
+                            ?: run {
+                                val nome = destino.substringBefore('#').substringBefore('?').substringAfterLast('/').ifBlank { destino }
+                                val arq =
+                                    repo.abrirArquivo(
+                                        caminho = nome,
+                                        origem = ORIGEM_CITADO_NA_CONVERSA,
+                                        caminhoCitado = destino,
+                                        permitirFallbackP0 = false,
+                                    )
+                                val bmp =
+                                    if (arq != null) {
+                                        withContext(Dispatchers.IO) {
+                                            val bytes = arq.dadosBytes ?: arq.imagem?.toByteArray()
+                                            AcoesArquivoAndroid.decodificarBitmapSeguro(
+                                                arquivo = arq.arquivoLocalCache,
+                                                bytes = bytes,
+                                                maxLadoPx = 768,
+                                            )?.asImageBitmap()
+                                        }
+                                    } else {
+                                        null
+                                    }
+                                if (bmp != null) {
+                                    if (cacheMiniaturas.size >= 16) {
+                                        cacheMiniaturas.remove(cacheMiniaturas.keys.first())
+                                    }
+                                    cacheMiniaturas[destino] = bmp
+                                }
+                                bmp
+                            }
+                    }
+                }
+            }
+        }
     val capacidades = if (leitura) conversa.capacidades.copy(
         enviar = false, responder = false, parar = false, permissao = false,
     ) else conversa.capacidades
@@ -221,9 +320,12 @@ fun ConversaTab(
                 Mensagem(
                     it,
                     alterados,
-                    abrir,
+                    abrirPasta,
                     conversa.agente,
                     rodapePensando = if (continuaNoUltimoCard && it.evento == historico.last().evento) rodapePensando else null,
+                    abrirLinkArquivo = abrirLinkArquivo,
+                    abrirAnexo = abrirAnexo,
+                    carregarMiniatura = carregarMiniatura,
                 )
             }
             if (temCartoes) {
@@ -248,9 +350,12 @@ fun ConversaTab(
                 Mensagem(
                     it,
                     alterados,
-                    abrir,
+                    abrirPasta,
                     conversa.agente,
                     rodapePensando = if (continuaNoUltimoCard && it.evento == historico.last().evento) rodapePensando else null,
+                    abrirLinkArquivo = abrirLinkArquivo,
+                    abrirAnexo = abrirAnexo,
+                    carregarMiniatura = carregarMiniatura,
                 )
             }
             if (pensando && !continuaNoUltimoCard) {
@@ -326,7 +431,7 @@ fun ConversaTab(
         )
         VoiceComposer(
             capacidades,
-            ferramentas = { BotaoFerramentas(sessao, conversa, atencao, abrir) },
+            ferramentas = { BotaoFerramentas(sessao, conversa, atencao, abrirPasta) },
             anexar = {
                 key(chaveAnexos) {
                     MenuAnexos(sessao, chaveAnexos, podeAnexar, !preparandoOuEnviando, vagasAnexos)

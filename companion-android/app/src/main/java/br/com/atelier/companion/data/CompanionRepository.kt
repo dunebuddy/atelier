@@ -152,8 +152,12 @@ interface CompanionRepository {
     val suportaUploadAnexo: StateFlow<Boolean>
     val progressoUploadAnexo: StateFlow<ProgressoUploadAnexo?>
 
-    /** `true` quando o PC conectado anunciou `"companion_ditado_nativo"` em `capacidades`. */
+    /** `true` quando o par conectado anunciou `"companion_ditado_nativo"` em `capacidades`. */
     val suportaDitadoNativoPc: StateFlow<Boolean>
+        get() = SEM_CARGA
+
+    /** `true` quando o par conectado anunciou `"conversa_arquivo_midia"` em `capacidades`. */
+    val suportaArquivoMidia: StateFlow<Boolean>
         get() = SEM_CARGA
 
     suspend fun iniciarDitadoPc(idioma: String = "pt"): Result<SessaoDitadoPc> =
@@ -200,6 +204,16 @@ interface CompanionRepository {
     suspend fun listarPasta(caminho: String): List<EntradaPastaTrabalho>
 
     suspend fun abrirArquivo(caminho: String): EntradaPastaTrabalho?
+
+    suspend fun abrirArquivo(
+        caminho: String,
+        origem: String = ORIGEM_PASTA_TRABALHO,
+        caminhoCitado: String? = null,
+        abaId: String? = null,
+        documentoCodigo: String? = null,
+        permitirFallbackP0: Boolean = true,
+        aoProgredir: ((Float) -> Unit)? = null,
+    ): EntradaPastaTrabalho? = abrirArquivo(caminho)
 
     suspend fun abrirDiff(caminho: String): DiffUnificado?
 

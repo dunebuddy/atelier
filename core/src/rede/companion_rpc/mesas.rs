@@ -124,6 +124,41 @@ fn aba(tipo: TipoAbaTela, titulo: String, ref_id: String) -> AbaMesaWire {
         agente: None,
         em_andamento: false,
         pendencias: 0,
+        arquivo_caminho: None,
+        arquivo_legivel: None,
+        arquivo_real: None,
+    }
+}
+
+fn ajustar_aba_arquivo(a: &mut AbaMesaWire, workspace_caminho: &str) {
+    let real = super::caminho_real_da_aba(a, workspace_caminho);
+    if let Some(p) = real {
+        if super::arquivo_de_aba_legivel(&p) {
+            a.arquivo_legivel = Some(true);
+            let exib = a
+                .arquivo_caminho
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !Path::new(s).is_absolute());
+            if exib.is_none() {
+                a.arquivo_caminho = Some(super::nome_exibicao_arquivo(&p, Path::new(workspace_caminho)));
+            }
+        } else {
+            a.arquivo_legivel = Some(false);
+            if super::eh_arquivo_sensivel_companion(&p)
+                || a.arquivo_caminho.as_deref().is_some_and(|s| Path::new(s).is_absolute())
+            {
+                a.arquivo_caminho = None;
+            }
+        }
+    } else {
+        a.arquivo_legivel = Some(false);
+        if a.arquivo_caminho
+            .as_deref()
+            .is_some_and(|s| super::eh_arquivo_sensivel_companion(Path::new(s)) || Path::new(s).is_absolute())
+        {
+            a.arquivo_caminho = None;
+        }
     }
 }
 
@@ -131,6 +166,7 @@ impl Mesa {
     fn resumo(
         self,
         chave: String,
+        workspace_caminho: &str,
         documento: Option<DocumentoDaMesa>,
         refs_conversas: &HashMap<String, String>,
     ) -> MesaResumoWire {
@@ -168,6 +204,9 @@ impl Mesa {
                     if let Some(codigo) = &documento_codigo {
                         a.ref_id.clone_from(codigo);
                     }
+                }
+                TipoAbaTela::Arquivo => {
+                    ajustar_aba_arquivo(a, workspace_caminho);
                 }
                 _ => {}
             }
@@ -298,6 +337,14 @@ fn aba_id_padrao(a: &AbaMesaWire) -> String {
     format!("{}:{}", a.tipo.nome_fio(), a.ref_id)
 }
 
+#[cfg(test)]
+pub(super) fn listar_mesas_v2_para_teste(
+    conn: &Connection,
+    caminho: &str,
+) -> Result<Vec<MesaResumoWire>, ErroCompanion> {
+    listar_mesas_v2(conn, caminho, &HashMap::new())
+}
+
 fn listar_mesas_v2(
     conn: &Connection,
     caminho: &str,
@@ -418,6 +465,9 @@ fn listar_mesas_v2(
                         }
                         None => a.terminal_id = None,
                     }
+                }
+                TipoAbaTela::Arquivo => {
+                    ajustar_aba_arquivo(a, caminho);
                 }
                 _ => {}
             }
@@ -566,7 +616,7 @@ fn listar_mesas(
         } else {
             None
         };
-        lista.push((mesa.resumo(chave, doc, &refs_conversas), usado));
+        lista.push((mesa.resumo(chave, caminho, doc, &refs_conversas), usado));
     }
     ordenar_mesas(&mut lista);
     Ok(lista.into_iter().map(|(mesa, _)| mesa).collect())

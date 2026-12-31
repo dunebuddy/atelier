@@ -3,6 +3,8 @@ package br.com.atelier.companion.ui.components
 import android.graphics.BitmapFactory
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -125,15 +127,26 @@ private fun AnexoNaBandeja(anexo: AnexoRascunho, podeRemover: Boolean, remover: 
 }
 
 @Composable
-internal fun ChipAnexo(anexo: AnexoMensagem) {
+internal fun ChipAnexo(anexo: AnexoMensagem, onClick: (() -> Unit)? = null) {
+    val clicavel = onClick != null && (!anexo.caminho.isNullOrBlank() || anexo.nome.isNotBlank())
     Row(
-        Modifier.background(cores.surfaceRaised, formas.small).padding(horizontal = 8.dp, vertical = 5.dp),
+        Modifier.clip(formas.small)
+            .background(cores.surfaceRaised, formas.small)
+            .then(if (clicavel) Modifier.border(1.dp, cores.outline, formas.small).clickable(onClick = onClick!!) else Modifier)
+            .padding(horizontal = 8.dp, vertical = 5.dp)
+            .testTag("chip_anexo_${anexo.nome}"),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         IconeAnexo(anexo)
-        Text(anexo.nome, Modifier.weight(1f, fill = false), style = tipos.bodySmall,
-            maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(
+            anexo.nome,
+            Modifier.weight(1f, fill = false),
+            style = tipos.bodySmall,
+            color = if (clicavel) cores.link else cores.textPrimary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
         anexo.tamanhoBytes?.let {
             Text(formatarTamanhoAnexo(it), style = tipos.labelSmall, color = cores.textSecondary)
         }

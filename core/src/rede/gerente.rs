@@ -7703,6 +7703,7 @@ impl RedeGerente {
         let tx_out_cons = tx_out.clone();
         let derrubar_tx_cons = derrubar_tx.clone();
         let rota_ev = rota.clone();
+        let rota_log = rota.clone();
         let stream = conn.into_inner();
 
         let handle = tokio::spawn(async move {
@@ -8053,9 +8054,19 @@ impl RedeGerente {
                 rx_out,
                 tx_in,
             );
-            tokio::select! {
-                _ = loop_hb => {}
-                _ = derrubar_rx.changed() => {}
+            let motivo_fim: Result<(), String> = tokio::select! {
+                res = loop_hb => res.map_err(|e| e.to_string()),
+                _ = derrubar_rx.changed() => Err("cancelamento local (derrubada pelo atelier)".to_string()),
+            };
+            if par_papel == PapelDispositivo::Companion {
+                eprintln!(
+                    "atelier: companion canal {:?} encerrado (par {} conexão {} rota {}): {}",
+                    canal,
+                    abreviar_par_log(&par_pub),
+                    conn_id,
+                    rota_log,
+                    descrever_fim_canal(&motivo_fim),
+                );
             }
             consumidor.abort();
 
@@ -13405,6 +13416,7 @@ impl RedeGerente {
                 let g = Arc::clone(self);
                 let bid = workspace_id.clone();
                 let cu = conversa_uuid.clone();
+                let conversa_uuid_log = conversa_uuid.clone();
                 let prep = tokio::task::spawn_blocking(move || -> Result<(String, i64, i64, PapelDispositivo), String> {
                     let (reg, bancs, bloqueado) = g
                         .carregar_contexto_par_rpc_sync(&par_pub)
@@ -13446,6 +13458,7 @@ impl RedeGerente {
                         // + deltas compactos; as páginas anteriores vêm sob demanda por `conversa_historico_req`.
                         // `Par` não muda nada.
                         let para_companion = papel_assinante == PapelDispositivo::Companion;
+                        let origem_log = if para_companion { "companion" } else { "par" };
                         let assinatura = if para_companion {
                             crate::conversa::assinar_conversa_remota_com(
                                 &caminho,
@@ -13476,16 +13489,14 @@ impl RedeGerente {
 
                                     // M7: Envia foto inicial (`op: "tudo"`) imediatamente ao assinante
                                     // para sincronizar o quadro sem lacunas!
-                                    let quadro_inicial = MensagemRpc::ConversaStreaming {
-                                        workspace_id: bid_ev.clone(),
-                                        conversa_uuid: cu_ev.clone(),
-                                        mandatario_geracao: geracao_atual,
-                                        evento: foto_inicial,
-                                    };
                                     let mut envio_ok = true;
-                                    if let Ok(bytes) = serde_json::to_vec(&quadro_inicial)
+                                    if let Some(bytes) =
+                                        serializar_quadro_streaming(&bid_ev, &cu_ev, geracao_atual, foto_inicial)
                                         && tx_stream.send(bytes).await.is_err()
                                     {
+                                        eprintln!(
+                                            "atelier: {origem_log} assinatura cancelada (conversa {cu_ev}): fila de saída fechada ao enviar o snapshot"
+                                        );
                                         envio_ok = false;
                                     }
 
@@ -13516,42 +13527,47 @@ impl RedeGerente {
                                                 {
                                                     geracao_atual = g;
                                                 }
-                                                let quadro = MensagemRpc::ConversaStreaming {
-                                                    workspace_id: bid_ev.clone(),
-                                                    conversa_uuid: cu_ev.clone(),
-                                                    mandatario_geracao: geracao_atual,
-                                                    evento,
-                                                };
-                                                let Ok(bytes) = serde_json::to_vec(&quadro) else {
+                                                let Some(bytes) =
+                                                    serializar_quadro_streaming(&bid_ev, &cu_ev, geracao_atual, evento)
+                                                else {
                                                     continue;
                                                 };
                                                 if tx_stream.send(bytes).await.is_err() {
+                                                    eprintln!(
+                                                        "atelier: {origem_log} assinatura cancelada (conversa {cu_ev}): fila de saída fechada"
+                                                    );
                                                     break;
                                                 }
                                             }
-                                            Err(broadcast::error::RecvError::Lagged(_)) => {
-                                                let quadro = MensagemRpc::ConversaStreaming {
-                                                    workspace_id: bid_ev.clone(),
-                                                    conversa_uuid: cu_ev.clone(),
-                                                    mandatario_geracao: geracao_atual,
-                                                    evento: json!({ "op": "atrasou" }),
-                                                };
-                                                if let Ok(bytes) = serde_json::to_vec(&quadro)
-                                                    && tx_stream.send(bytes).await.is_err()
+                                            Err(broadcast::error::RecvError::Lagged(perdidos)) => {
+                                                eprintln!(
+                                                    "atelier: {origem_log} assinatura atrasou (conversa {cu_ev}): {perdidos} eventos perdidos; o app precisa recarregar"
+                                                );
+                                                if let Some(bytes) = serializar_quadro_streaming(
+                                                    &bid_ev,
+                                                    &cu_ev,
+                                                    geracao_atual,
+                                                    json!({ "op": "atrasou" }),
+                                                ) && tx_stream.send(bytes).await.is_err()
                                                 {
+                                                    eprintln!(
+                                                        "atelier: {origem_log} assinatura cancelada (conversa {cu_ev}): fila de saída fechada ao avisar atraso"
+                                                    );
                                                     break;
                                                 }
                                             }
                                             Err(broadcast::error::RecvError::Closed) => {
                                                 // Sinaliza ao assinante (Companion/Par) que o canal fechou e precisa
                                                 // re-assinar/recarregar o snapshot, em vez de morrer em silêncio.
-                                                let quadro = MensagemRpc::ConversaStreaming {
-                                                    workspace_id: bid_ev.clone(),
-                                                    conversa_uuid: cu_ev.clone(),
-                                                    mandatario_geracao: geracao_atual,
-                                                    evento: json!({ "op": "atrasou" }),
-                                                };
-                                                if let Ok(bytes) = serde_json::to_vec(&quadro) {
+                                                eprintln!(
+                                                    "atelier: {origem_log} assinatura encerrada (conversa {cu_ev}): canal de eventos da conversa fechou"
+                                                );
+                                                if let Some(bytes) = serializar_quadro_streaming(
+                                                    &bid_ev,
+                                                    &cu_ev,
+                                                    geracao_atual,
+                                                    json!({ "op": "atrasou" }),
+                                                ) {
                                                     let _ = tx_stream.send(bytes).await;
                                                 }
                                                 break;
@@ -13582,6 +13598,10 @@ impl RedeGerente {
                                     })
                                     .await;
                                     if !matches!(recheck, Ok(Ok(_))) {
+                                        eprintln!(
+                                            "atelier: companion assinatura cancelada (par {}, conversa {conversa_uuid_log}): workspace deixou de ser autorizado",
+                                            abreviar_par_log(&par_pub)
+                                        );
                                         let mut mapa = self
                                             .assinaturas_rpc
                                             .lock()
@@ -13595,6 +13615,10 @@ impl RedeGerente {
                                 let _ = pronto_tx.send(());
                             }
                             Err(e) => {
+                                eprintln!(
+                                    "atelier: {origem_log} conversa_assinar falhou (par {}, conversa {conversa_uuid_log}): {e}",
+                                    abreviar_par_log(&par_pub)
+                                );
                                 if let Ok(b) = serde_json::to_vec(&MensagemControleRede::ErroControle {
                                     mensagem: format!("falha ao assinar conversa: {e}"),
                                 }) {
@@ -13604,6 +13628,10 @@ impl RedeGerente {
                         }
                     }
                     Ok(Err(e)) => {
+                        eprintln!(
+                            "atelier: rpc conversa_assinar recusado (par {}, conversa {conversa_uuid_log}): {e}",
+                            abreviar_par_log(&par_pub)
+                        );
                         if let Ok(b) = serde_json::to_vec(&MensagemControleRede::ErroControle {
                             mensagem: e,
                         }) {
@@ -13611,6 +13639,10 @@ impl RedeGerente {
                         }
                     }
                     Err(e) => {
+                        eprintln!(
+                            "atelier: rpc conversa_assinar falhou internamente (par {}, conversa {conversa_uuid_log}): {e}",
+                            abreviar_par_log(&par_pub)
+                        );
                         if let Ok(b) = serde_json::to_vec(&MensagemControleRede::ErroControle {
                             mensagem: format!("erro interno em ConversaAssinar: {e}"),
                         }) {
@@ -13660,6 +13692,8 @@ impl RedeGerente {
                 let req_u = request_uuid.clone();
                 let bid = workspace_id.clone();
                 let cu = conversa_uuid.clone();
+                let nome_acao_log = acao.nome_acao();
+                let conversa_uuid_cmd_log = conversa_uuid.clone();
                 let acao_val = acao.clone();
                 let sig_val = assinatura_permissao.clone();
                 let sig_v2_val = assinatura_permissao_v2.clone();
@@ -14007,8 +14041,8 @@ impl RedeGerente {
                 })
                 .await;
 
-                let resposta = match decisao {
-                    Ok(DecisaoCmdRpc::ResponderImediato(r)) => r,
+                let (origem_log, resposta) = match decisao {
+                    Ok(DecisaoCmdRpc::ResponderImediato(r)) => ("rpc", r),
                     Ok(DecisaoCmdRpc::Despachar {
                         caminho,
                         conversa_id,
@@ -14016,6 +14050,7 @@ impl RedeGerente {
                         anexos: anexos_desp,
                         ids_anexos,
                     }) => {
+                        let origem = if papel == PapelDispositivo::Companion { "companion" } else { "par" };
                         let res_exec: Result<(), (Option<&'static str>, String)> = match acao {
                             AcaoConversaRemota::Responder { evento, valor } => {
                                 match usize::try_from(evento) {
@@ -14211,19 +14246,35 @@ impl RedeGerente {
                         })
                         .await;
 
-                        resp
+                        (origem, resp)
                     }
-                    Err(e) => MensagemRpc::ConversaCmdResp {
-                        request_uuid,
-                        ok: false,
-                        erro: Some(format!("erro interno em ConversaCmd: {e}")),
-                        codigo: Some("erro_interno".into()),
-                        duplicata: false,
-                        nova_geracao: None,
-                        novo_mandatario_device_id: None,
-                    },
+                    Err(e) => (
+                        "rpc",
+                        MensagemRpc::ConversaCmdResp {
+                            request_uuid,
+                            ok: false,
+                            erro: Some(format!("erro interno em ConversaCmd: {e}")),
+                            codigo: Some("erro_interno".into()),
+                            duplicata: false,
+                            nova_geracao: None,
+                            novo_mandatario_device_id: None,
+                        },
+                    ),
                 };
 
+                // recusas ficam no erros.log com `request_uuid` e código, NUNCA o texto da mensagem
+                if let MensagemRpc::ConversaCmdResp { request_uuid, ok: false, codigo, erro, .. } = &resposta {
+                    eprintln!(
+                        "atelier: {origem_log} conversa_cmd '{nome_acao_log}' recusado (par {}, conversa {conversa_uuid_cmd_log}, request {request_uuid}): código={} {}",
+                        abreviar_par_log(&par_pub),
+                        codigo.as_deref().unwrap_or("-"),
+                        if codigo.as_deref() == Some("erro_ator") {
+                            String::new()
+                        } else {
+                            format!("motivo={}", erro.as_deref().unwrap_or("-").chars().take(160).collect::<String>())
+                        },
+                    );
+                }
                 if let Ok(bytes) = serde_json::to_vec(&resposta) {
                     let _ = tx_out.send(bytes).await;
                 }
@@ -17862,6 +17913,96 @@ impl Drop for ReservaEmVoo<'_> {
 
 /// A rede conhece o dono: grava o `dono_id` local no `atelier.db` da bancada, para a quarentena saber
 /// distinguir o arquivo de terceiro do nosso. Só escreve quando o valor muda.
+/// Serializa um quadro `conversa_streaming` garantindo que o frame (JSON + 1 byte de tag) fique estritamente abaixo
+/// de `TETO_QUADRO_STREAMING_COMPANION` (< `LIMITE_FRAME_PADRAO`): acima de 4 MiB o transporte rejeita o frame e
+/// derruba a conexão inteira. Quadro grande demais é reduzido (e logado), nunca descartado em silêncio.
+fn serializar_quadro_streaming(
+    workspace_id: &str,
+    conversa_uuid: &str,
+    mandatario_geracao: i64,
+    evento: Value,
+) -> Option<Vec<u8>> {
+    let mut quadro = MensagemRpc::ConversaStreaming {
+        workspace_id: workspace_id.to_string(),
+        conversa_uuid: conversa_uuid.to_string(),
+        mandatario_geracao,
+        evento,
+    };
+    let bytes = match serde_json::to_vec(&quadro) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("atelier: conversa_streaming não serializou (conversa {conversa_uuid}): {e}");
+            return None;
+        }
+    };
+    if bytes.len() < companion_rpc::TETO_QUADRO_STREAMING_COMPANION {
+        return Some(bytes);
+    }
+    let bruto = bytes.len();
+    let MensagemRpc::ConversaStreaming { evento, .. } = &mut quadro else { return Some(bytes) };
+    let op = evento["op"].as_str().unwrap_or("?").to_string();
+    // tamanho do envelope: o quadro sem o evento
+    let envelope = bruto.saturating_sub(serde_json::to_vec(&*evento).map(|b| b.len()).unwrap_or(0));
+    let orcamento = companion_rpc::TETO_QUADRO_STREAMING_COMPANION.saturating_sub(envelope + 64);
+    companion_rpc::limitar_evento_streaming_companion(evento, orcamento);
+    match serde_json::to_vec(&quadro) {
+        Ok(b) if b.len() < companion_rpc::TETO_QUADRO_STREAMING_COMPANION => {
+            eprintln!(
+                "atelier: conversa_streaming op={op} reduzido de {bruto} para {} bytes (conversa {conversa_uuid}, teto {})",
+                b.len(),
+                companion_rpc::TETO_QUADRO_STREAMING_COMPANION
+            );
+            Some(b)
+        }
+        Ok(b) => {
+            eprintln!(
+                "atelier: conversa_streaming op={op} segue com {} bytes após reduzir; quadro descartado (conversa {conversa_uuid})",
+                b.len()
+            );
+            None
+        }
+        Err(e) => {
+            eprintln!("atelier: conversa_streaming não serializou após reduzir (conversa {conversa_uuid}): {e}");
+            None
+        }
+    }
+}
+
+/// Par abreviado (8 primeiros hex da chave pública) para o `erros.log`: identifica sem expor a chave inteira.
+fn abreviar_par_log(par_pub: &[u8; 32]) -> String {
+    hex_minusculo(&par_pub[..4])
+}
+
+/// Descreve, para o `erros.log`, por que o loop de heartbeat de um canal terminou. Só devolve o motivo técnico do
+/// transporte (nunca texto de mensagem, token ou segredo).
+fn descrever_fim_canal(fim: &Result<(), String>) -> String {
+    let Err(m) = fim else {
+        return "fechado sem erro (EOF do par ou fila de saída encerrada)".to_string();
+    };
+    let baixo = m.to_lowercase();
+    let classe = if baixo.contains("heartbeat expirado") {
+        "timeout de leitura (heartbeat sem resposta)"
+    } else if baixo.contains("tempo esgotado ao escrever") {
+        "timeout de escrita (par não drenou o frame a tempo)"
+    } else if baixo.contains("frame excede limite") {
+        "frame de saída acima do limite (rejeitado antes de enviar)"
+    } else if baixo.contains("frame recebido excede") {
+        "frame recebido acima do limite"
+    } else if baixo.contains("connection reset") || baixo.contains("broken pipe") {
+        "reset da conexão pelo par"
+    } else if baixo.contains("eof") || baixo.contains("end of file") {
+        "EOF (par fechou a conexão)"
+    } else if baixo.contains("cancelamento local") {
+        "cancelamento local"
+    } else if baixo.contains("tag de quadro") || baixo.contains("quadro") {
+        "erro de protocolo (quadro inválido)"
+    } else {
+        "erro de transporte"
+    };
+    let detalhe: String = m.chars().take(200).collect();
+    format!("{classe} — {detalhe}")
+}
+
 fn registrar_dono_local_no_workspace(conn: &Connection, dono_id: &str) {
     if crate::sync::quarentena::ler_dono_local(conn).ok().flatten().as_deref() == Some(dono_id) {
         return;

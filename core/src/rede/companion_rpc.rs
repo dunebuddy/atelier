@@ -2268,6 +2268,119 @@ const MAX_BYTES_CAMPO_AUXILIAR: usize = 128 * 1024;
 const CAMPOS_PROTEGIDOS_COMPANION: [&str; 9] =
     ["texto", "spec", "resposta", "anexos", "dispensada", "ignorada", "nivel", "titulo", "comando"];
 
+/// Teto rígido do JSON de qualquer quadro `conversa_streaming` enviado ao Companion (+1 byte da tag do transporte).
+/// Fica bem abaixo de `LIMITE_FRAME_PADRAO` (4 MiB): um frame acima dele faz o transporte derrubar a conexão inteira.
+pub const TETO_QUADRO_STREAMING_COMPANION: usize = 3_500_000;
+/// Folga reservada ao envelope (`workspace_id`, `conversa_uuid`, geração, tag) quando só se conhece o `evento`.
+pub const RESERVA_ENVELOPE_STREAMING_COMPANION: usize = 16 * 1024;
+/// Teto de um único evento compactado (texto/saída/anexo gigante é cortado com marca, a estrutura é preservada).
+pub const MAX_BYTES_EVENTO_COMPANION: usize = 1_000_000;
+/// Orçamento das perguntas abertas antigas anexadas à foto inicial (ficam as mais recentes).
+const MAX_BYTES_ABERTAS_COMPANION: usize = 600_000;
+/// Chaves de conteúdo binário inline que nunca vão no histórico/snapshot do Companion (ele baixa por `caminho`).
+const CAMPOS_BINARIOS_ANEXO: [&str; 2] = ["base64", "dados_b64"];
+
+fn tamanho_json_companion(v: &Value) -> usize {
+    serde_json::to_vec(v).map(|b| b.len()).unwrap_or(usize::MAX)
+}
+
+fn maior_string_json(v: &Value) -> usize {
+    match v {
+        Value::String(s) => s.len(),
+        Value::Array(a) => a.iter().map(maior_string_json).max().unwrap_or(0),
+        Value::Object(m) => m.values().map(maior_string_json).max().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn achar_string_mut(v: &mut Value, len: usize) -> Option<&mut String> {
+    match v {
+        Value::String(s) => (s.len() == len).then_some(s),
+        Value::Array(a) => a.iter_mut().find_map(|x| achar_string_mut(x, len)),
+        Value::Object(m) => m.values_mut().find_map(|x| achar_string_mut(x, len)),
+        _ => None,
+    }
+}
+
+/// Corta, da maior para a menor, as strings do JSON até a serialização caber em `max` bytes. Preserva a estrutura
+/// (chaves, `tipo`, `seq`) e a fronteira UTF-8. `false` se nem assim coube (muitas strings pequenas).
+fn reduzir_json_ao_teto(v: &mut Value, max: usize) -> bool {
+    for _ in 0..512 {
+        let tam = tamanho_json_companion(v);
+        if tam <= max {
+            return true;
+        }
+        let excesso = tam - max;
+        let maior = maior_string_json(v);
+        if maior <= 256 {
+            return false;
+        }
+        let Some(s) = achar_string_mut(v, maior) else { return false };
+        let novo = maior.saturating_sub(excesso + 32).max(128);
+        *s = cortar_texto_companion(s, novo);
+    }
+    tamanho_json_companion(v) <= max
+}
+
+/// Garante que o `evento` de um quadro `conversa_streaming` serializa em no máximo `orcamento` bytes.
+/// Num `op: "tudo"` tira primeiro os eventos mais antigos da página (mantém as perguntas abertas e os mais recentes,
+/// ajustando `primeiro_seq` e `tem_mais`); depois corta as maiores strings. Devolve `true` se alterou algo.
+pub fn limitar_evento_streaming_companion(evento: &mut Value, orcamento: usize) -> bool {
+    let mut total = tamanho_json_companion(evento);
+    if total <= orcamento {
+        return false;
+    }
+    if evento["op"] == "tudo"
+        && let Some(primeiro) = evento["primeiro_seq"].as_i64()
+        && let Some(arr) = evento.get_mut("eventos").and_then(Value::as_array_mut)
+    {
+        let primeiro_idx = arr.iter().position(|e| e["seq"].as_i64().is_some_and(|q| q >= primeiro)).unwrap_or(arr.len());
+        let mut remover = 0usize;
+        // o fundo do vetor (mais novo) é o último a sair: sempre sobra ao menos 1 evento da página contínua
+        while primeiro_idx + remover + 1 < arr.len() && total > orcamento {
+            total = total.saturating_sub(tamanho_json_companion(&arr[primeiro_idx + remover]) + 1);
+            remover += 1;
+        }
+        if remover > 0 {
+            arr.drain(primeiro_idx..primeiro_idx + remover);
+            let novo_primeiro = arr.get(primeiro_idx).and_then(|e| e["seq"].as_i64());
+            if let Some(n) = novo_primeiro {
+                evento["primeiro_seq"] = json!(n);
+            }
+            evento["tem_mais"] = json!(true);
+        }
+    }
+    if reduzir_json_ao_teto(evento, orcamento) {
+        return true;
+    }
+    if evento["op"] == "tudo" {
+        evento["eventos"] = json!([]);
+        evento["tem_mais"] = json!(true);
+        if let Some(o) = evento.as_object_mut() {
+            o.remove("primeiro_seq");
+        }
+        if reduzir_json_ao_teto(evento, orcamento) {
+            return true;
+        }
+    }
+    *evento = json!({ "op": "atrasou" });
+    true
+}
+
+/// Junta as perguntas abertas antigas à frente da página, respeitando [`MAX_BYTES_ABERTAS_COMPANION`]
+/// (se estourar, ficam as mais recentes).
+fn anexar_abertas_companion(mut abertas: Vec<Value>, fatia: &mut Vec<Value>) {
+    let mut bytes: usize = abertas.iter().map(|a| tamanho_json_companion(a) + 1).sum();
+    while bytes > MAX_BYTES_ABERTAS_COMPANION && abertas.len() > 1 {
+        bytes = bytes.saturating_sub(tamanho_json_companion(&abertas[0]) + 1);
+        abertas.remove(0);
+    }
+    if !abertas.is_empty() {
+        abertas.append(fatia);
+        *fatia = abertas;
+    }
+}
+
 /// Corta `s` em no máximo `max` bytes, sem partir um caractere, e marca o corte.
 fn cortar_texto_companion(s: &str, max: usize) -> String {
     if s.len() <= max {
@@ -2316,10 +2429,26 @@ pub fn compactar_evento_companion(seq: usize, ev: &Value) -> Option<Value> {
                 _ => true,
             }
         });
+        if let Some(Value::Array(anexos)) = m.get_mut("anexos") {
+            for a in anexos.iter_mut().filter_map(Value::as_object_mut) {
+                for k in CAMPOS_BINARIOS_ANEXO {
+                    a.remove(k);
+                }
+            }
+        }
         m
     };
     saida.insert("seq".to_string(), json!(seq as i64));
-    Some(Value::Object(saida))
+    let mut compacto = Value::Object(saida);
+    if !reduzir_json_ao_teto(&mut compacto, MAX_BYTES_EVENTO_COMPANION) {
+        // pior caso (milhares de campos pequenos): fica só o esqueleto do evento
+        let mut minimo = json!({ "tipo": tipo, "seq": seq as i64, "truncado": true });
+        if let Some(t) = compacto["texto"].as_str() {
+            minimo["texto"] = json!(cortar_texto_companion(t, 4096));
+        }
+        compacto = minimo;
+    }
+    Some(compacto)
 }
 
 /// Conta como "mensagem visível" na cota da página. Pergunta dispensada sem resposta
@@ -2404,14 +2533,11 @@ pub fn fatiar_pagina_companion_com_base(
         .any(|i| compactar_evento_companion(base_seq + i, &eventos[i]).is_some_and(|c| evento_visivel_companion(&c)));
     let tem_mais = tem_mais_local || tem_mais_antes;
     if antes_de.is_none() {
-        let mut abertas: Vec<Value> = (0..corte_local)
+        let abertas: Vec<Value> = (0..corte_local)
             .filter(|&i| pergunta_aberta_companion(&eventos[i]))
             .filter_map(|i| compactar_evento_companion(base_seq + i, &eventos[i]))
             .collect();
-        if !abertas.is_empty() {
-            abertas.append(&mut fatia);
-            fatia = abertas;
-        }
+        anexar_abertas_companion(abertas, &mut fatia);
     }
     (fatia, tem_mais, primeiro_seq)
 }
@@ -2509,15 +2635,12 @@ fn fatiar_pagina_companion_sqlite(
     if antes_de.is_none() && corte > 0 {
         let abertas_raw = crate::conversa::banco::perguntas_abertas_antes_de(conn, conv_id, corte)
             .map_err(|e| e.to_string())?;
-        let mut abertas: Vec<Value> = abertas_raw
+        let abertas: Vec<Value> = abertas_raw
             .into_iter()
             .filter(|(_, ev)| pergunta_aberta_companion(ev))
             .filter_map(|(seq, ev)| compactar_evento_companion(seq as usize, &ev))
             .collect();
-        if !abertas.is_empty() {
-            abertas.append(&mut fatia);
-            fatia = abertas;
-        }
+        anexar_abertas_companion(abertas, &mut fatia);
     }
     Ok((fatia, tem_mais, primeiro_seq))
 }
@@ -2566,6 +2689,13 @@ pub fn preencher_foto_para_companion(
                 o.remove("primeiro_seq");
             }
         }
+    }
+    // página + perguntas abertas + meta/fila nunca passam do teto (o envelope é coberto pela reserva)
+    if limitar_evento_streaming_companion(
+        foto,
+        TETO_QUADRO_STREAMING_COMPANION - RESERVA_ENVELOPE_STREAMING_COMPANION,
+    ) {
+        eprintln!("atelier: companion snapshot 'tudo' reduzido para caber no teto de quadro");
     }
 }
 
@@ -3834,10 +3964,28 @@ impl RedeGerente {
             (_, msg) => g.responder_rpc_companion_sync(par_pub, msg),
         })
         .await;
-        if let Ok(Some(r)) = resp
-            && let Ok(bytes) = serde_json::to_vec(&r)
-        {
-            let _ = tx_out.send(bytes).await;
+        if let Ok(Some(r)) = resp {
+            if let MensagemRpc::CompanionHelloResp { ok, rota, capacidades, workspaces_autorizados, erro, .. } = &r {
+                // só metadados da sessão: nunca texto de mensagem, token ou segredo
+                if *ok {
+                    eprintln!(
+                        "atelier: companion autenticado (par {}, rota {}, {} capacidades, {} bancadas)",
+                        super::transporte::hex_minusculo(&par_pub[..4]),
+                        if rota.is_empty() { "?" } else { rota.as_str() },
+                        capacidades.len(),
+                        workspaces_autorizados.len(),
+                    );
+                } else {
+                    eprintln!(
+                        "atelier: companion hello recusado (par {}): {}",
+                        super::transporte::hex_minusculo(&par_pub[..4]),
+                        erro.as_deref().unwrap_or("sem motivo"),
+                    );
+                }
+            }
+            if let Ok(bytes) = serde_json::to_vec(&r) {
+                let _ = tx_out.send(bytes).await;
+            }
         }
     }
 
@@ -4498,6 +4646,121 @@ mod testes {
         json!({ "tipo": "ferramenta", "id": id, "titulo": "Edit", "kind": "edit", "nome": "Edit", "status": "completed",
                 "locais": ["a.rs"], "agente": "claude", "saida": "x".repeat(kb * 1024),
                 "diffs": [{ "caminho": "a.rs", "antes": "y".repeat(kb * 512), "depois": "z".repeat(kb * 512) }] })
+    }
+
+    /// Bytes do frame de transporte (JSON do quadro + 1 byte de tag) de um `conversa_streaming` com este evento.
+    fn tamanho_frame_streaming(evento: Value) -> usize {
+        let quadro = MensagemRpc::ConversaStreaming {
+            workspace_id: "ws-123".to_string(),
+            conversa_uuid: "11111111-2222-3333-4444-555555555555".to_string(),
+            mandatario_geracao: 7,
+            evento,
+        };
+        serde_json::to_vec(&quadro).unwrap().len() + 1
+    }
+
+    fn foto_com_eventos(eventos: Vec<Value>) -> Value {
+        let mut foto = json!({
+            "op": "tudo",
+            "eventos": eventos,
+            "meta": { "agente": "claude" },
+            "conversa": { "agente": "claude", "mandatario_geracao": 7 },
+            "fila": [],
+        });
+        enxugar_foto_para_companion(&mut foto);
+        foto
+    }
+
+    #[test]
+    fn quadro_tudo_com_anexo_base64_de_3_2_mb_cabe_no_teto_sem_base64_inline() {
+        use super::super::transporte::LIMITE_FRAME_PADRAO;
+        let b64 = "A".repeat(3_200_000);
+        let ev = json!({ "tipo": "usuario", "texto": "olha isso", "anexos": [
+            { "nome": "foto.png", "tipo": "imagem", "caminho": "anexos/foto.png", "tamanho": 2_400_000, "mime": "image/png", "base64": b64 }
+        ] });
+        let c = compactar_evento_companion(0, &ev).unwrap();
+        let a = &c["anexos"][0];
+        assert!(a.get("base64").is_none(), "o base64 inline nunca vai ao Companion");
+        assert_eq!(a["nome"], json!("foto.png"));
+        assert_eq!(a["tipo"], json!("imagem"));
+        assert_eq!(a["caminho"], json!("anexos/foto.png"));
+
+        let foto = foto_com_eventos(vec![ev]);
+        let tam = tamanho_frame_streaming(foto.clone());
+        assert!(tam <= TETO_QUADRO_STREAMING_COMPANION, "{tam}");
+        assert!(tam < LIMITE_FRAME_PADRAO, "{tam}");
+        assert!(!foto.to_string().contains("\"base64\""));
+        assert_eq!(foto["eventos"][0]["anexos"][0]["caminho"], json!("anexos/foto.png"));
+        assert_eq!(foto["eventos"][0]["seq"], json!(0));
+    }
+
+    #[test]
+    fn quadro_tudo_com_texto_gigante_de_5_mb_cabe_no_teto_e_preserva_seq_e_tipo() {
+        use super::super::transporte::LIMITE_FRAME_PADRAO;
+        // acentos: o corte precisa respeitar a fronteira UTF-8
+        let enorme = "ação ".repeat(1_100_000);
+        assert!(enorme.len() > 5_000_000);
+        let foto = foto_com_eventos(vec![texto(&enorme)]);
+        let tam = tamanho_frame_streaming(foto.clone());
+        assert!(tam <= TETO_QUADRO_STREAMING_COMPANION, "{tam}");
+        assert!(tam < LIMITE_FRAME_PADRAO, "{tam}");
+        let e = &foto["eventos"][0];
+        assert_eq!(e["tipo"], json!("texto"));
+        assert_eq!(e["seq"], json!(0));
+        assert!(e["texto"].as_str().unwrap().ends_with("[cortado]"));
+        // delta incremental (`op: "ev"`) tem o mesmo teto
+        let c = compactar_evento_companion(3, &texto(&enorme)).unwrap();
+        let delta = json!({ "op": "ev", "i": 3, "ev": c });
+        assert!(tamanho_frame_streaming(delta) < LIMITE_FRAME_PADRAO);
+    }
+
+    #[test]
+    fn quadro_tudo_com_perguntas_abertas_e_eventos_grandes_segue_abaixo_do_limite() {
+        use super::super::transporte::LIMITE_FRAME_PADRAO;
+        let mut eventos: Vec<Value> = Vec::new();
+        // perguntas abertas antigas, cada uma com spec pesado
+        for i in 0..6 {
+            eventos.push(json!({ "tipo": "pergunta", "titulo": format!("p{i}"), "spec": { "texto": "q".repeat(400_000) },
+                                 "resposta": null }));
+        }
+        // histórico recente: textos enormes (cada um estoura boa parte do orçamento da página)
+        for i in 0..20 {
+            eventos.push(usuario(&format!("pergunta {i}")));
+            eventos.push(texto(&"r".repeat(900_000)));
+        }
+        let foto = foto_com_eventos(eventos);
+        let tam = tamanho_frame_streaming(foto.clone());
+        assert!(tam <= TETO_QUADRO_STREAMING_COMPANION, "{tam}");
+        assert!(tam < LIMITE_FRAME_PADRAO, "{tam}");
+        let pagina = foto["eventos"].as_array().unwrap();
+        assert!(pagina.iter().any(|e| e["tipo"] == "pergunta"), "as perguntas abertas ficam");
+        let ultimo = pagina.last().unwrap();
+        assert_eq!(ultimo["seq"], json!(6 + 39), "o evento mais recente fica");
+        let seqs: Vec<i64> = pagina.iter().map(|e| e["seq"].as_i64().unwrap()).collect();
+        assert!(seqs.windows(2).all(|w| w[0] < w[1]), "{seqs:?}");
+        assert_eq!(foto["tem_mais"], json!(true));
+    }
+
+    #[test]
+    fn limitar_evento_tira_antigos_da_pagina_e_reajusta_primeiro_seq() {
+        let mut foto = json!({
+            "op": "tudo", "tem_mais": false, "primeiro_seq": 10,
+            "eventos": [
+                { "tipo": "pergunta", "seq": 2, "resposta": null },
+                { "tipo": "texto", "seq": 10, "texto": "a".repeat(2_000) },
+                { "tipo": "texto", "seq": 11, "texto": "b".repeat(2_000) },
+                { "tipo": "texto", "seq": 12, "texto": "c".repeat(2_000) },
+            ],
+        });
+        assert!(limitar_evento_streaming_companion(&mut foto, 2_800));
+        let seqs: Vec<i64> = foto["eventos"].as_array().unwrap().iter().map(|e| e["seq"].as_i64().unwrap()).collect();
+        assert_eq!(seqs, vec![2, 12], "fica a pergunta aberta e o mais novo");
+        assert_eq!(foto["primeiro_seq"], json!(12));
+        assert_eq!(foto["tem_mais"], json!(true));
+        assert!(foto.to_string().len() <= 2_800);
+        // dentro do orçamento: não mexe
+        let mut pequeno = json!({ "op": "tudo", "eventos": [] });
+        assert!(!limitar_evento_streaming_companion(&mut pequeno, 1_000));
     }
 
     #[test]

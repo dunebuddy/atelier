@@ -5441,3 +5441,63 @@ async fn e2e_49_ditado_descartado_em_kill_switch_desconexao_e_revogacao() {
     assert!(c.no_c.gerente.conectar_par(c.no_a.addr(), CanalTransporte::Urgente).await.is_err(), "revogado não conecta");
     c.encerrar().await;
 }
+
+// ============================================================================================================
+// 50. `conversa_cmd` `enviar` com o mesmo `request_uuid` é idempotente e o hello anuncia upload e ditado nativo
+// ============================================================================================================
+
+#[tokio::test]
+async fn e2e_50_enviar_com_mesmo_request_uuid_e_idempotente_e_hello_anuncia_upload_e_ditado() {
+    instalar_agente_falso_claude();
+    let mut c = montar("e50", true).await;
+    let (cid, uuid) = c.conversa(&c.banc.clone(), "Idempotente", &[]);
+    let bid = c.bid.clone();
+
+    let h = c
+        .cli()
+        .chamar(
+            json!({ "tipo": "companion_hello", "request_uuid": req_id(), "protocolo_versao": 1, "app_versao": "0.9.2",
+                    "device_id": "d", "bancadas_solicitadas": [] }),
+            "companion_hello_resp",
+        )
+        .await;
+    assert_eq!(h["ok"], json!(true), "{h}");
+    let caps = h["capacidades"].as_array().unwrap();
+    for cap in ["conversa_upload_anexo", "companion_ditado_nativo"] {
+        assert!(caps.contains(&json!(cap)), "o hello precisa anunciar {cap}: {h}");
+    }
+
+    let req = req_id();
+    let texto = "mensagem-idempotente-e50";
+    let pedido = json!({ "tipo": "conversa_cmd", "request_uuid": req, "bancada_id": bid, "conversa_uuid": uuid,
+                         "geracao_esperada": 1,
+                         "acao": { "acao": "enviar", "texto": texto, "anexos_uuids": [], "referencias": [] } });
+    let r1 = c.cli().chamar(pedido.clone(), "conversa_cmd_resp").await;
+    assert_eq!((r1["ok"].clone(), r1["duplicata"].clone()), (json!(true), json!(false)), "{r1}");
+    // a resposta se perdeu: o app repete o mesmo pedido (mesmo request_uuid), mesmo duas vezes
+    for _ in 0..2 {
+        let r = c.cli().chamar(pedido.clone(), "conversa_cmd_resp").await;
+        assert_eq!(r["ok"], json!(true), "o retry devolve ok: {r}");
+        assert_eq!(r["duplicata"], json!(true), "{r}");
+        assert_eq!(r["request_uuid"], json!(req), "{r}");
+    }
+
+    let caminho = c.banc.caminho.clone();
+    let inicio = Instant::now();
+    loop {
+        let (_, eventos) = conversa::resumo_para_rpc(&caminho, cid).unwrap();
+        if eventos.iter().any(|e| e["tipo"] == "usuario" && e["texto"] == texto) {
+            break;
+        }
+        assert!(inicio.elapsed() < Duration::from_secs(10), "a mensagem não chegou à conversa");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // dá tempo de um eventual envio duplicado aparecer, e confere que a mensagem entrou uma única vez
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (_, eventos) = conversa::resumo_para_rpc(&caminho, cid).unwrap();
+    let n = eventos.iter().filter(|e| e["tipo"] == "usuario" && e["texto"] == texto).count();
+    assert_eq!(n, 1, "o retry não duplica a mensagem: {eventos:?}");
+
+    conversa::enviar_cmd(&caminho, cid, Cmd::Encerrar).unwrap();
+    c.encerrar().await;
+}

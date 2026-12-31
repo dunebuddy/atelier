@@ -87,18 +87,37 @@ jobs:
           distribution: temurin
           java-version: 17
 
-      - uses: android-actions/setup-android@v3
-
       - name: Instalar Android NDK e Build Tools (16 KiB)
         shell: bash
         run: |
-          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
-          [ -n "$sdk_root" ] || { echo "ANDROID_HOME/ANDROID_SDK_ROOT não definido"; exit 1; }
-          yes | sdkmanager --licenses >/dev/null 2>&1 || true
-          sdkmanager "ndk;28.0.13004108" "build-tools;35.0.0" "platforms;android-35"
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          [ -d "$sdk_root" ] || { echo "Android SDK não encontrado em $sdk_root"; exit 1; }
+
+          sdkmanager=""
+          if [ -x "$sdk_root/cmdline-tools/latest/bin/sdkmanager" ]; then
+            sdkmanager="$sdk_root/cmdline-tools/latest/bin/sdkmanager"
+          else
+            candidato=$(ls -1 "$sdk_root"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | sort -V | tail -n1 || true)
+            if [ -n "$candidato" ] && [ -x "$candidato" ]; then
+              sdkmanager="$candidato"
+            elif command -v sdkmanager >/dev/null 2>&1; then
+              sdkmanager="$(command -v sdkmanager)"
+            fi
+          fi
+          [ -n "$sdkmanager" ] || { echo "sdkmanager não encontrado em $sdk_root/cmdline-tools nem no PATH"; exit 1; }
+
+          (yes || true) | "$sdkmanager" --sdk_root="$sdk_root" --licenses >/dev/null 2>&1 || true
+          "$sdkmanager" --sdk_root="$sdk_root" "ndk;28.0.13004108" "build-tools;35.0.0" "platforms;android-35" "platform-tools"
+
           [ -d "$sdk_root/ndk/28.0.13004108" ] || { echo "NDK não instalado em $sdk_root/ndk/28.0.13004108"; exit 1; }
+          [ -x "$sdk_root/build-tools/35.0.0/zipalign" ] || { echo "zipalign não encontrado em $sdk_root/build-tools/35.0.0/zipalign"; exit 1; }
+          [ -x "$sdk_root/build-tools/35.0.0/apksigner" ] || { echo "apksigner não encontrado em $sdk_root/build-tools/35.0.0/apksigner"; exit 1; }
+
           echo "ANDROID_HOME=$sdk_root" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$sdk_root" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=$sdk_root/ndk/28.0.13004108" >> "$GITHUB_ENV"
+          dirname "$sdkmanager" >> "$GITHUB_PATH"
+          echo "$sdk_root/platform-tools" >> "$GITHUB_PATH"
 
       - name: Compilar bibliotecas nativas (16 KiB) e gerar binding UniFFI
         shell: bash

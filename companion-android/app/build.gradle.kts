@@ -11,9 +11,27 @@ android {
         applicationId = "br.com.atelier.companion"
         minSdk = 30
         targetSdk = 35
-        versionCode = 12
-        versionName = "0.9.2-rc.8"
+        versionCode = 13
+        versionName = "0.9.0-rc.1"
+        buildConfigField("String", "VERSAO_REDE", "\"v1\"")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+    signingConfigs {
+        val keystorePath = System.getenv("ANDROID_KEYSTORE_PATH")
+        if (!keystorePath.isNullOrBlank() && file(keystorePath).exists()) {
+            create("release") {
+                storeFile = file(keystorePath)
+                storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("ANDROID_KEY_ALIAS")
+                keyPassword = System.getenv("ANDROID_KEY_PASSWORD")
+            }
+        }
+    }
+    buildTypes {
+        release {
+            isMinifyEnabled = false
+            signingConfigs.findByName("release")?.let { signingConfig = it }
+        }
     }
     buildFeatures {
         compose = true

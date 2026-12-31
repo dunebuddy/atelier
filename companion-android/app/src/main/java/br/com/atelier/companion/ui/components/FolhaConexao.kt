@@ -23,6 +23,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import br.com.atelier.companion.BuildConfig
 import br.com.atelier.companion.Sessao
 import br.com.atelier.companion.model.*
 import br.com.atelier.companion.theme.*
@@ -268,6 +269,13 @@ fun FolhaConexao(
                 "O PC executa as ações. Neste celular, você acompanha as conversas, responde aos agentes e abre arquivos sob demanda.",
                 style = tipos.bodyMedium,
                 color = cores.textSecondary,
+            )
+            Spacer(Modifier.height(12.dp))
+            Text(
+                "Companion ${BuildConfig.VERSION_NAME} · Rede ${BuildConfig.VERSAO_REDE}",
+                style = tipos.labelMedium,
+                color = cores.textSecondary,
+                modifier = Modifier.testTag("versao_companion"),
             )
         }
     }

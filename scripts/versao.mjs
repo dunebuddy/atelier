@@ -1,7 +1,6 @@
-// Muda a versão do app em todos os lugares: package.json, tauri.conf.json, os Cargo.toml de todos os crates
-// (src-tauri, core, mcp, rede-protocolo, companion-ffi, librarian), as entradas deles no Cargo.lock e o
-// versionName do Companion Android (companion-android/app/build.gradle.kts), cujo versionCode sobe 1 (só quando o
-// versionName muda: rodar de novo com a mesma versão não sobe nada).
+// Muda a versão do app desktop em todos os lugares: package.json, tauri.conf.json, os Cargo.toml de todos os crates
+// (src-tauri, core, mcp, rede-protocolo, companion-ffi, librarian) e as entradas deles no Cargo.lock.
+// O Companion Android tem versionamento próprio via `node scripts/versao-companion.mjs <versao>`.
 // Uso: node scripts/versao.mjs X.Y.Z [--simular]   → depois: commit, git push origin master, esperar o workflow
 // "testes" passar e só então git tag vX.Y.Z e git push origin vX.Y.Z (o CI gera a release)
 // Também aceita o pré-lançamento X.Y.Z-rc.N (ex.: 0.9.1-rc.1): a tag vX.Y.Z-rc.N publica no canal Release Candidate (RC) e não
@@ -54,24 +53,6 @@ for (const nome of nomes) {
   trocar("Cargo.lock", new RegExp(`(\\[\\[package\\]\\]\\r?\\nname = "${esc}"\\r?\\nversion = )"[^"]+"`), `$1"${nova}"`);
 }
 
-// Companion Android: versionName = versão do app; versionCode (inteiro que a Play/o instalador exigem crescente) +1,
-// mas só quando o versionName muda: rodar de novo com a mesma versão não gasta um código à toa.
-// `[ \t]` e `(?=\r?$)` (e não `\s`): a quebra de linha, CRLF ou LF, fica como estava.
-const GRADLE = "companion-android/app/build.gradle.kts";
-const gradle = ler(GRADLE);
-const RE_CODIGO = /^([ \t]*)versionCode[ \t]*=[ \t]*(\d+)[ \t]*(?=\r?$)/m;
-const RE_NOME = /^([ \t]*)versionName[ \t]*=[ \t]*"([^"]*)"/m;
-const codigo = gradle.match(RE_CODIGO);
-if (!codigo) throw new Error(`não achei um versionCode inteiro em ${GRADLE}`);
-const nomeAtual = gradle.match(RE_NOME);
-if (!nomeAtual) throw new Error(`não achei o versionName em ${GRADLE}`);
-const mudaNome = nomeAtual[2] !== nova;
-const codigoNovo = mudaNome ? Number(codigo[2]) + 1 : Number(codigo[2]);
-if (mudaNome) {
-  trocar(GRADLE, RE_CODIGO, `$1versionCode = ${codigoNovo}`);
-  trocar(GRADLE, RE_NOME, `$1versionName = "${nova}"`);
-}
-
 if (simular) {
   for (const [arquivo, texto] of novos) {
     const antes = readFileSync(arquivo, "utf8").split("\n");
@@ -80,18 +61,14 @@ if (simular) {
       if (antes[i] !== depois[i]) console.log(`${arquivo}:${i + 1}: ${antes[i].trim()}  →  ${depois[i].trim()}`);
     }
   }
-  console.log(
-    mudaNome
-      ? `(simulação: nada foi gravado; versionCode iria de ${codigo[2]} para ${codigoNovo})`
-      : `(simulação: nada foi gravado; versionName já é ${nova}, então o versionCode continua ${codigo[2]})`,
-  );
+  console.log("(simulação: nada foi gravado; o Companion Android tem versionamento próprio via node scripts/versao-companion.mjs <versao>)");
   console.log(`(simulação) tag correspondente: git tag v${nova}${ehRc(nova) ? "  [pré-lançamento: canal RC]" : "  [versão final: canal Estável]"}`);
   process.exit(0);
 }
 
 for (const [arquivo, texto] of novos) writeFileSync(arquivo, texto);
 console.log(
-  `versão ${nova} em ${novos.size} arquivos (Companion Android: versionName ${nova}, versionCode ${mudaNome ? `${codigo[2]} → ${codigoNovo}` : `${codigo[2]}, já era desta versão`}).`,
+  `versão ${nova} em ${novos.size} arquivos (o Companion Android tem versionamento próprio via node scripts/versao-companion.mjs <versao>).`,
 );
 console.log(
   `Agora: commit, git push origin master, esperar o workflow "testes" passar e só então git tag v${nova} e git push origin v${nova}`,

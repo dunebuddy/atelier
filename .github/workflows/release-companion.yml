@@ -1,0 +1,172 @@
+# Release do Companion Android: ao subir uma tag companion-v* (ex.: companion-v0.9.0-rc.1),
+# compila os .so (arm64-v8a e x86_64 com alinhamento 16 KiB), gera o binding UniFFI, roda os testes
+# unitários, gera e assina os APKs (release + debug) e publica na GitHub Release.
+# Antes da tag: node scripts/versao-companion.mjs X.Y.Z (atualiza versionName/versionCode), commit,
+# push da master e esperar o workflow "testes" passar; só então criar e subir a tag companion-vX.Y.Z.
+name: release-companion
+
+on:
+  push:
+    tags: ["companion-v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag opcional para teste/rebuild manual (ex.: companion-v0.9.0-rc.1)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release-companion:
+    name: Build e release do Companion Android
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolver versão, tag e canal (Estável ou Pré-lançamento)
+        id: meta
+        shell: bash
+        run: |
+          gradle="companion-android/app/build.gradle.kts"
+          app_ver=$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$gradle" | head -n1)
+          rede_ver=$(sed -nE 's/^[[:space:]]*buildConfigField\("String",[[:space:]]*"VERSAO_REDE",[[:space:]]*"\\"([^\\"]+)\\""\).*/\1/p' "$gradle" | head -n1)
+          [ -n "$app_ver" ] || { echo "Não achei versionName em $gradle"; exit 1; }
+          [ -n "$rede_ver" ] || rede_ver="v1"
+
+          if [[ "${GITHUB_REF}" == refs/tags/companion-v* ]]; then
+            tag="${GITHUB_REF_NAME}"
+            versao="${tag#companion-v}"
+            [ "$versao" = "$app_ver" ] || {
+              echo "Tag $tag diverge de versionName ($app_ver) em $gradle: rode node scripts/versao-companion.mjs $versao"
+              exit 1
+            }
+          elif [[ -n "${{ inputs.tag }}" ]]; then
+            tag="${{ inputs.tag }}"
+            [[ "$tag" == companion-v* ]] || { echo "Input tag deve começar com companion-v (recebido: $tag)"; exit 1; }
+            versao="${tag#companion-v}"
+            [ "$versao" = "$app_ver" ] || {
+              echo "Input tag $tag diverge de versionName ($app_ver) em $gradle"
+              exit 1
+            }
+          else
+            versao="$app_ver"
+            tag="companion-v$versao"
+          fi
+
+          if [[ "$versao" =~ -(rc|beta|alpha)\. ]]; then
+            prerelease="true"
+          else
+            prerelease="false"
+          fi
+
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "versao=$versao" >> "$GITHUB_OUTPUT"
+          echo "rede=$rede_ver" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - uses: swatinem/rust-cache@v2
+
+      - uses: taiki-e/install-action@cargo-ndk
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Instalar Android NDK e Build Tools (16 KiB)
+        shell: bash
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "ndk;28.0.13004108" "build-tools;35.0.0" "platforms;android-35"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.0.13004108" >> "$GITHUB_ENV"
+
+      - name: Compilar bibliotecas nativas (16 KiB) e gerar binding UniFFI
+        shell: bash
+        run: bash companion-android/scripts/build-nativo.sh
+
+      - name: Rodar testes unitários e gerar APK debug
+        working-directory: companion-android
+        shell: bash
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:testDebugUnitTest :app:assembleDebug
+
+      - name: Verificar secrets e decodificar keystore de release
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          faltando=()
+          [ -n "$ANDROID_KEYSTORE_B64" ] || faltando+=("ANDROID_KEYSTORE_B64")
+          [ -n "$ANDROID_KEYSTORE_PASSWORD" ] || faltando+=("ANDROID_KEYSTORE_PASSWORD")
+          [ -n "$ANDROID_KEY_ALIAS" ] || faltando+=("ANDROID_KEY_ALIAS")
+          [ -n "$ANDROID_KEY_PASSWORD" ] || faltando+=("ANDROID_KEY_PASSWORD")
+          if [ "${#faltando[@]}" -gt 0 ]; then
+            echo "Secrets obrigatórios ausentes para assinar o APK release: ${faltando[*]}"
+            exit 1
+          fi
+          printf '%s' "$ANDROID_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          [ -s "$RUNNER_TEMP/release.jks" ] || { echo "Keystore decodificado está vazio"; exit 1; }
+
+      - name: Gerar e validar APK release (alinhamento 16 KiB + assinatura)
+        working-directory: companion-android
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/release.jks
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          ./gradlew :app:assembleRelease
+          apk_rel="app/build/outputs/apk/release/app-release.apk"
+          [ -f "$apk_rel" ] || { echo "APK release não gerado em $apk_rel"; exit 1; }
+          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 4 "$apk_rel"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$apk_rel"
+
+      - name: Limpar keystore temporário
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/release.jks"
+
+      - name: Preparar artefatos e SHA256SUMS.txt
+        shell: bash
+        run: |
+          mkdir -p dist-companion
+          versao="${{ steps.meta.outputs.versao }}"
+          cp "companion-android/app/build/outputs/apk/release/app-release.apk" \
+             "dist-companion/atelier-companion-${versao}-release.apk"
+          cp "companion-android/app/build/outputs/apk/debug/app-debug.apk" \
+             "dist-companion/atelier-companion-${versao}-debug.apk"
+          (cd dist-companion && sha256sum "atelier-companion-${versao}-release.apk" "atelier-companion-${versao}-debug.apk" > SHA256SUMS.txt)
+          cat dist-companion/SHA256SUMS.txt
+
+      - name: Publicar release no GitHub
+        if: startsWith(github.ref, 'refs/tags/companion-v') || inputs.tag != ''
+        uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Companion ${{ steps.meta.outputs.versao }} (Rede ${{ steps.meta.outputs.rede }})
+          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
+          draft: false
+          files: dist-companion/*
+          body: |
+            **Companion Android ${{ steps.meta.outputs.versao }}** · **Rede ${{ steps.meta.outputs.rede }}**
+
+            ### Qual APK baixar?
+            - **`atelier-companion-${{ steps.meta.outputs.versao }}-release.apk`**: **uso diário** (assinado com chave de release).
+            - **`atelier-companion-${{ steps.meta.outputs.versao }}-debug.apk`**: **diagnóstico e ADB** (símbolos/logs de depuração).
+
+            Integridade dos arquivos em `SHA256SUMS.txt`.

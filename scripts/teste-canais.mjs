@@ -43,35 +43,53 @@ teste("precedência semver: 0.9.1 > 0.9.1-rc.2 > 0.9.1-rc.1 > 0.9.0", () => {
   assert.throws(() => comparar("lixo", "0.9.1"));
 });
 
-teste("versao.mjs --simular: aceita final e RC, mostra a tag e rejeita o resto", () => {
-  // independente da versão atual: lê versionName e versionCode do próprio Companion Android
-  const gradle = readFileSync(join(raiz, "companion-android/app/build.gradle.kts"), "utf8");
-  const atual = gradle.match(/^[ \t]*versionName[ \t]*=[ \t]*"([^"]*)"/m)?.[1];
-  const codigoAtual = Number(gradle.match(/^[ \t]*versionCode[ \t]*=[ \t]*(\d+)/m)?.[1]);
-  assert.ok(atual && Number.isInteger(codigoAtual), "versionName/versionCode no build.gradle.kts");
-
+teste("versao.mjs --simular: aceita final e RC, não altera o Companion Android e rejeita o resto", () => {
   const final = node("scripts/versao.mjs", "--simular", "99.9.9");
   assert.equal(final.status, 0, final.stderr);
   assert.match(final.stdout, /git tag v99\.9\.9 /);
-  assert.ok(final.stdout.includes(`versionName = "${atual}"  →  versionName = "99.9.9"`), final.stdout);
-  assert.ok(final.stdout.includes(`versionCode = ${codigoAtual}  →  versionCode = ${codigoAtual + 1}`), final.stdout);
+  assert.ok(!final.stdout.includes("build.gradle.kts"), "versao.mjs não deve mais alterar o Companion Android");
+  assert.match(final.stdout, /versao-companion\.mjs/);
 
   const rc = node("scripts/versao.mjs", "--simular", "99.9.9-rc.1");
   assert.equal(rc.status, 0, rc.stderr);
   assert.match(rc.stdout, /git tag v99\.9\.9-rc\.1 /);
-  assert.match(rc.stdout, /versionName = "99\.9\.9-rc\.1"/, "o Android aceita a versão completa");
   assert.match(rc.stdout, /"version": "99\.9\.9-rc\.1"/);
-  assert.ok(rc.stdout.includes(`versionCode = ${codigoAtual}  →  versionCode = ${codigoAtual + 1}`), "versionCode sobe quando o versionName muda");
-
-  const igual = node("scripts/versao.mjs", "--simular", atual);
-  assert.equal(igual.status, 0, igual.stderr);
-  assert.ok(igual.stdout.includes(`versionCode continua ${codigoAtual}`), "versionCode não sobe quando a versão é a mesma");
+  assert.ok(!rc.stdout.includes("build.gradle.kts"), "versao.mjs não deve mais alterar o Companion Android");
 
   for (const ruim of ["00.9.1", "0.09.1", "0.9.1-rc1", "0.9.1-rc.0", "0.9.1-beta.1", "v0.9.1", ""]) {
     const r = node("scripts/versao.mjs", "--simular", ruim);
     assert.equal(r.status, 1, `${JSON.stringify(ruim)} deveria ser rejeitada`);
     assert.match(r.stderr, /uso: node scripts\/versao\.mjs/);
   }
+});
+
+teste("versao-companion.mjs --simular: atualiza versionName, sobe versionCode e aceita --rede", () => {
+  const gradle = readFileSync(join(raiz, "companion-android/app/build.gradle.kts"), "utf8");
+  const atual = gradle.match(/^[ \t]*versionName[ \t]*=[ \t]*"([^"]*)"/m)?.[1];
+  const codigoAtual = Number(gradle.match(/^[ \t]*versionCode[ \t]*=[ \t]*(\d+)/m)?.[1]);
+  assert.ok(atual && Number.isInteger(codigoAtual), "versionName/versionCode no build.gradle.kts");
+
+  const rc = node("scripts/versao-companion.mjs", "--simular", "99.9.9-rc.1");
+  assert.equal(rc.status, 0, rc.stderr);
+  assert.match(rc.stdout, /git tag companion-v99\.9\.9-rc\.1/);
+  assert.ok(rc.stdout.includes(`versionName = "${atual}"  →  versionName = "99.9.9-rc.1"`), rc.stdout);
+  assert.ok(rc.stdout.includes(`versionCode = ${codigoAtual}  →  versionCode = ${codigoAtual + 1}`), rc.stdout);
+
+  const comRede = node("scripts/versao-companion.mjs", "--simular", "99.9.9", "--rede", "v2");
+  assert.equal(comRede.status, 0, comRede.stderr);
+  assert.match(comRede.stdout, /git tag companion-v99\.9\.9/);
+  assert.ok(comRede.stdout.includes('versionName = "99.9.9"'), comRede.stdout);
+  assert.ok(comRede.stdout.includes(`versionCode = ${codigoAtual + 1}`), comRede.stdout);
+  assert.ok(comRede.stdout.includes('VERSAO_REDE", "\\"v2\\""'), comRede.stdout);
+
+  for (const ruim of ["00.9.1", "0.09.1", "0.9.1-rc.0", "v0.9.1", ""]) {
+    const r = node("scripts/versao-companion.mjs", "--simular", ruim);
+    assert.equal(r.status, 1, `${JSON.stringify(ruim)} deveria ser rejeitada`);
+    assert.match(r.stderr, /uso: node scripts\/versao-companion\.mjs/);
+  }
+  const redeRuim = node("scripts/versao-companion.mjs", "--simular", "99.9.9", "--rede", "v0");
+  assert.equal(redeRuim.status, 1, "--rede v0 deveria ser rejeitado");
+  assert.match(redeRuim.stderr, /--rede inválido/);
 });
 
 /** Um latest.json do Tauri com as duas plataformas. */

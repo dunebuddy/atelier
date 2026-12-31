@@ -14,6 +14,7 @@ import {
   KeyRound,
   Laptop,
   Link2,
+  LogOut,
   Monitor,
   Network,
   Package,
@@ -75,6 +76,18 @@ function formatarDataUnix(unixSegs: number | null): string {
   if (!unixSegs) return "sem atestado";
   return new Date(unixSegs * 1000).toLocaleDateString("pt-BR");
 }
+
+function formatarHoraUnix(unixSegs: number): string {
+  if (!unixSegs) return "";
+  return new Date(unixSegs * 1000).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
+}
+
+/**
+ * Códigos em que o atalho contextual "Sair e parear de novo" na linha de um par individual
+ * é seguro: restrito a `dono_divergente` (erros como `dispositivo_revogado`, `recusado_pelo_par`
+ * ou `autenticacao_recusada` podem ser problema do outro PC, não deste aparelho).
+ */
+const CODIGOS_SAIR_E_PAREAR = new Set(["dono_divergente"]);
 
 function validarPorta(valor: string): number | null {
   const limpo = valor.trim();
@@ -244,6 +257,7 @@ export function SecaoRede({
   // Conflitos de workspace, revogação, reautorização (> 180d) e arbitragem de fork
   const [resolvendoConflito, setResolvendoConflito] = useState<string | null>(null);
   const [revogandoId, setRevogandoId] = useState<string | null>(null);
+  const [saindo, setSaindo] = useState(false);
   const [posRevogacao, setPosRevogacao] = useState<{ nome: string; resultado: ResultadoRevogarDispositivo } | null>(null);
   const [sementeReaut, setSementeReaut] = useState("");
   const [reautorizando, setReautorizando] = useState(false);
@@ -860,9 +874,10 @@ export function SecaoRede({
     );
     if (!ok) return;
 
-    setRevogandoId(d.device_id);
+    // A chave pública identifica sem ambiguidade: um aparelho re-pareado volta com o mesmo `device_id`.
+    setRevogandoId(d.device_pub_hex);
     try {
-      const res = await api.redeRevogarDispositivo(d.device_id, "revogado pela interface");
+      const res = await api.redeRevogarDispositivo(d.device_pub_hex, "revogado pela interface");
       setPosRevogacao({ nome: d.nome, resultado: res });
       avisar(`Dispositivo “${d.nome}” revogado e chaves da rede rotacionadas.`);
       await carregar(true, { forcar: true });
@@ -870,6 +885,72 @@ export function SecaoRede({
       falhou(err);
     } finally {
       setRevogandoId(null);
+    }
+  };
+
+  /**
+   * Sair do Warp neste aparelho (e parear de novo). Nada do usuário é apagado: o núcleo arquiva uma cópia do
+   * catálogo da rede e limpa só a identidade de rede. Quem é o único admin confirma em dois passos.
+   */
+  const sairDoWarp = async () => {
+    if (!estado || saindo) return;
+    const outrosAtivos = estado.dispositivos.filter(
+      (x) => x.device_id !== estado.device_id && x.status === "ativo",
+    );
+    const unicoAdmin = localEhAdmin && !outrosAtivos.some((x) => x.capacidades.includes("admin"));
+    const ok = await confirmar(
+      "Sair do Warp neste aparelho?\n\n" +
+        "Seus documentos, conversas, notas e workspaces locais NÃO são apagados.\n\n" +
+        "O atelier guarda uma cópia automática do catálogo da rede e limpa só a identidade de rede deste PC " +
+        "(chaves e lista de aparelhos). Depois você pode parear de novo, direto na aba “Entrar”." +
+        (outrosAtivos.length > 0
+          ? "\n\nHá outros aparelhos neste Warp: revogue a entrada antiga deste PC no outro aparelho para ela não ficar duplicada."
+          : ""),
+      {
+        titulo: "Sair do Warp",
+        confirmar: unicoAdmin ? "Continuar…" : "Sair do Warp",
+        cancelar: "Cancelar",
+        perigo: true,
+      },
+    );
+    if (!ok) return;
+    if (unicoAdmin) {
+      const certeza = await confirmar(
+        "Este aparelho é o único administrador (raiz) deste Warp.\n\n" +
+          "Se você sair, os outros aparelhos ficam sem administrador: ninguém mais poderá parear aparelhos novos nem " +
+          "revogar entradas, e só a chave de recuperação devolve essa autoridade.\n\n" +
+          "Só continue se você guardou a chave de recuperação.",
+        {
+          titulo: "Atenção: único administrador",
+          confirmar: "Sim, sair mesmo assim",
+          cancelar: "Voltar",
+          perigo: true,
+        },
+      );
+      if (!certeza) return;
+    }
+    setSaindo(true);
+    try {
+      const res = await api.redeSair();
+      setPareamentoSessao(null);
+      setAprovacaoLocal(null);
+      setSasClienteLocal(null);
+      setConfigurandoPareamento(false);
+      setEditandoWorkspacesId(null);
+      setPosRevogacao(null);
+      setModoInicial("entrar");
+      setModoEntrar("qr");
+      await carregar(true, { forcar: true });
+      avisar(
+        res.backup
+          ? "Você saiu do Warp. Seus dados não foram tocados e o catálogo ficou arquivado. Pronto para parear de novo."
+          : "Você saiu do Warp. Pronto para parear de novo.",
+      );
+      for (const aviso of res.avisos) avisar(aviso);
+    } catch (err) {
+      falhou(err);
+    } finally {
+      setSaindo(false);
     }
   };
 
@@ -1965,6 +2046,15 @@ export function SecaoRede({
                   </>
                 )}
               </button>
+              <button
+                type="button"
+                className="btn perigo"
+                disabled={alternandoEstado || saindo}
+                onClick={sairDoWarp}
+                title="Sai do Warp neste aparelho sem apagar nenhum documento, conversa, nota ou workspace"
+              >
+                <LogOut size={14} /> {saindo ? "Saindo…" : "Sair do Warp…"}
+              </button>
               {estado.estado === "ativa" && localEhAdmin && !janelaServidorAberta && (
                 <button
                   type="button"
@@ -2408,7 +2498,7 @@ export function SecaoRede({
                 estado.runtime_ativo !== false;
               return (
                 <div
-                  key={d.device_id}
+                  key={d.device_pub_hex}
                   className={`rede-disp-linha${d.status !== "ativo" ? " inativo" : ""}`}
                 >
                   <IconeDispositivo papel={d.papel} />
@@ -2431,7 +2521,37 @@ export function SecaoRede({
                           {d.online ? `online · ${rotuloRota(d.rota)}` : "offline"}
                         </span>
                       )}
+                      {!ehLocal && d.status === "ativo" && !d.online && d.ultimo_erro?.gravidade === "atencao" && (
+                        <span className="selo cor-red" title={d.ultimo_erro.texto}>
+                          ⚠ atenção
+                        </span>
+                      )}
                     </div>
+                    {!ehLocal && d.status === "ativo" && !d.online && d.ultimo_erro && (
+                      <div className="rede-disp-meta">
+                        <span
+                          className={d.ultimo_erro.gravidade === "atencao" ? "rede-diag-texto atencao" : "rede-diag-texto"}
+                        >
+                          {d.ultimo_erro.gravidade === "atencao" ? "" : "offline · "}
+                          {d.ultimo_erro.texto}
+                        </span>
+                        <span>
+                          · {formatarHoraUnix(d.ultimo_erro.em)}
+                          {d.ultimo_erro.tentativas > 1 ? ` · ${d.ultimo_erro.tentativas} tentativas` : ""}
+                        </span>
+                        {d.ultimo_erro.gravidade === "atencao" && CODIGOS_SAIR_E_PAREAR.has(d.ultimo_erro.codigo) && (
+                          <button
+                            type="button"
+                            className="btn perigo"
+                            disabled={alternandoEstado || saindo}
+                            onClick={sairDoWarp}
+                            title="Sai do Warp neste aparelho (sem apagar seus dados) para parear de novo"
+                          >
+                            <LogOut size={12} /> Sair e parear de novo
+                          </button>
+                        )}
+                      </div>
+                    )}
                     <div className="rede-disp-meta">
                       <span>
                         Vigência:{" "}
@@ -2547,10 +2667,10 @@ export function SecaoRede({
                     <button
                       type="button"
                       className="btn perigo"
-                      disabled={revogandoId === d.device_id}
+                      disabled={revogandoId === d.device_pub_hex}
                       onClick={() => revogarDispositivo(d)}
                     >
-                      <ShieldBan size={14} /> {revogandoId === d.device_id ? "Revogando…" : "Revogar"}
+                      <ShieldBan size={14} /> {revogandoId === d.device_pub_hex ? "Revogando…" : "Revogar"}
                     </button>
                   )}
                 </div>

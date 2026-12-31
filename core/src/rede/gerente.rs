@@ -50,6 +50,9 @@ use super::chaveiro::{
 use super::companion_rpc::{self, EstadoCompanion};
 use super::cripto::{ChaveSimetrica, abrir_envelope_chave, criar_envelope_chave};
 use super::descoberta::{ConfigDescoberta, FiltroAntiReplay, ServicoDescoberta};
+use super::diagnostico::{
+    DiagnosticoEntradaUi, DiagnosticoParUi, DiagnosticoRede, anotar_endereco,
+};
 use super::log_dispositivos::{
     EstadoConfianca, EventoLogDispositivos, PREFIXO_ESCOPO_CANAL, PayloadArbitrarRaiz,
     PayloadDelegar, PayloadRevogar, PayloadRotacionar, ResultadoMescla, TipoEventoLog,
@@ -81,8 +84,10 @@ use super::rpc::{
 };
 use super::semente::{CodigoRecuperacao, SementeOffline, dono_id_de_pub};
 use super::sync_catalogo::{
-    aplicar_payload_catalogo_sync, conciliar_workspaces_com_config, escolher_chave_catalogo_envio,
-    montar_payload_catalogo_sync, preparar_chaves_payload_catalogo_sync, validar_envelope_canal,
+    aplicar_payload_catalogo_sync, conciliar_workspaces_com_config,
+    escolher_chave_catalogo_envio_com_piso, montar_payload_catalogo_sync,
+    preparar_chaves_payload_catalogo_sync, validar_bootstrap_atestado_em_payload,
+    validar_envelope_canal,
 };
 use super::sync_chat::{self, AmbienteRpcChat, CtxChat, EstadoSyncChatRuntime, LoteChat, PedidoChatChamar};
 use super::sync_cofre::{
@@ -114,14 +119,16 @@ use super::tipos::{
 use super::transporte::{
     CertificadoAnonimo, ConexaoAutenticada, ConexaoEntrada, ConfigHeartbeat,
     ConfigServidorTransporte, IdentidadeTransporte, InterfaceElegivel, LIMITE_FRAME_CONTROLE,
-    LIMITE_FRAME_PADRAO, ModoValidacaoPar, OpcoesTransporte, ValidadorConexao,
-    aceitar_conexao_entrada_com_ingresso, classificar_ip_privado, conectar_canal_rede, decodificar_hex,
-    executar_loop_heartbeat, gerar_certificado_anonimo, hex_minusculo, listar_interfaces_privadas,
-    vincular_ouvintes_seletivos,
+    LIMITE_FRAME_PADRAO, MAX_HISTORICO_K_REDE_TRANSPORTE, ModoValidacaoPar, OpcoesTransporte,
+    ValidadorConexao, aceitar_conexao_entrada_com_ingresso, classificar_ip_privado,
+    conectar_canal_rede, decodificar_hex, executar_loop_heartbeat, gerar_certificado_anonimo,
+    hex_minusculo, listar_interfaces_privadas, vincular_ouvintes_seletivos,
 };
+pub use super::transporte::MensagemControleRede;
 use super::vigencia::{
-    assinar_atestado, criar_atestado_inicial, criar_atestado_renovacao, pode_admin_renovar_vencido,
-    precisa_renovar, verificar_atestado, verificar_atestado_com_testemunhas,
+    assinar_atestado, criar_atestado_inicial, criar_atestado_renovacao,
+    pode_aceitar_para_bootstrap_catalogo, pode_admin_renovar_vencido, precisa_renovar,
+    verificar_atestado, verificar_atestado_com_testemunhas,
 };
 use super::{PAREAMENTO_TTL_SEGS, PORTA_PADRAO};
 
@@ -211,6 +218,9 @@ pub struct EstadoRedeUi {
     /// Último erro ao subir o runtime (chaveiro, porta, interface...), enquanto ele não sobe.
     #[serde(default)]
     pub erro_runtime: Option<String>,
+    /// Recusas de entrada de quem não se identificou (só o IP; máx. 16, TTL 10 min).
+    #[serde(default)]
+    pub falhas_entrada_recentes: Vec<DiagnosticoEntradaUi>,
 }
 
 /// Visão unificada de uma bancada na Rede Pessoal para o Selective Sync por máquina.
@@ -319,6 +329,9 @@ pub struct DispositivoUi {
     /// permissões). `false` = escrita e permissões liberadas, o padrão nas bancadas autorizadas.
     #[serde(default)]
     pub somente_leitura: bool,
+    /// Último erro real de conexão com este par (`None` quando conectado ou sem falha registrada).
+    #[serde(default)]
+    pub ultimo_erro: Option<DiagnosticoParUi>,
 }
 
 /// Pedido de aprovação humana pendente no dispositivo confiável (PAKE ou QR).
@@ -495,16 +508,6 @@ pub struct ResultadoRevogacao {
     pub segredos_para_trocar: Vec<SegredosParaTrocar>,
 }
 
-/// Quadros de controle JSON trafegados sobre o canal `Urgente` após a autenticação mTLS (B1 + B2).
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(tag = "tipo", rename_all = "snake_case")]
-pub enum MensagemControleRede {
-    RenovarPedido { atestado: AtestadoVigencia },
-    RenovarResposta { atestado: AtestadoVigencia },
-    SincronizarLog { eventos: Vec<EventoLogDispositivos> },
-    ErroControle { mensagem: String },
-}
-
 /// Envelope unificado de quadros JSON trafegados sobre o `canal_urgente` (controle B1/B2 + P1 + RPC).
 ///
 /// As tags `tipo` de [`MensagemControleRede`], [`MensagemP1`] e [`MensagemRpc`] são completamente disjuntas.
@@ -611,11 +614,12 @@ impl ValidadorCatalogo {
         }
     }
 
-    fn validar_com_modo(
+    fn validar_com_modo_e_versao_rede(
         &self,
         device_pub: &[u8; 32],
         atestado: &AtestadoVigencia,
-        permitir_somente_renovacao: bool,
+        canal: CanalTransporte,
+        k_rede_versao: u32,
     ) -> ResRede<ModoValidacaoPar> {
         let catalogo = CatalogoDono::abrir(&self.caminho_catalogo)?;
         let identidade = catalogo.obter_identidade()?.ok_or_else(|| {
@@ -623,7 +627,8 @@ impl ValidadorCatalogo {
         })?;
         let estado = catalogo.reconstruir_estado_atual()?;
 
-        // A4/B2: Checagem explícita de suspensão persistida por fork.
+        // A4/B2: Checagem explícita de suspensão persistida por fork e revogação PRIMEIRO
+        // (em erro, o servidor fecha com 0 bytes mantendo anti-enumeração 100%).
         if catalogo.esta_suspenso(device_pub)? {
             let motivo = "dispositivo suspenso por conflito/fork no log; exige ArbitrarRaiz";
             self.emitir_sinal_atencao(device_pub, motivo);
@@ -643,23 +648,45 @@ impl ValidadorCatalogo {
         }
 
         if atestado.dono_id != identidade.dono_id {
-            return Err(ErroRede::VigenciaInvalida(format!(
+            return Err(ErroRede::DonoDivergente(format!(
                 "dono_id divergente no atestado: esperado '{}', recebido '{}'",
                 identidade.dono_id, atestado.dono_id
             )));
         }
 
+        // Anti-downgrade de K_rede: recusa versão inferior ao piso comprovado deste dispositivo.
+        if k_rede_versao > 0 {
+            let piso_log = estado
+                .piso_k_rede_dispositivo
+                .get(device_pub)
+                .copied()
+                .unwrap_or(1);
+            let piso_cat = catalogo.obter_min_k_rede_versao(device_pub)?;
+            let piso = piso_log.max(piso_cat);
+            if k_rede_versao < piso {
+                return Err(ErroRede::NaoAutorizado(format!(
+                    "downgrade de K_rede recusado: v{k_rede_versao} < piso v{piso}"
+                )));
+            }
+        }
+
         let agora = agora_unix_secs();
         let atestados_ativos = carregar_atestados_ativos(&catalogo)?;
+        let permitir_restrito = canal == CanalTransporte::Urgente;
 
         // A6: Valida o atestado exigindo também vigência ativa da testemunha (não-raiz).
-        match verificar_atestado_com_testemunhas(atestado, &estado, &atestados_ativos, agora) {
-            Ok(()) => Ok(ModoValidacaoPar::Completo),
+        let modo = match verificar_atestado_com_testemunhas(
+            atestado,
+            &estado,
+            &atestados_ativos,
+            agora,
+        ) {
+            Ok(()) => ModoValidacaoPar::Completo,
             Err(err) => {
                 // B1: Exceção estrita no canal Urgente: `admin` ativo vigente aceita
                 // `companion` ou `librarian` vencido (ativo e não revogado/suspenso no log)
                 // em modo restrito `SomenteRenovacao` — NUNCA aceita `par` vencido!
-                if permitir_somente_renovacao
+                if permitir_restrito
                     && atestado.expira_em <= agora
                     && let Some(proprio_pub) = self.proprio_pub
                     && let Some(at_proprio) = atestados_ativos.get(&proprio_pub)
@@ -673,17 +700,43 @@ impl ValidadorCatalogo {
                     .is_ok()
                     && pode_admin_renovar_vencido(&proprio_pub, atestado, &estado)
                 {
-                    return Ok(ModoValidacaoPar::SomenteRenovacao);
+                    ModoValidacaoPar::SomenteRenovacao
+                } else if permitir_restrito
+                    && pode_aceitar_para_bootstrap_catalogo(
+                        atestado,
+                        &estado,
+                        &identidade.dono_id,
+                        agora,
+                    )
+                {
+                    ModoValidacaoPar::BootstrapCatalogo
+                } else {
+                    return Err(err);
                 }
-                Err(err)
             }
+        };
+
+        // Para `Companion`, o piso `min_k_rede_versao` só sobe ao receber `CompanionHello`
+        // autenticado (enviado pelo app somente após persistir o estado atualizado no Keystore);
+        // `Par`/`Librarian` sobem imediatamente e o piso do log (`piso_k_rede_dispositivo`) segue
+        // valendo para todos.
+        let eh_companion = atestado.papel == PapelDispositivo::Companion
+            || estado
+                .dispositivos
+                .get(device_pub)
+                .is_some_and(|r| r.papel == PapelDispositivo::Companion);
+        if k_rede_versao > 0 && !eh_companion {
+            let _ = catalogo.registrar_versao_k_rede_confirmada(device_pub, k_rede_versao);
         }
+
+        Ok(modo)
     }
 }
 
 impl ValidadorConexao for ValidadorCatalogo {
     fn validar_par(&self, device_pub: &[u8; 32], atestado: &AtestadoVigencia) -> ResRede<()> {
-        self.validar_com_modo(device_pub, atestado, false).map(|_| ())
+        self.validar_com_modo_e_versao_rede(device_pub, atestado, CanalTransporte::Carga, 0)
+            .map(|_| ())
     }
 
     fn validar_par_no_canal(
@@ -692,8 +745,17 @@ impl ValidadorConexao for ValidadorCatalogo {
         atestado: &AtestadoVigencia,
         canal: CanalTransporte,
     ) -> ResRede<ModoValidacaoPar> {
-        let permitir_renov = canal == CanalTransporte::Urgente;
-        self.validar_com_modo(device_pub, atestado, permitir_renov)
+        self.validar_com_modo_e_versao_rede(device_pub, atestado, canal, 0)
+    }
+
+    fn validar_par_com_versao_rede(
+        &self,
+        device_pub: &[u8; 32],
+        atestado: &AtestadoVigencia,
+        canal: CanalTransporte,
+        k_rede_versao: u32,
+    ) -> ResRede<ModoValidacaoPar> {
+        self.validar_com_modo_e_versao_rede(device_pub, atestado, canal, k_rede_versao)
     }
 }
 
@@ -757,6 +819,8 @@ struct ConexaoAtiva {
     eh_cliente: bool,
     conectado_em: Instant,
     somente_renovacao: bool,
+    bootstrap_catalogo: bool,
+    k_rede_versao_negociada: u32,
     tx_enviar: mpsc::Sender<Vec<u8>>,
     derrubar_tx: watch::Sender<bool>,
     handle: JoinHandle<()>,
@@ -995,7 +1059,7 @@ pub struct RedeGerente {
     /// Estado dos RPCs do Companion (entradas opacas, transferências, sinais de atenção, chaves P-256).
     pub(super) companion: EstadoCompanion,
     /// Portal Remoto de Tela/Janela (#150): sessões de hospedeiro no `CANAL_TELA` e pontes de cliente.
-    portal_tela: Arc<ServidorTela>,
+    pub(super) portal_tela: Arc<ServidorTela>,
     /// Detector genérico de janelas/espera (#150, Fatia 2): config local e supervisão nativa sob demanda.
     config_detector_tela: RwLock<ConfigDetectorTela>,
     detector_tela_cfg_tx: watch::Sender<ConfigDetectorTela>,
@@ -1035,6 +1099,10 @@ pub struct RedeGerente {
     cache_estado_ui: Mutex<Option<(u64, Instant, EstadoRedeUi)>>,
     /// Geração do estado da UI; qualquer mutação/evento estrutural a incrementa (invalida o cache).
     geracao_estado_ui: AtomicU64,
+    /// Diagnóstico real por par (falhas de saída) e recusas de entrada por IP (`diagnostico.rs`).
+    pub(super) diag: DiagnosticoRede,
+    /// Serializa "Sair do Warp" e a retomada de uma saída interrompida (`sair.rs`).
+    pub(super) sair_lock: tokio::sync::Mutex<()>,
 }
 
 impl RedeGerente {
@@ -1144,6 +1212,8 @@ impl RedeGerente {
             voo_diagnostico_chaveiro: Mutex::new(()),
             cache_estado_ui: Mutex::new(None),
             geracao_estado_ui: AtomicU64::new(1),
+            diag: DiagnosticoRede::default(),
+            sair_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -1330,7 +1400,25 @@ impl RedeGerente {
         let conns = self.conexoes.lock().unwrap_or_else(|e| e.into_inner());
         conns
             .get(par_pub)
-            .and_then(|l| l.iter().find(|c| !c.somente_renovacao).map(|c| c.rota.clone()))
+            .and_then(|l| {
+                l.iter()
+                    .find(|c| !c.somente_renovacao && !c.bootstrap_catalogo)
+                    .map(|c| c.rota.clone())
+            })
+    }
+
+    /// Versão de `K_rede` negociada na conexão `Urgente` normal ativa de `par_pub`.
+    pub(super) fn k_rede_versao_conexao_urgente(&self, par_pub: &[u8; 32]) -> Option<u32> {
+        let conns = self.conexoes.lock().unwrap_or_else(|e| e.into_inner());
+        conns.get(par_pub).and_then(|l| {
+            l.iter()
+                .find(|c| {
+                    c.canal == CanalTransporte::Urgente
+                        && !c.somente_renovacao
+                        && !c.bootstrap_catalogo
+                })
+                .map(|c| c.k_rede_versao_negociada)
+        })
     }
 
     /// Pares com papel `Companion` que têm alguma conexão ativa (kill-switch derruba o que eles têm aberto).
@@ -1469,14 +1557,17 @@ impl RedeGerente {
         res
     }
 
-    async fn chaveiro_carregar_anel_async(&self, dono_id: String) -> ResRede<Option<AnelChavesRede>> {
+    pub(super) async fn chaveiro_carregar_anel_async(
+        &self,
+        dono_id: String,
+    ) -> ResRede<Option<AnelChavesRede>> {
         let ch = Arc::clone(&self.chaveiro);
         tokio::task::spawn_blocking(move || ch.carregar_anel(&dono_id))
             .await
             .map_err(|e| ErroRede::Io(format!("falha ao carregar anel no chaveiro: {e}")))?
     }
 
-    async fn chaveiro_guardar_anel_async(
+    pub(super) async fn chaveiro_guardar_anel_async(
         &self,
         dono_id: String,
         anel: AnelChavesRede,
@@ -1489,7 +1580,7 @@ impl RedeGerente {
         res
     }
 
-    async fn chaveiro_apagar_anel_async(&self, dono_id: String) -> ResRede<()> {
+    pub(super) async fn chaveiro_apagar_anel_async(&self, dono_id: String) -> ResRede<()> {
         let ch = Arc::clone(&self.chaveiro);
         let res = tokio::task::spawn_blocking(move || ch.apagar_anel(&dono_id))
             .await
@@ -1726,6 +1817,13 @@ impl RedeGerente {
     ///
     /// Quando `"desligada"` ou `"pausada"`, retorna imediatamente com zero socket aberto e zero task.
     pub async fn inicializar_se_ativa(self: &Arc<Self>) -> ResRede<()> {
+        // Uma saída do Warp interrompida (app fechado no meio) é concluída/desfeita antes de subir a rede.
+        self.retomar_sair_pendente().await;
+        self.inicializar_se_ativa_sem_retomada().await
+    }
+
+    /// Corpo de [`Self::inicializar_se_ativa`] sem a retomada de "Sair do Warp" (usado pelo próprio `sair.rs`).
+    pub(super) async fn inicializar_se_ativa_sem_retomada(self: &Arc<Self>) -> ResRede<()> {
         let estado = {
             let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
             cfg.preferencias.rede.estado.clone()
@@ -1896,7 +1994,10 @@ impl RedeGerente {
             OpcoesTransporte::default(),
         )
         .await?;
-        if let Ok(mut cat) = CatalogoDono::abrir(&self.caminho_catalogo()) {
+        if !conn.bootstrap_catalogo
+            && !conn.somente_renovacao
+            && let Ok(mut cat) = CatalogoDono::abrir(&self.caminho_catalogo())
+        {
             let _ = cat.salvar_atestado(&conn.par_atestado);
         }
         Ok(conn)
@@ -1943,7 +2044,7 @@ impl RedeGerente {
             .map_err(|_| ErroRede::Transporte("canal Urgente com o par foi encerrado".into()))
     }
 
-    /// Envia um quadro [`MensagemP1`] por uma conexão `Urgente` normal (`!somente_renovacao`) com `par_pub`.
+    /// Envia um quadro [`MensagemP1`] por uma conexão `Urgente` normal (`!somente_renovacao && !bootstrap_catalogo`) com `par_pub`.
     pub async fn enviar_p1_para_par(
         &self,
         par_pub: &[u8; 32],
@@ -1956,9 +2057,11 @@ impl RedeGerente {
             let mapa = self.conexoes.lock().unwrap_or_else(|e| e.into_inner());
             mapa.get(par_pub)
                 .and_then(|lista| {
-                    lista
-                        .iter()
-                        .find(|c| c.canal == CanalTransporte::Urgente && !c.somente_renovacao)
+                    lista.iter().find(|c| {
+                        c.canal == CanalTransporte::Urgente
+                            && !c.somente_renovacao
+                            && !c.bootstrap_catalogo
+                    })
                 })
                 .map(|c| c.tx_enviar.clone())
         }
@@ -1970,7 +2073,7 @@ impl RedeGerente {
             .map_err(|_| ErroRede::Transporte("canal Urgente com o par foi encerrado".into()))
     }
 
-    /// Envia um quadro [`MensagemRpc`] por uma conexão `Urgente` normal (`!somente_renovacao`) com `par_pub`.
+    /// Envia um quadro [`MensagemRpc`] por uma conexão `Urgente` normal (`!somente_renovacao && !bootstrap_catalogo`) com `par_pub`.
     pub async fn enviar_rpc_para_par(
         &self,
         par_pub: &[u8; 32],
@@ -1983,9 +2086,11 @@ impl RedeGerente {
             let mapa = self.conexoes.lock().unwrap_or_else(|e| e.into_inner());
             mapa.get(par_pub)
                 .and_then(|lista| {
-                    lista
-                        .iter()
-                        .find(|c| c.canal == CanalTransporte::Urgente && !c.somente_renovacao)
+                    lista.iter().find(|c| {
+                        c.canal == CanalTransporte::Urgente
+                            && !c.somente_renovacao
+                            && !c.bootstrap_catalogo
+                    })
                 })
                 .map(|c| c.tx_enviar.clone())
         }
@@ -2499,6 +2604,7 @@ impl RedeGerente {
             workspaces_rede,
             runtime_ativo: self.runtime_esta_ativo(),
             erro_runtime: self.erro_inicializacao_atual(),
+            falhas_entrada_recentes: self.diag.falhas_entrada_recentes(),
         })
     }
 
@@ -2715,7 +2821,7 @@ impl RedeGerente {
                 .filter_map(|(pk, lista)| {
                     lista
                         .iter()
-                        .find(|c| !c.somente_renovacao)
+                        .find(|c| !c.somente_renovacao && !c.bootstrap_catalogo)
                         .map(|c| (*pk, c.rota.clone()))
                 })
                 .collect()
@@ -2767,6 +2873,9 @@ impl RedeGerente {
             };
             let rota = online_map.get(&pk).cloned();
             let online = rota.is_some();
+            let reg_ativo_nao_revogado = estado_conf.map(|ec| {
+                reg.status == EstadoDispositivo::Ativo && !ec.revogados.contains(&pk)
+            });
             let workspaces_autorizados = match estado_conf {
                 Some(ec)
                     if reg.papel == PapelDispositivo::Companion
@@ -2806,6 +2915,11 @@ impl RedeGerente {
                 rota,
                 workspaces_autorizados,
                 somente_leitura,
+                ultimo_erro: if online || reg_ativo_nao_revogado == Some(false) {
+                    None
+                } else {
+                    self.diag.ultimo_erro_par(&pk)
+                },
             });
         }
 
@@ -3367,6 +3481,7 @@ impl RedeGerente {
     /// Também recupera uma rede `"ativa"` cujo runtime não subiu (ex.: chaveiro ainda bloqueado
     /// no login): tenta subir os ouvintes e, em falha, registra `erro_runtime` para a UI.
     pub async fn retomar_rede(self: &Arc<Self>) -> ResRede<()> {
+        let _voo = self.sair_lock.lock().await;
         self.invalidar_cache_chaveiro_e_estado();
         self.portal_tela.definir_rede_pausada(false);
         let r = self.retomar_rede_interno().await;
@@ -3375,7 +3490,9 @@ impl RedeGerente {
                 let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
                 cfg.preferencias.rede.estado == "ativa"
             };
-            if ativa && !self.runtime_esta_ativo() {
+            if matches!(e, ErroRede::DispositivoRevogado(_))
+                || (ativa && !self.runtime_esta_ativo())
+            {
                 self.definir_erro_inicializacao(Some(mensagem_erro_inicializacao(e)));
                 self.emitir_tela(json!({ "acao": "rede", "evento": "estado_mudou" }));
             }
@@ -3853,7 +3970,7 @@ impl RedeGerente {
         }
     }
 
-    fn cancelar_pareamento_e_drenar(&self) -> Vec<String> {
+    pub(super) fn cancelar_pareamento_e_drenar(&self) -> Vec<String> {
         // M5: Sinaliza cancelamento ANTES de fechar janela/abortar tarefas para impedir que
         // qualquer `emitir_delegacao_e_boas_vindas` em `spawn_blocking` grave novo `Delegar`.
         {
@@ -4773,7 +4890,7 @@ impl RedeGerente {
 
     // ---------- Selective Sync por máquina (v0.5.2) ----------
 
-    fn mutar_config_sincronizada<F>(&self, f: F) -> ResRede<()>
+    pub(super) fn mutar_config_sincronizada<F>(&self, f: F) -> ResRede<()>
     where
         F: Fn(&mut Config),
     {
@@ -6140,7 +6257,21 @@ impl RedeGerente {
         for (par_pub, tx) in self.listar_canais_urgentes_normais() {
             let g_push = Arc::clone(self);
             if let Ok(Ok(Some(resp))) = tokio::task::spawn_blocking(move || {
-                g_push.tratar_catalogo_sync_pedido_sync(par_pub, 0, None, v_cat_carencia)
+                g_push.tratar_catalogo_sync_pedido_sync(par_pub, 0, None, v_cat_carencia, false)
+            })
+            .await
+                && let Ok(bytes) = serde_json::to_vec(&resp)
+            {
+                let _ = tx.send(bytes).await;
+            }
+        }
+
+        // Empurra também `CredenciaisSyncResposta` a todos os `Companion`s sobreviventes
+        // conectados ao vivo (atualizando log + nova `K_rede` sem perder a sessão).
+        for (comp_pub, tx) in self.conexoes_urgentes_companions() {
+            let g_push = Arc::clone(self);
+            if let Ok(Ok(resp)) = tokio::task::spawn_blocking(move || {
+                g_push.tratar_credenciais_sync_pedido_sync(comp_pub, 0, None, 0, None)
             })
             .await
                 && let Ok(bytes) = serde_json::to_vec(&resp)
@@ -6771,11 +6902,11 @@ impl RedeGerente {
         let nova_identidade = self.identidade_transporte_async().await.ok();
         let mut rt = self.runtime.lock().await;
         if let Some(ativo) = rt.as_mut() {
-            if let Some(id_t) = nova_identidade {
+            if let Some(id_t) = nova_identidade.as_ref() {
                 *ativo
                     .identidade_ativa
                     .write()
-                    .unwrap_or_else(|e| e.into_inner()) = id_t;
+                    .unwrap_or_else(|e| e.into_inner()) = id_t.clone();
             }
             if let Some(k_rede) = nova_k_rede {
                 if let Some(desc) = ativo.descoberta.take() {
@@ -6792,8 +6923,13 @@ impl RedeGerente {
                     .rede
                     .descoberta_lan;
                 if descoberta_lan {
+                    let chaves_desc: Vec<ChaveSimetrica> = nova_identidade
+                        .as_ref()
+                        .map(|id| id.k_rede_vigentes.iter().map(|(_, k)| k.clone()).collect())
+                        .filter(|v: &Vec<ChaveSimetrica>| !v.is_empty())
+                        .unwrap_or_else(|| vec![k_rede]);
                     let (desc, h_desc) = iniciar_descoberta_se_elegivel(
-                        k_rede,
+                        chaves_desc,
                         &ativo.enderecos_ouvintes,
                         Arc::clone(&self.filtro_descoberta),
                         ativo.gerente_weak.clone(),
@@ -6838,7 +6974,22 @@ impl RedeGerente {
         self: &Arc<Self>,
         ouvintes: Vec<TcpListener>,
     ) -> ResRede<()> {
-        let identidade = self.identidade_transporte_async().await?;
+        let identidade = match self.identidade_transporte_async().await {
+            Ok(id) => id,
+            Err(ErroRede::DispositivoRevogado(msg)) => {
+                self.definir_erro_inicializacao(Some(msg.clone()));
+                return Err(ErroRede::DispositivoRevogado(msg));
+            }
+            Err(e) => return Err(e),
+        };
+        if let Ok(cat) = CatalogoDono::abrir(&self.caminho_catalogo())
+            && let Ok(estado) = cat.reconstruir_estado_atual()
+            && estado.revogados.contains(&identidade.device_pub())
+        {
+            let msg = "Este dispositivo foi revogado da Rede Pessoal. Reautorize-o para voltar a sincronizar.";
+            self.definir_erro_inicializacao(Some(msg.to_string()));
+            return Err(ErroRede::DispositivoRevogado(msg.into()));
+        }
         let descoberta_lan = {
             let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
             cfg.preferencias.rede.descoberta_lan
@@ -7130,9 +7281,14 @@ impl RedeGerente {
         }));
 
         let (descoberta, tarefa_descoberta) = if descoberta_lan {
-            if let Ok((_, k_rede)) = identidade.k_rede_atual() {
+            let chaves_desc: Vec<ChaveSimetrica> = identidade
+                .k_rede_vigentes
+                .iter()
+                .map(|(_, k)| k.clone())
+                .collect();
+            if !chaves_desc.is_empty() {
                 iniciar_descoberta_se_elegivel(
-                    k_rede.clone(),
+                    chaves_desc,
                     &enderecos_ouvintes,
                     Arc::clone(&self.filtro_descoberta),
                     Arc::downgrade(self),
@@ -7273,7 +7429,7 @@ impl RedeGerente {
         }
     }
 
-    async fn parar_ouvintes_e_conexoes(&self) {
+    pub(super) async fn parar_ouvintes_e_conexoes(&self) {
         let _guard = self.ouvintes_lock.lock().await;
         self.parar_ouvintes_e_conexoes_sem_lock().await;
         self.definir_erro_inicializacao(None);
@@ -7560,8 +7716,10 @@ impl RedeGerente {
         .await
         {
             Ok(e) => e,
-            Err(_) => {
-                // Anti-enumeração: encerramento silencioso sem log ruidoso nem resposta ao par.
+            Err(e) => {
+                // Anti-enumeração: encerramento silencioso, 0 bytes ao par. Só o diagnóstico local
+                // (por IP, com log limitado a 1 linha/10 min) registra o motivo.
+                self.diag_entrada_recusada(&peer_addr.ip().to_string(), &e);
                 return;
             }
         };
@@ -7653,8 +7811,11 @@ impl RedeGerente {
     {
         let par_pub = conn.par_pub;
         let par_papel = conn.par_atestado.papel;
+        let par_atestado_sessao = conn.par_atestado.clone();
         let canal = conn.canal;
         let somente_renovacao = conn.somente_renovacao;
+        let bootstrap_catalogo = conn.bootstrap_catalogo;
+        let k_rede_versao_negociada = conn.k_rede_versao_negociada;
         let limite = if somente_renovacao {
             LIMITE_FRAME_CONTROLE
         } else if canal == CanalTransporte::Urgente {
@@ -7667,10 +7828,12 @@ impl RedeGerente {
             .to_string();
 
         // Atualiza contato/visto_em e persiste o atestado recém-validado do par no catálogo
-        // (exceto no lado servidor de sessão restrita `somente_renovacao`, onde o atestado está vencido).
+        // (exceto no lado servidor de sessão restrita `somente_renovacao`, onde o atestado está
+        // vencido, e em `bootstrap_catalogo`, onde o atestado ainda depende de revalidação).
         // Só registra `peer_addr` em `dispositivos.enderecos` quando `eh_cliente == true` (endereço de
         // escuta real do par); no lado servidor `peer_addr` tem porta efêmera de origem do cliente.
         if (!somente_renovacao || eh_cliente)
+            && !bootstrap_catalogo
             && let Ok(mut cat) = CatalogoDono::abrir(&self.caminho_catalogo())
         {
             let _ = cat.salvar_atestado(&conn.par_atestado);
@@ -7821,32 +7984,53 @@ impl RedeGerente {
                 }
 
                 // Ao estabelecer sessão `Urgente`, dispara automaticamente `RenovarPedido`
-                // se o atestado local já atingiu a janela de renovação (>= 7d ou vencido no cliente)!
+                // se o atestado local já atingiu a janela de renovação (>= 7d ou vencido no cliente),
+                // ou `CredenciaisSyncPedido` quando em modo `bootstrap_catalogo`!
                 let servidor_restrito = somente_renovacao && !eh_cliente;
-                if !servidor_restrito {
-                    let g_prep = Arc::clone(&gerente_cons);
-                    let agora = agora_unix_secs();
-                    if let Ok(Ok(Some(atestado_parcial))) = tokio::task::spawn_blocking(move || {
-                        g_prep.verificar_e_preparar_renovacao_local(agora)
+                let mut em_bootstrap = bootstrap_catalogo;
+                // Quando este nó é o cliente em `bootstrap_catalogo`, o servidor atualizado pode
+                // ver este nó como `Completo` e enviar 1 `CatalogoSyncPedido` espontâneo na
+                // abertura da sessão antes de responder nosso `CredenciaisSyncPedido`. Ignoramos
+                // (sem responder nada!) esse único pedido inicial no lado cliente; qualquer outro
+                // pedido (ou qualquer pedido no lado servidor) é recusado e encerra a conexão.
+                let mut ignorou_catalogo_pedido_servidor = false;
+
+                if em_bootstrap {
+                    let g_cred = Arc::clone(&gerente_cons);
+                    if let Ok(Ok(Some(pedido_cred))) = tokio::task::spawn_blocking(move || {
+                        g_cred.preparar_pedido_credenciais_sync()
                     })
                     .await
-                        && let Ok(bytes) = serde_json::to_vec(&MensagemControleRede::RenovarPedido {
-                            atestado: atestado_parcial,
-                        })
+                        && let Ok(bytes) = serde_json::to_vec(&pedido_cred)
                     {
                         let _ = tx_out_cons.send(bytes).await;
                     }
-                }
+                } else {
+                    if !servidor_restrito {
+                        let g_prep = Arc::clone(&gerente_cons);
+                        let agora = agora_unix_secs();
+                        if let Ok(Ok(Some(atestado_parcial))) = tokio::task::spawn_blocking(move || {
+                            g_prep.verificar_e_preparar_renovacao_local(agora)
+                        })
+                        .await
+                            && let Ok(bytes) = serde_json::to_vec(&MensagemControleRede::RenovarPedido {
+                                atestado: atestado_parcial,
+                            })
+                        {
+                            let _ = tx_out_cons.send(bytes).await;
+                        }
+                    }
 
-                // Sessão `Urgente` normal (`!somente_renovacao`): inicia sync P1 de catálogo e bancadas.
-                if !somente_renovacao {
-                    gerente_cons
-                        .iniciar_sync_p1_em_conexao(par_pub, &tx_out_cons)
-                        .await;
+                    // Sessão `Urgente` normal (`!somente_renovacao && !em_bootstrap`): inicia sync P1.
+                    if !somente_renovacao {
+                        gerente_cons
+                            .iniciar_sync_p1_em_conexao(par_pub, &tx_out_cons)
+                            .await;
+                    }
                 }
 
                 while let Some(frame) = rx_in.recv().await {
-                    if !somente_renovacao {
+                    if !somente_renovacao && !em_bootstrap {
                         gerente_cons
                             .ultimo_contato_par
                             .lock()
@@ -7861,7 +8045,7 @@ impl RedeGerente {
                             }) {
                                 let _ = tx_out_cons.send(b).await;
                             }
-                            if somente_renovacao {
+                            if somente_renovacao || em_bootstrap {
                                 let _ = derrubar_tx_cons.send(true);
                                 break;
                             }
@@ -7872,14 +8056,18 @@ impl RedeGerente {
                     if servidor_restrito
                         && !matches!(
                             quadro,
-                            QuadroUrgente::Controle(MensagemControleRede::RenovarPedido { .. })
+                            QuadroUrgente::Controle(
+                                MensagemControleRede::RenovarPedido { .. }
+                                    | MensagemControleRede::CredenciaisSyncPedido { .. }
+                            )
                         )
                     {
                         if let Ok(b) = serde_json::to_vec(&MensagemControleRede::ErroControle {
-                            mensagem: "sessão restrita a renovação aceita apenas RenovarPedido"
+                            mensagem: "sessão restrita a renovação aceita apenas RenovarPedido ou CredenciaisSyncPedido"
                                 .into(),
                         }) {
                             let _ = tx_out_cons.send(b).await;
+                            tokio::time::sleep(Duration::from_millis(25)).await;
                         }
                         let _ = derrubar_tx_cons.send(true);
                         break;
@@ -7893,6 +8081,34 @@ impl RedeGerente {
                         }
                         let _ = derrubar_tx_cons.send(true);
                         break;
+                    }
+
+                    if em_bootstrap {
+                        if eh_cliente
+                            && !ignorou_catalogo_pedido_servidor
+                            && matches!(quadro, QuadroUrgente::P1(MensagemP1::CatalogoSyncPedido { .. }))
+                        {
+                            ignorou_catalogo_pedido_servidor = true;
+                            continue;
+                        }
+                        if !matches!(
+                            quadro,
+                            QuadroUrgente::Controle(
+                                MensagemControleRede::CredenciaisSyncResposta { .. }
+                                    | MensagemControleRede::SincronizarLog { .. }
+                                    | MensagemControleRede::ErroControle { .. }
+                            ) | QuadroUrgente::P1(MensagemP1::CatalogoSyncResposta(_))
+                        ) {
+                            if let Ok(b) = serde_json::to_vec(&MensagemControleRede::ErroControle {
+                                mensagem: "sessão em bootstrap de catálogo aceita apenas respostas de atualização até concluir revalidação"
+                                    .into(),
+                            }) {
+                                let _ = tx_out_cons.send(b).await;
+                                tokio::time::sleep(Duration::from_millis(25)).await;
+                            }
+                            let _ = derrubar_tx_cons.send(true);
+                            break;
+                        }
                     }
 
                     match quadro {
@@ -7930,6 +8146,163 @@ impl RedeGerente {
                                         "acao": "rede",
                                         "evento": "atestado_renovado",
                                     }));
+                                }
+                            }
+                            MensagemControleRede::CredenciaisSyncPedido {
+                                ultimo_seq_log,
+                                hash_cabeca,
+                                versao_k_rede,
+                                renovar_atestado,
+                            } => {
+                                let g_cred = Arc::clone(&gerente_cons);
+                                let res_cred = tokio::task::spawn_blocking(move || {
+                                    g_cred.tratar_credenciais_sync_pedido_sync(
+                                        par_pub,
+                                        ultimo_seq_log,
+                                        hash_cabeca,
+                                        versao_k_rede,
+                                        renovar_atestado,
+                                    )
+                                })
+                                .await;
+                                match res_cred {
+                                    Ok(Ok(resp)) => {
+                                        if let Ok(bytes) = serde_json::to_vec(&resp) {
+                                            let _ = tx_out_cons.send(bytes).await;
+                                        }
+                                    }
+                                    Ok(Err(e)) => {
+                                        let derrubar = matches!(
+                                            e,
+                                            ErroRede::DispositivoRevogado(_)
+                                                | ErroRede::ConflitoLog(_)
+                                        );
+                                        if let Ok(b) = serde_json::to_vec(
+                                            &MensagemControleRede::ErroControle {
+                                                mensagem: e.to_string(),
+                                            },
+                                        ) {
+                                            let _ = tx_out_cons.send(b).await;
+                                        }
+                                        if derrubar {
+                                            let _ = derrubar_tx_cons.send(true);
+                                            break;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        if let Ok(b) = serde_json::to_vec(
+                                            &MensagemControleRede::ErroControle {
+                                                mensagem: format!(
+                                                    "erro interno em CredenciaisSyncPedido: {e}"
+                                                ),
+                                            },
+                                        ) {
+                                            let _ = tx_out_cons.send(b).await;
+                                        }
+                                    }
+                                }
+                            }
+                            MensagemControleRede::CredenciaisSyncResposta {
+                                eventos_log,
+                                envelope_k_rede,
+                                atestado_renovado,
+                                atestados_pares,
+                            } => {
+                                let g_cred = Arc::clone(&gerente_cons);
+                                let res_cred = tokio::task::spawn_blocking(move || {
+                                    g_cred.tratar_credenciais_sync_resposta_sync(
+                                        eventos_log,
+                                        envelope_k_rede,
+                                        atestado_renovado,
+                                        atestados_pares,
+                                    )
+                                })
+                                .await;
+                                match res_cred {
+                                    Ok(Ok(ef)) => {
+                                        if ef.proprio_revogado {
+                                            gerente_cons.tratar_auto_revogacao().await;
+                                            let _ = derrubar_tx_cons.send(true);
+                                            break;
+                                        }
+                                        if ef.anel_atualizado {
+                                            gerente_cons
+                                                .atualizar_identidade_runtime_e_descoberta(
+                                                    ef.nova_k_rede.clone(),
+                                                )
+                                                .await;
+                                        }
+                                        if !ef.dispositivos_derrubar.is_empty() {
+                                            gerente_cons.derrubar_dispositivos_revogados(
+                                                &ef.dispositivos_derrubar,
+                                            );
+                                            if ef.dispositivos_derrubar.contains(&par_pub) {
+                                                let _ = derrubar_tx_cons.send(true);
+                                                break;
+                                            }
+                                        }
+                                        if em_bootstrap {
+                                            let g_rev = Arc::clone(&gerente_cons);
+                                            let at_par = par_atestado_sessao.clone();
+                                            let revalidado = tokio::task::spawn_blocking(move || {
+                                                g_rev.revalidar_atestado_par_bootstrap_sync(
+                                                    &par_pub, &at_par,
+                                                )
+                                            })
+                                            .await;
+                                            match revalidado {
+                                                Ok(Ok(())) => {
+                                                    em_bootstrap = false;
+                                                    gerente_cons.promover_conexao_bootstrap(
+                                                        &par_pub, conn_id,
+                                                    );
+                                                    gerente_cons
+                                                        .iniciar_sync_p1_em_conexao(
+                                                            par_pub,
+                                                            &tx_out_cons,
+                                                        )
+                                                        .await;
+                                                }
+                                                _ => {
+                                                    let _ = derrubar_tx_cons.send(true);
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        if let Some(nova_v) = ef.nova_v_rede
+                                            && nova_v > k_rede_versao_negociada
+                                        {
+                                            gerente_cons.disparar_reconexao_upgrade_k_rede(
+                                                par_pub,
+                                                eh_cliente.then_some(peer_addr),
+                                            );
+                                        }
+                                    }
+                                    Ok(Err(e)) => {
+                                        let derrubar = em_bootstrap
+                                            || matches!(
+                                                e,
+                                                ErroRede::DispositivoRevogado(_)
+                                                    | ErroRede::ConflitoLog(_)
+                                            );
+                                        if let Ok(b) = serde_json::to_vec(
+                                            &MensagemControleRede::ErroControle {
+                                                mensagem: e.to_string(),
+                                            },
+                                        ) {
+                                            let _ = tx_out_cons.send(b).await;
+                                        }
+                                        if derrubar {
+                                            let _ = derrubar_tx_cons.send(true);
+                                            break;
+                                        }
+                                    }
+                                    Err(_) => {
+                                        if em_bootstrap {
+                                            let _ = derrubar_tx_cons.send(true);
+                                            break;
+                                        }
+                                    }
                                 }
                             }
                             MensagemControleRede::SincronizarLog { eventos } => {
@@ -7992,12 +8365,121 @@ impl RedeGerente {
                             }
                         },
                         QuadroUrgente::P1(msg_p1) => {
-                            let derrubar = gerente_cons
-                                .tratar_mensagem_p1(par_pub, msg_p1, &tx_out_cons)
+                            let eh_catalogo_resp =
+                                matches!(msg_p1, MensagemP1::CatalogoSyncResposta(_));
+                            if em_bootstrap {
+                                let MensagemP1::CatalogoSyncResposta(selado) = msg_p1 else {
+                                    let _ = derrubar_tx_cons.send(true);
+                                    break;
+                                };
+                                let g_pre = Arc::clone(&gerente_cons);
+                                let at_par = par_atestado_sessao.clone();
+                                let selado_pre = selado.clone();
+                                let prevalidado = tokio::task::spawn_blocking(move || {
+                                    g_pre.prevalidar_catalogo_sync_bootstrap_sync(
+                                        par_pub, &at_par, &selado_pre,
+                                    )
+                                })
                                 .await;
-                            if derrubar {
-                                let _ = derrubar_tx_cons.send(true);
-                                break;
+                                match prevalidado {
+                                    Ok(Ok(())) => {}
+                                    Ok(Err(e)) => {
+                                        if let Ok(b) = serde_json::to_vec(
+                                            &MensagemControleRede::ErroControle {
+                                                mensagem: e.to_string(),
+                                            },
+                                        ) {
+                                            let _ = tx_out_cons.send(b).await;
+                                            tokio::time::sleep(Duration::from_millis(25)).await;
+                                        }
+                                        let _ = derrubar_tx_cons.send(true);
+                                        break;
+                                    }
+                                    Err(_) => {
+                                        let _ = derrubar_tx_cons.send(true);
+                                        break;
+                                    }
+                                }
+                                let mut nova_v_rede_opt = None;
+                                let derrubar = gerente_cons
+                                    .tratar_mensagem_p1(
+                                        par_pub,
+                                        MensagemP1::CatalogoSyncResposta(selado),
+                                        &tx_out_cons,
+                                        &mut nova_v_rede_opt,
+                                        true,
+                                    )
+                                    .await;
+                                if derrubar {
+                                    let _ = derrubar_tx_cons.send(true);
+                                    break;
+                                }
+                                let g_rev = Arc::clone(&gerente_cons);
+                                let at_par = par_atestado_sessao.clone();
+                                let revalidado = tokio::task::spawn_blocking(move || {
+                                    g_rev.revalidar_atestado_par_bootstrap_sync(&par_pub, &at_par)
+                                })
+                                .await;
+                                match revalidado {
+                                    Ok(Ok(())) => {
+                                        em_bootstrap = false;
+                                        gerente_cons
+                                            .promover_conexao_bootstrap(&par_pub, conn_id);
+                                        gerente_cons
+                                            .enviar_watermarks_para_par(par_pub, &tx_out_cons, None)
+                                            .await;
+                                        gerente_cons
+                                            .enviar_watermarks_cofre_para_par(
+                                                par_pub,
+                                                &tx_out_cons,
+                                                None,
+                                            )
+                                            .await;
+                                        gerente_cons
+                                            .enviar_watermarks_chat_para_par(
+                                                par_pub,
+                                                &tx_out_cons,
+                                                None,
+                                            )
+                                            .await;
+                                    }
+                                    _ => {
+                                        let _ = derrubar_tx_cons.send(true);
+                                        break;
+                                    }
+                                }
+                                if let Some(nova_v) = nova_v_rede_opt
+                                    && nova_v > k_rede_versao_negociada
+                                {
+                                    gerente_cons.disparar_reconexao_upgrade_k_rede(
+                                        par_pub,
+                                        eh_cliente.then_some(peer_addr),
+                                    );
+                                }
+                            } else {
+                                let _ = eh_catalogo_resp;
+                                let mut nova_v_rede_opt = None;
+                                let derrubar = gerente_cons
+                                    .tratar_mensagem_p1(
+                                        par_pub,
+                                        msg_p1,
+                                        &tx_out_cons,
+                                        &mut nova_v_rede_opt,
+                                        false,
+                                    )
+                                    .await;
+                                if derrubar {
+                                    let _ = derrubar_tx_cons.send(true);
+                                    break;
+                                }
+                                if let Some(nova_v) = nova_v_rede_opt
+                                    && nova_v > k_rede_versao_negociada
+                                {
+                                    gerente_cons.disparar_reconexao_upgrade_k_rede(
+                                        par_pub,
+                                        eh_cliente.then_some(peer_addr),
+                                    );
+                                }
                             }
                         }
                         QuadroUrgente::Rpc(msg_rpc) => {
@@ -8074,20 +8556,29 @@ impl RedeGerente {
             // Se este `conn_id` já foi removido (ex.: substituído por reconexão mais nova,
             // `derrubar_conexoes_de` ou `parar_ouvintes_e_conexoes`), NÃO executa cleanup
             // de `par_pub` para jamais interferir na conexão substituta!
-            let (removida, ficou_offline, perdeu_urgente, perdeu_carga) = {
+            let (removida, ficou_offline, perdeu_urgente, perdeu_carga, era_bootstrap) = {
                 let mut mapa = gerente_c.conexoes.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(lista) = mapa.get_mut(&par_pub) {
                     let antes = lista.len();
+                    let era_boot = lista
+                        .iter()
+                        .find(|c| c.id == conn_id)
+                        .map(|c| c.bootstrap_catalogo)
+                        .unwrap_or(bootstrap_catalogo);
                     lista.retain(|c| c.id != conn_id);
                     if lista.len() == antes {
-                        (false, false, false, false)
+                        (false, false, false, false, era_boot)
                     } else {
-                        let tem_urgente = lista
-                            .iter()
-                            .any(|c| c.canal == CanalTransporte::Urgente && !c.somente_renovacao);
-                        let tem_carga = lista
-                            .iter()
-                            .any(|c| c.canal == CanalTransporte::Carga && !c.somente_renovacao);
+                        let tem_urgente = lista.iter().any(|c| {
+                            c.canal == CanalTransporte::Urgente
+                                && !c.somente_renovacao
+                                && !c.bootstrap_catalogo
+                        });
+                        let tem_carga = lista.iter().any(|c| {
+                            c.canal == CanalTransporte::Carga
+                                && !c.somente_renovacao
+                                && !c.bootstrap_catalogo
+                        });
                         if lista.is_empty() {
                             mapa.remove(&par_pub);
                             (
@@ -8095,6 +8586,7 @@ impl RedeGerente {
                                 true,
                                 canal == CanalTransporte::Urgente,
                                 canal == CanalTransporte::Carga,
+                                era_boot,
                             )
                         } else {
                             (
@@ -8102,17 +8594,18 @@ impl RedeGerente {
                                 false,
                                 canal == CanalTransporte::Urgente && !tem_urgente,
                                 canal == CanalTransporte::Carga && !tem_carga,
+                                era_boot,
                             )
                         }
                     }
                 } else {
-                    (false, false, false, false)
+                    (false, false, false, false, bootstrap_catalogo)
                 }
             };
 
             // Se desconectou o único canal `Carga` ativo do par, recoloca imediatamente na fila
             // os chunks em voo desse par.
-            if removida && perdeu_carga && !somente_renovacao {
+            if removida && perdeu_carga && !somente_renovacao && !era_bootstrap {
                 let liberados = gerente_c
                     .fila_carga
                     .lock()
@@ -8123,7 +8616,7 @@ impl RedeGerente {
                 }
             }
 
-            if removida && (ficou_offline || perdeu_urgente) && !somente_renovacao {
+            if removida && (ficou_offline || perdeu_urgente) && !somente_renovacao && !era_bootstrap {
                 gerente_c.cancelar_assinaturas_rpc_do_par(&par_pub);
                 // o ditado do celular não sobrevive à conexão: o motor do PC volta para quem precisar
                 gerente_c.companion.ditado.descartar_do_par(&par_pub);
@@ -8203,20 +8696,24 @@ impl RedeGerente {
             .read()
             .unwrap_or_else(|e| e.into_inner());
 
-        // Substitui eventual conexão anterior do mesmo `(canal, somente_renovacao)` para `par_pub`:
+        // Substitui eventual conexão anterior do mesmo `(canal, somente_renovacao, bootstrap_catalogo)` para `par_pub`:
         // retira a antiga do mapa antes de sinalizar `derrubar_tx`, garantindo que `find()` sempre
-        // roteie para a conexão nova e que o encerramento da antiga seja no-op (`removida == false`).
+        // roteie para a conexão nova e que o encerramento da antiga seja no-op (`removida == false`),
+        // e garantindo que uma sessão em `bootstrap_catalogo` jamais derrube uma `Urgente` normal.
         let (era_primeira_conn_par, substituiu_mesmo_canal, descartada_por_desempate) = {
             let mut mapa = self.conexoes.lock().unwrap_or_else(|e| e.into_inner());
             let entrada = mapa.entry(par_pub).or_default();
             if canal == CanalTransporte::Urgente
                 && !somente_renovacao
+                && !bootstrap_catalogo
                 && let Some(proprio_pub) = proprio_pub_opt
                 && proprio_pub != par_pub
                 && entrada.iter().any(|c| {
                     c.canal == CanalTransporte::Urgente
                         && !c.somente_renovacao
+                        && !c.bootstrap_catalogo
                         && c.eh_cliente != eh_cliente
+                        && c.k_rede_versao_negociada >= k_rede_versao_negociada
                         && c.conectado_em.elapsed() < JANELA_ANTI_PING_PONG
                         && !c.tx_enviar.is_closed()
                 })
@@ -8233,6 +8730,7 @@ impl RedeGerente {
                     while i < entrada.len() {
                         if entrada[i].canal == canal
                             && entrada[i].somente_renovacao == somente_renovacao
+                            && entrada[i].bootstrap_catalogo == bootstrap_catalogo
                         {
                             antigas_derrubar.push(entrada.swap_remove(i));
                         } else {
@@ -8249,6 +8747,8 @@ impl RedeGerente {
                         eh_cliente,
                         conectado_em: Instant::now(),
                         somente_renovacao,
+                        bootstrap_catalogo,
+                        k_rede_versao_negociada,
                         tx_enviar: tx_out,
                         derrubar_tx,
                         handle,
@@ -8265,6 +8765,7 @@ impl RedeGerente {
                 while i < entrada.len() {
                     if entrada[i].canal == canal
                         && entrada[i].somente_renovacao == somente_renovacao
+                        && entrada[i].bootstrap_catalogo == bootstrap_catalogo
                     {
                         antigas_derrubar.push(entrada.swap_remove(i));
                     } else {
@@ -8281,6 +8782,8 @@ impl RedeGerente {
                     eh_cliente,
                     conectado_em: Instant::now(),
                     somente_renovacao,
+                    bootstrap_catalogo,
+                    k_rede_versao_negociada,
                     tx_enviar: tx_out,
                     derrubar_tx,
                     handle,
@@ -8292,7 +8795,7 @@ impl RedeGerente {
             }
         };
         if descartada_por_desempate {
-            if eh_cliente && canal == CanalTransporte::Urgente && !somente_renovacao {
+            if eh_cliente && canal == CanalTransporte::Urgente && !somente_renovacao && !bootstrap_catalogo {
                 self.enderecos_escuta_par
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -8300,7 +8803,7 @@ impl RedeGerente {
             }
             return;
         }
-        if substituiu_mesmo_canal && !somente_renovacao {
+        if substituiu_mesmo_canal && !somente_renovacao && !bootstrap_catalogo {
             if canal == CanalTransporte::Urgente {
                 self.cancelar_assinaturas_rpc_do_par(&par_pub);
                 self.limpar_rpcs_pendentes_do_par(&par_pub);
@@ -8343,7 +8846,7 @@ impl RedeGerente {
                 }
             }
         }
-        if canal == CanalTransporte::Urgente && !somente_renovacao {
+        if canal == CanalTransporte::Urgente && !somente_renovacao && !bootstrap_catalogo {
             if eh_cliente {
                 self.enderecos_escuta_par
                     .lock()
@@ -8363,7 +8866,7 @@ impl RedeGerente {
         }
         let _ = pronto_tx.send(());
 
-        if !somente_renovacao && (canal == CanalTransporte::Urgente || era_primeira_conn_par) {
+        if !somente_renovacao && !bootstrap_catalogo && (canal == CanalTransporte::Urgente || era_primeira_conn_par) {
             self.emitir_tela(json!({
                 "acao": "rede",
                 "evento": "par_conectado",
@@ -8372,6 +8875,7 @@ impl RedeGerente {
             }));
         }
         if !somente_renovacao
+            && !bootstrap_catalogo
             && canal == CanalTransporte::Urgente
             && par_papel == PapelDispositivo::Par
         {
@@ -8767,9 +9271,11 @@ impl RedeGerente {
             .iter()
             .filter(|(pk, lista)| {
                 !offline.contains(*pk)
-                    && lista
-                        .iter()
-                        .any(|c| c.canal == CanalTransporte::Urgente && !c.somente_renovacao)
+                    && lista.iter().any(|c| {
+                        c.canal == CanalTransporte::Urgente
+                            && !c.somente_renovacao
+                            && !c.bootstrap_catalogo
+                    })
             })
             .map(|(pk, _)| *pk)
             .collect();
@@ -8825,6 +9331,7 @@ impl RedeGerente {
                         c.canal == CanalTransporte::Urgente
                             && c.papel == PapelDispositivo::Companion
                             && !c.somente_renovacao
+                            && !c.bootstrap_catalogo
                     })
                     .map(|c| (*pk, c.tx_enviar.clone()))
             })
@@ -8938,13 +9445,42 @@ impl RedeGerente {
         let (v_rede, k_rede) = anel
             .k_rede_vigente()
             .ok_or_else(|| ErroRede::Cripto("K_rede ausente no anel".into()))?;
-        envelopes_novos.push(criar_envelope_chave(
-            "rede",
-            v_rede,
-            TipoChave::Rede,
-            &solicitacao.x25519_pub,
-            k_rede,
-        )?);
+        let v_rede_log = estado_atual
+            .chave_versao_vigente
+            .get("rede")
+            .copied()
+            .unwrap_or(1);
+        if v_rede < v_rede_log {
+            return Err(ErroRede::Cripto(format!(
+                "anel local atrasado em relação ao log de dispositivos (K_rede local v{v_rede} < vigente v{v_rede_log}); sincronize o catálogo antes de parear novos aparelhos"
+            )));
+        }
+        if solicitacao.papel == PapelDispositivo::Par {
+            // Para novo `Par`: sela todas as versões históricas de `K_rede` (até o teto de transporte)
+            // para permitir resgatar pares offline mesmo com o fundador desligado.
+            for (&v, k) in anel
+                .k_rede
+                .iter()
+                .rev()
+                .take(MAX_HISTORICO_K_REDE_TRANSPORTE)
+            {
+                envelopes_novos.push(criar_envelope_chave(
+                    "rede",
+                    v,
+                    TipoChave::Rede,
+                    &solicitacao.x25519_pub,
+                    k,
+                )?);
+            }
+        } else {
+            envelopes_novos.push(criar_envelope_chave(
+                "rede",
+                v_rede,
+                TipoChave::Rede,
+                &solicitacao.x25519_pub,
+                k_rede,
+            )?);
+        }
         chaves_versao.insert("rede".into(), v_rede);
 
         if matches!(
@@ -8952,13 +9488,31 @@ impl RedeGerente {
             PapelDispositivo::Par | PapelDispositivo::Companion
         ) && let Some((v_cat, k_cat)) = anel.k_catalogo_vigente()
         {
-            envelopes_novos.push(criar_envelope_chave(
-                "catalogo_dono",
-                v_cat,
-                TipoChave::Catalogo,
-                &solicitacao.x25519_pub,
-                k_cat,
-            )?);
+            if solicitacao.papel == PapelDispositivo::Par {
+                // Para novo `Par`: sela também as versões anteriores de `K_catalogo`.
+                for (&v, k) in anel
+                    .k_catalogo
+                    .iter()
+                    .rev()
+                    .take(MAX_HISTORICO_K_REDE_TRANSPORTE)
+                {
+                    envelopes_novos.push(criar_envelope_chave(
+                        "catalogo_dono",
+                        v,
+                        TipoChave::Catalogo,
+                        &solicitacao.x25519_pub,
+                        k,
+                    )?);
+                }
+            } else {
+                envelopes_novos.push(criar_envelope_chave(
+                    "catalogo_dono",
+                    v_cat,
+                    TipoChave::Catalogo,
+                    &solicitacao.x25519_pub,
+                    k_cat,
+                )?);
+            }
             chaves_versao.insert("catalogo_dono".into(), v_cat);
         }
 
@@ -9173,10 +9727,36 @@ impl RedeGerente {
             .map(|a| a.to_string())
             .collect();
 
+        let mut envelopes_boas_vindas = envelopes_novos;
+        if solicitacao.papel == PapelDispositivo::Par {
+            // Multi-PC: novo `Par` também recebe cópia dos envelopes vigentes dos demais
+            // dispositivos ativos (cifrados para a X25519 de cada destinatário) para poder
+            // resgatar pares/companions offline caso o fundador esteja desligado.
+            for reg in novo_estado.dispositivos.values() {
+                if reg.status != EstadoDispositivo::Ativo
+                    || novo_estado.revogados.contains(&reg.device_pub)
+                    || reg.x25519_pub == solicitacao.x25519_pub
+                {
+                    continue;
+                }
+                if let Ok(envs_terceiro) = cat.listar_envelopes_para_destinatario(&reg.x25519_pub) {
+                    for env in envs_terceiro {
+                        if novo_estado.hashes_envelopes_vigentes.contains(&env.hash_blake3)
+                            && !envelopes_boas_vindas
+                                .iter()
+                                .any(|e| e.hash_blake3 == env.hash_blake3)
+                        {
+                            envelopes_boas_vindas.push(env);
+                        }
+                    }
+                }
+            }
+        }
+
         let boas_vindas = PacoteBoasVindas {
             dono_id: identidade.dono_id,
             atestado: Some(atestado),
-            envelopes: envelopes_novos,
+            envelopes: envelopes_boas_vindas,
             enderecos_pares,
             payload_extra,
         };
@@ -9246,10 +9826,11 @@ impl RedeGerente {
         let mut senders: HashMap<[u8; 32], mpsc::Sender<Vec<u8>>> = HashMap::new();
 
         for (&pk, lista) in mapa.iter() {
-            let Some(c) = lista
-                .iter()
-                .find(|c| c.canal == CanalTransporte::Urgente && !c.somente_renovacao)
-            else {
+            let Some(c) = lista.iter().find(|c| {
+                c.canal == CanalTransporte::Urgente
+                    && !c.somente_renovacao
+                    && !c.bootstrap_catalogo
+            }) else {
                 continue;
             };
             let rota_lan = c.rota == "lan";
@@ -9288,10 +9869,11 @@ impl RedeGerente {
         let mut senders: HashMap<[u8; 32], mpsc::Sender<Vec<u8>>> = HashMap::new();
 
         for (&pk, lista) in mapa.iter() {
-            let Some(c) = lista
-                .iter()
-                .find(|c| c.canal == CanalTransporte::Urgente && !c.somente_renovacao)
-            else {
+            let Some(c) = lista.iter().find(|c| {
+                c.canal == CanalTransporte::Urgente
+                    && !c.somente_renovacao
+                    && !c.bootstrap_catalogo
+            }) else {
                 continue;
             };
             let rota_lan = c.rota == "lan";
@@ -9389,6 +9971,7 @@ impl RedeGerente {
             lista.iter().any(|c| {
                 c.canal == CanalTransporte::Urgente
                     && !c.somente_renovacao
+                    && !c.bootstrap_catalogo
                     && c.tx_enviar.same_channel(tx)
             })
         })
@@ -9481,6 +10064,8 @@ impl RedeGerente {
         par_pub: [u8; 32],
         msg: MensagemP1,
         tx_out: &mpsc::Sender<Vec<u8>>,
+        nova_v_rede_out: &mut Option<u32>,
+        em_bootstrap: bool,
     ) -> bool {
         // Companion v0.6.0: só o catálogo restrito passa; todo P1 de dados (bancada, cofre, chat) é recusado.
         if self.par_eh_companion_conectado(&par_pub)
@@ -9509,6 +10094,7 @@ impl RedeGerente {
                         ultimo_seq_log,
                         hash_cabeca,
                         versao_catalogo,
+                        true,
                     )
                 })
                 .await
@@ -9542,8 +10128,15 @@ impl RedeGerente {
                 .await
                 {
                     Ok(Ok(ef)) => {
+                        if ef.proprio_revogado {
+                            self.tratar_auto_revogacao().await;
+                            return true;
+                        }
                         if ef.res.anel_atualizado {
                             self.atualizar_identidade_runtime_e_descoberta(ef.nova_k_rede).await;
+                        }
+                        if ef.nova_v_rede.is_some() {
+                            *nova_v_rede_out = ef.nova_v_rede;
                         }
                         if !ef.res.dispositivos_derrubar.is_empty() {
                             self.derrubar_dispositivos_revogados(&ef.res.dispositivos_derrubar);
@@ -9569,6 +10162,7 @@ impl RedeGerente {
                                     0,
                                     None,
                                     versao_cat_par,
+                                    false,
                                 )
                             })
                             .await
@@ -9581,7 +10175,7 @@ impl RedeGerente {
                             let excluir = ef.precisa_push_catalogo_volta.then_some(par_pub);
                             self.notificar_catalogo_broadcast(excluir);
                         }
-                        if !ef.res.rebase_disjunto_vencedor_local {
+                        if !em_bootstrap && !ef.res.rebase_disjunto_vencedor_local {
                             // Após o catálogo convergir (chaves e bancadas conciliadas), inicia
                             // troca de watermarks P1 e de Cofre para todas as bancadas sincronizáveis.
                             self.enviar_watermarks_para_par(par_pub, tx_out, None).await;
@@ -10549,7 +11143,13 @@ impl RedeGerente {
             let online: Vec<[u8; 32]> = if rede_online {
                 let mapa = self.conexoes.lock().unwrap_or_else(|e| e.into_inner());
                 mapa.iter()
-                    .filter(|(_, l)| l.iter().any(|c| c.canal == CanalTransporte::Urgente && !c.somente_renovacao))
+                    .filter(|(_, l)| {
+                        l.iter().any(|c| {
+                            c.canal == CanalTransporte::Urgente
+                                && !c.somente_renovacao
+                                && !c.bootstrap_catalogo
+                        })
+                    })
                     .map(|(pk, _)| *pk)
                     .collect()
             } else {
@@ -11118,7 +11718,7 @@ impl RedeGerente {
         let Some((v_cat, _)) = anel.k_catalogo_vigente() else {
             return Ok(None);
         };
-        self.tratar_catalogo_sync_pedido_sync(par_pub, 0, None, v_cat)
+        self.tratar_catalogo_sync_pedido_sync(par_pub, 0, None, v_cat, false)
     }
 
     fn tratar_catalogo_sync_pedido_sync(
@@ -11127,6 +11727,7 @@ impl RedeGerente {
         ultimo_seq_log: i64,
         hash_cabeca: Option<[u8; 32]>,
         versao_catalogo: u32,
+        aplicar_piso: bool,
     ) -> ResRede<Option<MensagemP1>> {
         let cat = CatalogoDono::abrir(&self.caminho_catalogo())?;
         let Some(identidade) = cat.obter_identidade()? else {
@@ -11179,10 +11780,505 @@ impl RedeGerente {
         {
             payload.meus_workspaces_ativos = self.coletar_meus_workspaces_ativos(&cat);
         }
-        let (v_envio, k_cat) = escolher_chave_catalogo_envio(&anel, versao_catalogo)?;
+        let min_k_cat = if aplicar_piso {
+            cat.obter_min_k_catalogo_versao(&par_pub)?
+        } else {
+            0
+        };
+        let (v_envio, k_cat) =
+            escolher_chave_catalogo_envio_com_piso(&anel, versao_catalogo, min_k_cat)?;
+        if aplicar_piso && versao_catalogo > 0 {
+            let _ = cat.registrar_versao_k_catalogo_confirmada(&par_pub, v_envio.min(versao_catalogo));
+        }
         let sk = SigningKey::from_bytes(&anel.device_ed25519_priv);
         let selado = selar_catalogo_sync(&payload, &k_cat, v_envio, seq_max_log, &sk)?;
         Ok(Some(MensagemP1::CatalogoSyncResposta(selado)))
+    }
+
+    fn preparar_pedido_credenciais_sync(&self) -> ResRede<Option<MensagemControleRede>> {
+        let caminho = self.caminho_catalogo();
+        if !caminho.exists() {
+            return Ok(None);
+        }
+        let cat = CatalogoDono::abrir(&caminho)?;
+        let Some(identidade) = cat.obter_identidade()? else {
+            return Ok(None);
+        };
+        let Some(anel) = self.chaveiro.carregar_anel(&identidade.dono_id)? else {
+            return Ok(None);
+        };
+        let estado = cat.reconstruir_estado_atual()?;
+        let seq = estado.cabeca_log.seq;
+        let hash_cabeca = (seq > 0).then_some(estado.cabeca_log.hash);
+        let versao_k_rede = anel.k_rede_vigente().map(|(v, _)| v).unwrap_or(0);
+        Ok(Some(MensagemControleRede::CredenciaisSyncPedido {
+            ultimo_seq_log: seq,
+            hash_cabeca,
+            versao_k_rede,
+            renovar_atestado: None,
+        }))
+    }
+
+    fn tratar_credenciais_sync_pedido_sync(
+        &self,
+        par_pub: [u8; 32],
+        ultimo_seq_log: i64,
+        hash_cabeca: Option<[u8; 32]>,
+        versao_k_rede: u32,
+        renovar_atestado: Option<AtestadoVigencia>,
+    ) -> ResRede<MensagemControleRede> {
+        let cat = CatalogoDono::abrir(&self.caminho_catalogo())?;
+        let identidade = cat.obter_identidade()?.ok_or_else(|| {
+            ErroRede::Invalido("identidade_rede ausente em CredenciaisSyncPedido".into())
+        })?;
+        let estado = cat.reconstruir_estado_atual()?;
+        if cat.esta_suspenso(&par_pub)? {
+            return Err(ErroRede::ConflitoLog(
+                "dispositivo suspenso não pode sincronizar credenciais".into(),
+            ));
+        }
+        if estado.revogados.contains(&par_pub) {
+            return Err(ErroRede::DispositivoRevogado(
+                "dispositivo solicitante de credenciais está revogado".into(),
+            ));
+        }
+        let Some(reg_par) = estado.dispositivos.get(&par_pub) else {
+            return Err(ErroRede::NaoAutorizado(
+                "dispositivo solicitante de credenciais desconhecido".into(),
+            ));
+        };
+        if reg_par.status != EstadoDispositivo::Ativo {
+            return Err(ErroRede::NaoAutorizado(
+                "dispositivo solicitante de credenciais não está ativo".into(),
+            ));
+        }
+
+        let todos_eventos = cat.listar_log_dispositivos()?;
+        let hash_bate = ultimo_seq_log > 0
+            && hash_cabeca.is_some_and(|h_rem| {
+                todos_eventos
+                    .iter()
+                    .find(|e| e.seq == ultimo_seq_log)
+                    .is_some_and(|e| e.hash == h_rem)
+            });
+        let eventos_log: Vec<EventoLogDispositivos> = if hash_bate {
+            todos_eventos
+                .into_iter()
+                .filter(|e| e.seq > ultimo_seq_log)
+                .collect()
+        } else {
+            todos_eventos
+        };
+
+        let v_rede_vigente = estado.chave_versao_vigente.get("rede").copied().unwrap_or(1);
+        let envelope_k_rede = if versao_k_rede < v_rede_vigente {
+            cat.listar_envelopes(Some(&reg_par.x25519_pub), Some("rede"), Some(v_rede_vigente))?
+                .into_iter()
+                .find(|env| {
+                    env.tipo_chave == TipoChave::Rede
+                        && env.escopo_id == "rede"
+                        && env.destinatario_pub == reg_par.x25519_pub
+                        && estado.hashes_envelopes_vigentes.contains(&env.hash_blake3)
+                })
+        } else {
+            None
+        };
+
+        let atestado_renovado = match renovar_atestado {
+            Some(at_parcial) => {
+                let agora = agora_unix_secs();
+                // Verifica que o pedido é do próprio par conectado antes de coassinar.
+                if at_parcial.device_pub != par_pub || at_parcial.dono_id != identidade.dono_id {
+                    return Err(ErroRede::NaoAutorizado(
+                        "atestado de renovação diverge do par autenticado".into(),
+                    ));
+                }
+                self.coassinar_renovacao_par(at_parcial, &par_pub, agora).ok()
+            }
+            None => None,
+        };
+
+        let atestados_pares: Vec<AtestadoVigencia> = cat
+            .listar_atestados()?
+            .into_iter()
+            .filter(|r| {
+                r.anulado_em.is_none() && estado.sinal_atencao_atestado(&r.atestado).is_none()
+            })
+            .map(|r| r.atestado)
+            .collect();
+
+        Ok(MensagemControleRede::CredenciaisSyncResposta {
+            eventos_log,
+            envelope_k_rede,
+            atestado_renovado,
+            atestados_pares,
+        })
+    }
+
+    fn tratar_credenciais_sync_resposta_sync(
+        &self,
+        eventos_log: Vec<EventoLogDispositivos>,
+        envelope_k_rede: Option<EnvelopeChave>,
+        atestado_renovado: Option<AtestadoVigencia>,
+        atestados_pares: Vec<AtestadoVigencia>,
+    ) -> ResRede<EfeitoCredenciaisSync> {
+        let mut cat = CatalogoDono::abrir(&self.caminho_catalogo())?;
+        let identidade = cat.obter_identidade()?.ok_or_else(|| {
+            ErroRede::Invalido("identidade_rede ausente em CredenciaisSyncResposta".into())
+        })?;
+        let mut anel = self
+            .chaveiro
+            .carregar_anel(&identidade.dono_id)?
+            .ok_or_else(|| {
+                ErroRede::ChaveiroIndisponivel("anel de chaves ausente no chaveiro".into())
+            })?;
+        let anel_anterior = anel.clone();
+        let proprio_pub = anel.device_ed25519_pub();
+        let proprio_x25519 = anel.device_x25519_pub();
+        let agora = agora_unix_secs();
+
+        let eventos_locais = cat.listar_log_dispositivos()?;
+        let mut eventos_finais: Option<Vec<EventoLogDispositivos>> = None;
+        let estado_futuro = if !eventos_log.is_empty() {
+            let cadeia_remota = if eventos_log[0].seq == 1 {
+                eventos_log.clone()
+            } else if let Some(ultimo_loc) = eventos_locais.last()
+                && eventos_log[0].seq == ultimo_loc.seq + 1
+                && eventos_log[0].hash_anterior == ultimo_loc.hash
+            {
+                let mut c = eventos_locais.clone();
+                c.extend(eventos_log.iter().cloned());
+                c
+            } else {
+                return Err(ErroRede::ConflitoLog(
+                    "delta de eventos_log em CredenciaisSyncResposta descontínuo".into(),
+                ));
+            };
+            match mesclar_cadeias(&identidade.raiz_pub, &eventos_locais, &cadeia_remota)? {
+                ResultadoMescla::Convergiu { eventos, estado } => {
+                    if eventos.len() > eventos_locais.len() || eventos != eventos_locais {
+                        eventos_finais = Some(eventos);
+                    }
+                    estado
+                }
+                ResultadoMescla::RebaseDisjunto {
+                    cadeia_vencedora, ..
+                } => {
+                    let est = reconstruir_estado(&identidade.raiz_pub, &cadeia_vencedora)?;
+                    eventos_finais = Some(cadeia_vencedora);
+                    est
+                }
+                ResultadoMescla::Conflito { motivo, .. } => {
+                    return Err(ErroRede::ConflitoLog(motivo));
+                }
+            }
+        } else {
+            cat.reconstruir_estado_atual()?
+        };
+
+        // Detecta auto-revogação imediatamente.
+        let proprio_revogado = estado_futuro.revogados.contains(&proprio_pub);
+
+        let mut anel_atualizado = false;
+        let mut nova_k_rede: Option<ChaveSimetrica> = None;
+        let mut nova_v_rede: Option<u32> = None;
+        let mut envelope_salvar: Option<EnvelopeChave> = None;
+
+        if !proprio_revogado
+            && let Some(env) = envelope_k_rede
+            && env.tipo_chave == TipoChave::Rede
+            && env.escopo_id == "rede"
+            && env.destinatario_pub == proprio_x25519
+        {
+            let hash_calc = *blake3::hash(&env.ciphertext).as_bytes();
+            if hash_calc != env.hash_blake3 {
+                return Err(ErroRede::Cripto(
+                    "hash BLAKE3 divergente no envelope_k_rede de CredenciaisSyncResposta".into(),
+                ));
+            }
+            if !estado_futuro.hashes_envelopes_vigentes.contains(&env.hash_blake3) {
+                return Err(ErroRede::AssinaturaInvalida(
+                    "envelope_k_rede não consta nos hashes vigentes do log".into(),
+                ));
+            }
+            let chave = abrir_envelope_chave(&anel.device_x25519_priv, &env)?;
+            let bytes = *chave.as_bytes();
+            let ja_tinha = anel.k_rede.get(&env.chave_versao) == Some(&bytes);
+            if !ja_tinha {
+                anel.k_rede.insert(env.chave_versao, bytes);
+                anel_atualizado = true;
+            }
+            if let Some((v_max, k_max)) = anel.k_rede_vigente() {
+                nova_v_rede = Some(v_max);
+                nova_k_rede = Some(ChaveSimetrica::de_bytes(*k_max));
+            }
+            envelope_salvar = Some(env);
+        }
+
+        // Ordem chaveiro -> catálogo.
+        if anel_atualizado {
+            self.chaveiro.guardar_anel(&identidade.dono_id, &anel)?;
+            self.invalidar_cache_seguranca_carga();
+        }
+
+        let mut dispositivos_derrubar = Vec::new();
+        let estado_aplicado = if let Some(evs) = eventos_finais {
+            match cat.reaplicar_log(&evs, agora) {
+                Ok(est) => {
+                    for &pk in &est.revogados {
+                        if pk != proprio_pub {
+                            dispositivos_derrubar.push(pk);
+                        }
+                    }
+                    est
+                }
+                Err(e) => {
+                    if anel_atualizado {
+                        let _ = self.chaveiro.guardar_anel(&identidade.dono_id, &anel_anterior);
+                        self.invalidar_cache_seguranca_carga();
+                    }
+                    return Err(e);
+                }
+            }
+        } else {
+            cat.reconstruir_estado_atual()?
+        };
+
+        if let Some(env) = envelope_salvar {
+            let _ = cat.salvar_envelope(&env);
+        }
+
+        // Salva atestados dos pares válidos em ponto fixo (para destravar testemunhas novas).
+        let mut candidatos: Vec<AtestadoVigencia> = atestados_pares;
+        if let Some(at_ren) = atestado_renovado {
+            candidatos.push(at_ren);
+        }
+        let mut ativos_map = carregar_atestados_ativos(&cat)?;
+        loop {
+            let mut progresso = false;
+            for at in &candidatos {
+                if ativos_map
+                    .get(&at.device_pub)
+                    .is_some_and(|ex| ex.emitido_em >= at.emitido_em)
+                {
+                    continue;
+                }
+                if verificar_atestado_com_testemunhas(at, &estado_aplicado, &ativos_map, agora)
+                    .is_ok()
+                    && cat.salvar_atestado(at).is_ok()
+                {
+                    ativos_map.insert(at.device_pub, at.clone());
+                    progresso = true;
+                }
+            }
+            if !progresso {
+                break;
+            }
+        }
+
+        self.invalidar_cache_seguranca_carga();
+
+        Ok(EfeitoCredenciaisSync {
+            anel_atualizado,
+            nova_k_rede,
+            nova_v_rede,
+            dispositivos_derrubar,
+            proprio_revogado,
+        })
+    }
+
+    fn prevalidar_catalogo_sync_bootstrap_sync(
+        &self,
+        par_pub: [u8; 32],
+        par_atestado: &AtestadoVigencia,
+        selado: &CatalogoSyncSelado,
+    ) -> ResRede<()> {
+        let cat = CatalogoDono::abrir(&self.caminho_catalogo())?;
+        let identidade = cat.obter_identidade()?.ok_or_else(|| {
+            ErroRede::NaoAutorizado("identidade ausente na pré-validação de bootstrap".into())
+        })?;
+        let anel = self
+            .chaveiro
+            .carregar_anel(&identidade.dono_id)?
+            .ok_or_else(|| {
+                ErroRede::ChaveiroIndisponivel("anel de chaves ausente no chaveiro".into())
+            })?;
+        let estado = cat.reconstruir_estado_atual()?;
+        let k_cat_map: BTreeMap<u32, ChaveSimetrica> = anel
+            .k_catalogo
+            .iter()
+            .map(|(&v, &k)| (v, ChaveSimetrica::de_bytes(k)))
+            .collect();
+        let payload = abrir_e_validar_catalogo_sync(
+            selado,
+            &par_pub,
+            |v| k_cat_map.get(&v),
+            &estado,
+            &identidade.dono_id,
+            &identidade.raiz_pub,
+            &identidade.r_pub,
+        )?;
+        validar_bootstrap_atestado_em_payload(
+            &cat,
+            &payload,
+            &par_pub,
+            par_atestado,
+            agora_unix_secs(),
+        )
+    }
+
+    fn revalidar_atestado_par_bootstrap_sync(
+        &self,
+        par_pub: &[u8; 32],
+        par_atestado: &AtestadoVigencia,
+    ) -> ResRede<()> {
+        let mut cat = CatalogoDono::abrir(&self.caminho_catalogo())?;
+        let identidade = cat.obter_identidade()?.ok_or_else(|| {
+            ErroRede::NaoAutorizado("identidade ausente na revalidação pós-bootstrap".into())
+        })?;
+        let estado = cat.reconstruir_estado_atual()?;
+        if cat.esta_suspenso(par_pub)? || estado.revogados.contains(par_pub) {
+            return Err(ErroRede::DispositivoRevogado(
+                "par revogado ou suspenso detectado na revalidação pós-bootstrap".into(),
+            ));
+        }
+        if par_atestado.device_pub != *par_pub || par_atestado.dono_id != identidade.dono_id {
+            return Err(ErroRede::DonoDivergente(
+                "atestado do par diverge na revalidação pós-bootstrap".into(),
+            ));
+        }
+        let agora = agora_unix_secs();
+        let atestados_ativos = carregar_atestados_ativos(&cat)?;
+        verificar_atestado_com_testemunhas(par_atestado, &estado, &atestados_ativos, agora)?;
+        let _ = cat.salvar_atestado(par_atestado);
+        Ok(())
+    }
+
+    fn promover_conexao_bootstrap(self: &Arc<Self>, par_pub: &[u8; 32], conn_id: u64) {
+        let mut antigas_derrubar = Vec::new();
+        let mut promovida_info: Option<(String, SocketAddr, bool, PapelDispositivo)> = None;
+        {
+            let mut mapa = self.conexoes.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(lista) = mapa.get_mut(par_pub) {
+                if let Some(c) = lista.iter_mut().find(|c| c.id == conn_id) {
+                    c.bootstrap_catalogo = false;
+                    promovida_info = Some((c.rota.clone(), c.peer_addr, c.eh_cliente, c.papel));
+                }
+                if promovida_info.is_some() {
+                    let mut i = 0;
+                    while i < lista.len() {
+                        if lista[i].id != conn_id
+                            && lista[i].canal == CanalTransporte::Urgente
+                            && !lista[i].somente_renovacao
+                            && !lista[i].bootstrap_catalogo
+                        {
+                            antigas_derrubar.push(lista.swap_remove(i));
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+            }
+        }
+        for antiga in antigas_derrubar {
+            let _ = antiga.derrubar_tx.send(true);
+        }
+        if let Some((rota_ev, peer_addr, eh_cliente, par_papel)) = promovida_info {
+            if eh_cliente {
+                self.enderecos_escuta_par
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(*par_pub, peer_addr);
+                self.disparar_abertura_canal_carga_se_necessario(*par_pub, peer_addr);
+            }
+            self.ultimo_contato_par
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(*par_pub, Instant::now());
+            self.pares_offline_confirmados
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(par_pub);
+            self.emitir_tela(json!({
+                "acao": "rede",
+                "evento": "par_conectado",
+                "device_pub_hex": hex_minusculo(par_pub),
+                "rota": rota_ev,
+            }));
+            if par_papel == PapelDispositivo::Par {
+                self.reconciliar_detector_nativo_tela();
+            }
+        }
+    }
+
+    async fn tratar_auto_revogacao(self: &Arc<Self>) {
+        const MSG_AUTO_REVOGADO: &str = "Este dispositivo foi revogado da Rede Pessoal. Reautorize-o para voltar a sincronizar.";
+        self.definir_erro_inicializacao(Some(MSG_AUTO_REVOGADO.to_string()));
+        self.emitir_tela(json!({
+            "acao": "rede",
+            "evento": "sinal_atencao",
+            "motivo": MSG_AUTO_REVOGADO,
+        }));
+        self.emitir_tela(json!({
+            "acao": "rede",
+            "evento": "estado_mudou",
+        }));
+        let g = Arc::clone(self);
+        tokio::spawn(async move {
+            let _guard = g.ouvintes_lock.lock().await;
+            g.parar_ouvintes_e_conexoes_sem_lock().await;
+            g.definir_erro_inicializacao(Some(MSG_AUTO_REVOGADO.to_string()));
+        });
+    }
+
+    fn disparar_reconexao_upgrade_k_rede(
+        self: &Arc<Self>,
+        par_pub: [u8; 32],
+        peer_addr_cliente: Option<SocketAddr>,
+    ) {
+        let mut alvos: Vec<SocketAddr> = Vec::new();
+        if let Some(addr) = peer_addr_cliente {
+            alvos.push(addr);
+        }
+        if let Some(&addr) = self
+            .enderecos_escuta_par
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&par_pub)
+            && !alvos.contains(&addr)
+        {
+            alvos.push(addr);
+        }
+        if let Ok(cat) = CatalogoDono::abrir(&self.caminho_catalogo())
+            && let Ok(Some(reg)) = cat.obter_dispositivo(&par_pub)
+        {
+            for e in reg.enderecos {
+                if let Ok(addr) = e.trim().parse::<SocketAddr>()
+                    && !alvos.contains(&addr)
+                {
+                    alvos.push(addr);
+                }
+            }
+        }
+        if alvos.is_empty() {
+            return;
+        }
+        let g = Arc::clone(self);
+        tokio::spawn(async move {
+            // Pequena espera para permitir flush do ACK/catálogo na sessão atual antes de trocar.
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            if !g.runtime_esta_ativo() {
+                return;
+            }
+            for addr in alvos {
+                if g.conectar_e_registrar_par(addr, CanalTransporte::Urgente)
+                    .await
+                    .is_ok()
+                {
+                    break;
+                }
+            }
+        });
     }
 
     fn tratar_catalogo_sync_resposta_sync(
@@ -11217,6 +12313,9 @@ impl RedeGerente {
             &identidade.raiz_pub,
             &identidade.r_pub,
         )?;
+        let _ = cat.registrar_versao_k_catalogo_confirmada(&par_pub, selado.chave_versao);
+        let v_rede_antes = anel.k_rede_vigente().map(|(v, _)| v).unwrap_or(0);
+        let proprio_pub_local = anel.device_ed25519_pub();
 
         // ALTO 1.3: registra o suporte a sync de chat ANTES de qualquer retorno antecipado
         // (inclusive `rebase_disjunto_vencedor_local`). Pares v0.5.3 chegam com `false`.
@@ -11329,6 +12428,8 @@ impl RedeGerente {
             return Ok(EfeitoCatalogoSync {
                 res,
                 nova_k_rede: None,
+                nova_v_rede: None,
+                proprio_revogado: false,
                 precisa_push_catalogo_volta: true,
                 precisa_broadcast_catalogo: false,
             });
@@ -11680,16 +12781,25 @@ impl RedeGerente {
             }
         }
 
-        let nova_k_rede = if res.anel_atualizado {
+        let (nova_k_rede, nova_v_rede) = if res.anel_atualizado {
             if !anel_ja_persistido {
                 self.chaveiro.guardar_anel(&identidade.dono_id, &anel)?;
                 self.invalidar_cache_seguranca_carga();
             }
-            anel.k_rede_vigente()
-                .map(|(_, k)| ChaveSimetrica::de_bytes(*k))
+            match anel.k_rede_vigente() {
+                Some((v, k)) => (
+                    Some(ChaveSimetrica::de_bytes(*k)),
+                    (v > v_rede_antes).then_some(v),
+                ),
+                None => (None, None),
+            }
         } else {
-            None
+            (None, None)
         };
+        let proprio_revogado = cat
+            .reconstruir_estado_atual()
+            .ok()
+            .is_some_and(|e| e.revogados.contains(&proprio_pub_local));
         self.invalidar_cache_seguranca_carga();
 
         let dev = DeviceLocal::carregar_ou_criar_em(&self.pasta_atelier)
@@ -11814,6 +12924,8 @@ impl RedeGerente {
         Ok(EfeitoCatalogoSync {
             res,
             nova_k_rede,
+            nova_v_rede,
+            proprio_revogado,
             precisa_push_catalogo_volta,
             precisa_broadcast_catalogo,
         })
@@ -15108,7 +16220,11 @@ impl RedeGerente {
             && let Some(reg) = estado
                 .dispositivos
                 .values()
-                .find(|r| r.device_id == mandatario_device_id)
+                .find(|r| {
+                    r.device_id == mandatario_device_id
+                        && r.status == EstadoDispositivo::Ativo
+                        && !estado.revogados.contains(&r.device_pub)
+                })
         {
             mandatario_pub = Some(reg.device_pub);
             mandatario_nome = Some(reg.nome.clone());
@@ -15119,9 +16235,11 @@ impl RedeGerente {
         } else if let Some(pk) = mandatario_pub {
             let mapa = self.conexoes.lock().unwrap_or_else(|e| e.into_inner());
             mapa.get(&pk).is_some_and(|lista| {
-                lista
-                    .iter()
-                    .any(|c| c.canal == CanalTransporte::Urgente && !c.somente_renovacao)
+                lista.iter().any(|c| {
+                    c.canal == CanalTransporte::Urgente
+                        && !c.somente_renovacao
+                        && !c.bootstrap_catalogo
+                })
             })
         } else {
             false
@@ -15166,7 +16284,11 @@ impl RedeGerente {
                 .filter_map(|(pk, lista)| {
                     lista
                         .iter()
-                        .any(|c| c.canal == CanalTransporte::Urgente && !c.somente_renovacao)
+                        .any(|c| {
+                            c.canal == CanalTransporte::Urgente
+                                && !c.somente_renovacao
+                                && !c.bootstrap_catalogo
+                        })
                         .then_some(*pk)
                 })
                 .collect()
@@ -16767,8 +17889,11 @@ impl RedeGerente {
 
     fn tem_par_online_para_carga(&self) -> bool {
         let mapa = self.conexoes.lock().unwrap_or_else(|e| e.into_inner());
-        mapa.values()
-            .any(|lista| lista.iter().any(|c| !c.somente_renovacao))
+        mapa.values().any(|lista| {
+            lista
+                .iter()
+                .any(|c| !c.somente_renovacao && !c.bootstrap_catalogo)
+        })
     }
 
     fn listar_canais_carga_normais(&self) -> Vec<([u8; 32], mpsc::Sender<Vec<u8>>)> {
@@ -16777,10 +17902,11 @@ impl RedeGerente {
         let mut senders: HashMap<[u8; 32], mpsc::Sender<Vec<u8>>> = HashMap::new();
 
         for (&pk, lista) in mapa.iter() {
-            let Some(c) = lista
-                .iter()
-                .find(|c| c.canal == CanalTransporte::Carga && !c.somente_renovacao)
-            else {
+            let Some(c) = lista.iter().find(|c| {
+                c.canal == CanalTransporte::Carga
+                    && !c.somente_renovacao
+                    && !c.bootstrap_catalogo
+            }) else {
                 continue;
             };
             let rota_lan = c.rota == "lan";
@@ -16815,9 +17941,11 @@ impl RedeGerente {
         let ja_tem_carga = {
             let mapa = self.conexoes.lock().unwrap_or_else(|e| e.into_inner());
             mapa.get(&par_pub).is_some_and(|lista| {
-                lista
-                    .iter()
-                    .any(|c| c.canal == CanalTransporte::Carga && !c.somente_renovacao)
+                lista.iter().any(|c| {
+                    c.canal == CanalTransporte::Carga
+                        && !c.somente_renovacao
+                        && !c.bootstrap_catalogo
+                })
             })
         };
         if ja_tem_carga {
@@ -16838,7 +17966,7 @@ impl RedeGerente {
         let g_limpar = Arc::clone(self);
         let handle = tokio::spawn(async move {
             if let Ok(conn) = g.conectar_par(endereco, CanalTransporte::Carga).await {
-                if !conn.somente_renovacao {
+                if !conn.somente_renovacao && !conn.bootstrap_catalogo {
                     let ainda_ativa = {
                         let cfg = g.cfg.read().unwrap_or_else(|e| e.into_inner());
                         cfg.preferencias.rede.estado == "ativa"
@@ -16870,12 +17998,16 @@ impl RedeGerente {
             let mapa = self.conexoes.lock().unwrap_or_else(|e| e.into_inner());
             mapa.iter()
                 .filter_map(|(&pk, lista)| {
-                    let tem_urgente = lista
-                        .iter()
-                        .any(|c| c.canal == CanalTransporte::Urgente && !c.somente_renovacao);
-                    let tem_carga = lista
-                        .iter()
-                        .any(|c| c.canal == CanalTransporte::Carga && !c.somente_renovacao);
+                    let tem_urgente = lista.iter().any(|c| {
+                        c.canal == CanalTransporte::Urgente
+                            && !c.somente_renovacao
+                            && !c.bootstrap_catalogo
+                    });
+                    let tem_carga = lista.iter().any(|c| {
+                        c.canal == CanalTransporte::Carga
+                            && !c.somente_renovacao
+                            && !c.bootstrap_catalogo
+                    });
                     (tem_urgente && !tem_carga).then_some(pk)
                 })
                 .collect()
@@ -17756,7 +18888,11 @@ impl RedeGerente {
                 .filter_map(|(pk, lista)| {
                     lista
                         .iter()
-                        .any(|c| c.canal == CanalTransporte::Urgente && !c.somente_renovacao)
+                        .any(|c| {
+                            c.canal == CanalTransporte::Urgente
+                                && !c.somente_renovacao
+                                && !c.bootstrap_catalogo
+                        })
                         .then_some(*pk)
                 })
                 .collect()
@@ -18046,8 +19182,18 @@ impl EfeitoWatermarksResposta {
 struct EfeitoCatalogoSync {
     res: super::sync_catalogo::ResultadoSyncCatalogo,
     nova_k_rede: Option<ChaveSimetrica>,
+    nova_v_rede: Option<u32>,
+    proprio_revogado: bool,
     precisa_push_catalogo_volta: bool,
     precisa_broadcast_catalogo: bool,
+}
+
+struct EfeitoCredenciaisSync {
+    anel_atualizado: bool,
+    nova_k_rede: Option<ChaveSimetrica>,
+    nova_v_rede: Option<u32>,
+    dispositivos_derrubar: Vec<[u8; 32]>,
+    proprio_revogado: bool,
 }
 
 struct EfeitoLoteRemoto {
@@ -18489,15 +19635,24 @@ fn carregar_identidade_transporte(
     if anel.k_rede.is_empty() {
         return Err(ErroRede::Cripto("K_rede ausente no anel de chaves".into()));
     }
-    // Carência multi-chave (A2): limita às últimas 2 versões (vigente + imediatamente anterior).
+    // Histórico multi-chave de `K_rede` (até 128 versões em ordem decrescente) para permitir
+    // recuperação automática de pares legítimos offline protegida pelo piso anti-downgrade.
     let k_rede_vigentes: Vec<(u32, ChaveSimetrica)> = anel
         .k_rede
         .iter()
         .rev()
-        .take(2)
+        .take(MAX_HISTORICO_K_REDE_TRANSPORTE)
         .map(|(&v, k)| (v, ChaveSimetrica::de_bytes(*k)))
         .collect();
     let device_pub = anel.device_ed25519_pub();
+    if let Ok(estado) = cat.reconstruir_estado_atual()
+        && estado.revogados.contains(&device_pub)
+    {
+        return Err(ErroRede::DispositivoRevogado(
+            "Este dispositivo foi revogado da Rede Pessoal. Reautorize-o para voltar a sincronizar."
+                .into(),
+        ));
+    }
     let reg_at = cat.obter_atestado(&device_pub)?.ok_or_else(|| {
         ErroRede::VigenciaInvalida("atestado de vigência local ausente no catálogo".into())
     })?;
@@ -18555,7 +19710,7 @@ pub(super) fn agora_unix_secs() -> i64 {
         .as_secs() as i64
 }
 
-fn ler_device_existente(pasta_atelier: &Path) -> Option<DeviceLocal> {
+pub(super) fn ler_device_existente(pasta_atelier: &Path) -> Option<DeviceLocal> {
     let arq = pasta_atelier.join("device.toml");
     let texto = std::fs::read_to_string(arq).ok()?;
     let dev: DeviceLocal = toml::from_str(&texto).ok()?;
@@ -18913,7 +20068,7 @@ fn inserir_chave_no_anel(
     Ok(())
 }
 
-fn localizar_dispositivo<'a>(
+pub(super) fn localizar_dispositivo<'a>(
     estado: &'a EstadoConfianca,
     id_ou_pub: &str,
 ) -> ResRede<&'a RegistroDispositivo> {
@@ -18923,15 +20078,33 @@ fn localizar_dispositivo<'a>(
             "informe o device_id ou a chave pública do dispositivo a revogar".into(),
         ));
     }
-    if let Some(reg) = estado.dispositivos.values().find(|r| r.device_id == alvo) {
-        return Ok(reg);
-    }
+    // Chave pública primeiro: é a única identificação sem ambiguidade (um aparelho re-pareado volta com
+    // o mesmo `device_id` e outra chave). `device_id` continua aceito por compatibilidade.
     if alvo.len() == 64
         && let Ok(bytes) = decodificar_hex(alvo)
         && let Ok(pk) = <[u8; 32]>::try_from(bytes.as_slice())
         && let Some(reg) = estado.dispositivos.get(&pk)
     {
         return Ok(reg);
+    }
+    let mesmos_ids: Vec<&RegistroDispositivo> = estado
+        .dispositivos
+        .values()
+        .filter(|r| r.device_id == alvo)
+        .collect();
+    let ativos: Vec<&&RegistroDispositivo> = mesmos_ids
+        .iter()
+        .filter(|r| r.status == EstadoDispositivo::Ativo && !estado.revogados.contains(&r.device_pub))
+        .collect();
+    match (ativos.len(), mesmos_ids.first()) {
+        (1, _) => return Ok(*ativos[0]),
+        (0, Some(reg)) => return Ok(*reg),
+        (0, None) => {}
+        _ => {
+            return Err(ErroRede::Invalido(format!(
+                "há mais de um dispositivo ativo com o id '{alvo}'; use a chave pública (device_pub_hex)"
+            )));
+        }
     }
     Err(ErroRede::Invalido(format!(
         "dispositivo '{alvo}' não encontrado no catálogo da rede"
@@ -19108,12 +20281,15 @@ fn selar_para_destinatarios(
 }
 
 fn iniciar_descoberta_se_elegivel(
-    k_rede: ChaveSimetrica,
+    k_rede_vigentes: Vec<ChaveSimetrica>,
     enderecos_ouvintes: &[SocketAddr],
     filtro: Arc<Mutex<FiltroAntiReplay>>,
     gerente: Weak<RedeGerente>,
     mut parar_rx: watch::Receiver<bool>,
 ) -> (Option<ServicoDescoberta>, Option<JoinHandle<()>>) {
+    let Some(k_rede_atual) = k_rede_vigentes.first().cloned() else {
+        return (None, None);
+    };
     let mut ipv4_privadas: Vec<Ipv4Addr> = Vec::new();
     let mut porta_tcp = 0u16;
     for addr in enderecos_ouvintes {
@@ -19132,7 +20308,8 @@ fn iniciar_descoberta_se_elegivel(
         return (None, None);
     }
 
-    let cfg = ConfigDescoberta::padrao(k_rede, porta_tcp, ipv4_privadas);
+    let cfg = ConfigDescoberta::padrao(k_rede_atual, porta_tcp, ipv4_privadas)
+        .com_chaves_recepcao(k_rede_vigentes);
     match ServicoDescoberta::iniciar_com_filtro(cfg, filtro) {
         Ok((serv, mut rx)) => {
             let h = tokio::spawn(async move {
@@ -19400,9 +20577,11 @@ impl RedeGerente {
                 continue;
             }
             let online = mapa.get(pk).is_some_and(|lista| {
-                lista
-                    .iter()
-                    .any(|c| c.canal == CanalTransporte::Urgente && !c.somente_renovacao)
+                lista.iter().any(|c| {
+                    c.canal == CanalTransporte::Urgente
+                        && !c.somente_renovacao
+                        && !c.bootstrap_catalogo
+                })
             });
             if !online {
                 return false;
@@ -19638,13 +20817,16 @@ impl RedeGerente {
         backoff_por_par: &mut HashMap<[u8; 32], (u32, Instant)>,
     ) {
         // Limpa backoff de pares que já ficaram online (via entrada ou descoberta UDP).
-        {
+        let online_urgente: Vec<[u8; 32]> = {
             let mapa = self.conexoes.lock().unwrap_or_else(|e| e.into_inner());
-            backoff_por_par.retain(|pk, _| {
-                !mapa
-                    .get(pk)
-                    .is_some_and(|l| l.iter().any(|c| c.canal == CanalTransporte::Urgente))
-            });
+            mapa.iter()
+                .filter(|(_, l)| l.iter().any(|c| c.canal == CanalTransporte::Urgente))
+                .map(|(pk, _)| *pk)
+                .collect()
+        };
+        backoff_por_par.retain(|pk, _| !online_urgente.contains(pk));
+        for pk in &online_urgente {
+            self.diag_par_conectou(pk);
         }
 
         let g_col = Arc::clone(self);
@@ -19667,10 +20849,12 @@ impl RedeGerente {
             }
             if self.tem_conexao_urgente_para_par(&par_pub) {
                 backoff_por_par.remove(&par_pub);
+                self.diag_par_conectou(&par_pub);
                 continue;
             }
 
             let mut conectou = false;
+            let mut erros_rodada: Vec<ErroRede> = Vec::new();
             for addr in candidatos {
                 if *parar_rx.borrow() {
                     return;
@@ -19694,6 +20878,7 @@ impl RedeGerente {
                 match tentativa {
                     Ok(Ok(info)) => {
                         backoff_por_par.remove(&info.par_pub);
+                        self.diag_par_conectou(&info.par_pub);
                         let g_ap = Arc::clone(self);
                         let _ = tokio::task::spawn_blocking(move || {
                             g_ap.aprender_enderecos_par_por_pub(&info.par_pub, &[addr.to_string()]);
@@ -19707,13 +20892,18 @@ impl RedeGerente {
                     Ok(Err(e)) if chaveiro_trancado(&e) => {
                         return;
                     }
-                    Ok(Err(_)) | Err(_) => {}
+                    Ok(Err(e)) => erros_rodada.push(anotar_endereco(e, addr)),
+                    Err(_) => erros_rodada.push(ErroRede::Timeout(format!(
+                        "tempo esgotado ao conectar TCP em {addr}"
+                    ))),
                 }
             }
 
             if conectou || self.tem_conexao_urgente_para_par(&par_pub) {
                 backoff_por_par.remove(&par_pub);
+                self.diag_par_conectou(&par_pub);
             } else {
+                self.diag_registrar_rodada(par_pub, &erros_rodada);
                 let falhas = backoff_por_par
                     .get(&par_pub)
                     .map(|(n, _)| n.saturating_add(1))
@@ -19868,7 +21058,7 @@ impl RedeGerente {
         conn: ConexaoAutenticada<tokio_rustls::server::TlsStream<TcpStream>>,
         identidade: &IdentidadeTransporte,
     ) {
-        if conn.somente_renovacao {
+        if conn.somente_renovacao || conn.bootstrap_catalogo {
             return;
         }
         let par_pub = conn.par_pub;
@@ -20010,6 +21200,7 @@ impl RedeGerente {
             lista.iter().any(|c| {
                 c.canal == CanalTransporte::Urgente
                     && !c.somente_renovacao
+                    && !c.bootstrap_catalogo
                     && c.papel == PapelDispositivo::Par
             })
         })
@@ -20232,6 +21423,7 @@ fn enviar_tela_atencao_para_pares(
                     .find(|c| {
                         c.canal == CanalTransporte::Urgente
                             && !c.somente_renovacao
+                            && !c.bootstrap_catalogo
                             && c.papel == PapelDispositivo::Par
                     })
                     .map(|c| c.tx_enviar.clone())
@@ -23273,6 +24465,8 @@ mod testes {
                     eh_cliente: false,
                     conectado_em: Instant::now(),
                     somente_renovacao: false,
+                    bootstrap_catalogo: false,
+                    k_rede_versao_negociada: 1,
                     tx_enviar: tx_comp,
                     derrubar_tx: d1,
                     handle: tokio::spawn(async {}),
@@ -23289,6 +24483,8 @@ mod testes {
                     eh_cliente: false,
                     conectado_em: Instant::now(),
                     somente_renovacao: false,
+                    bootstrap_catalogo: false,
+                    k_rede_versao_negociada: 1,
                     tx_enviar: tx_lib,
                     derrubar_tx: d2,
                     handle: tokio::spawn(async {}),

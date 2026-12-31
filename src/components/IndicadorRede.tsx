@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useState } from "react";
+import { Fragment, useCallback, useEffect, useState } from "react";
 import { AlertTriangle, BellRing, ExternalLink, Monitor, Pause, Play, Send, Settings } from "lucide-react";
 import {
   api,
   formatarBytes,
   formatarTaxa,
   type ConflitoTexto,
+  type DispositivoRedeUi,
   type EstadoRedeUi,
   type EventoRedeTela,
   type HandoffTelaInfo,
@@ -28,6 +29,11 @@ function rotuloRota(rota: string | null | undefined): string {
   if (r === "lan") return "LAN";
   if (r === "cgnat") return "CGNAT";
   return rota;
+}
+
+/** Falha real de conexão que merece atenção (e não só "o outro PC está desligado"). */
+function falhaComAtencao(d: DispositivoRedeUi): boolean {
+  return !d.online && d.ultimo_erro?.gravidade === "atencao";
 }
 
 function rotuloPendencias(n: number): string {
@@ -161,6 +167,9 @@ export function IndicadorRede({ handoffAlvo }: { handoffAlvo?: { item_id?: numbe
     (d) => d.device_id !== estado.device_id && d.status === "ativo",
   );
   const paresOnline = outrosAtivos.filter((d) => d.online);
+  const paresComFalha = outrosAtivos.filter(falhaComAtencao);
+  const algumComAtencao = paresComFalha.length > 0;
+  const falhasEntrada = estado.falhas_entrada_recentes ?? [];
   const temOutroParOnline = !estado.estado || estado.estado === "ativa"
     ? paresOnline.some((d) => d.papel === "par")
     : false;
@@ -228,6 +237,10 @@ export function IndicadorRede({ handoffAlvo }: { handoffAlvo?: { item_id?: numbe
   } else if (paresOnline.length > 0 && !emDia) {
     textoBotao = "↻ Sincronizando…";
     classeEstado = "sincronizando";
+  } else if (outrosAtivos.length > 0 && paresOnline.length === 0 && algumComAtencao) {
+    // Há aparelhos pareados e nenhum conectou por um motivo real: nada de "0 pares" mudo.
+    textoBotao = `⚠ Falha de conexão (${paresComFalha.length})`;
+    classeEstado = "atencao";
   } else {
     textoBotao = "● Online · 0 pares";
     classeEstado = "ativa";
@@ -251,7 +264,9 @@ export function IndicadorRede({ handoffAlvo }: { handoffAlvo?: { item_id?: numbe
                 ? { classe: "cor-green", texto: "sincronizado" }
                 : paresOnline.length > 0
                   ? { classe: "cor-blue", texto: "sincronizando" }
-                  : { classe: "cor-green", texto: "online · 0 pares" };
+                  : algumComAtencao
+                    ? { classe: "cor-red", texto: "falha de conexão" }
+                    : { classe: "cor-green", texto: "online · 0 pares" };
 
   const alternarPausa = async () => {
     setAlternando(true);
@@ -549,8 +564,11 @@ export function IndicadorRede({ handoffAlvo }: { handoffAlvo?: { item_id?: numbe
                 const rota = rotuloRota(d.rota);
                 const podeVerTela = !pausada && !motorParado && d.papel === "par" && d.online;
                 const alertaTela = alertaAtivoParaPeer(d.device_id);
+                const comFalha = falhaComAtencao(d);
+                const erroLeve = !d.online && !comFalha ? d.ultimo_erro : null;
                 return (
-                  <div key={d.device_id} className="bs-rede-par">
+                  <Fragment key={d.device_pub_hex}>
+                  <div className="bs-rede-par">
                     <span className={`rede-ponto${d.online ? " online" : ""}`} />
                     <span className="bs-rede-par-nome" title={d.nome}>
                       {d.nome}
@@ -583,10 +601,27 @@ export function IndicadorRede({ handoffAlvo }: { handoffAlvo?: { item_id?: numbe
                         {alertaTela ? <BellRing size={11} /> : <Monitor size={11} />} Ver tela
                       </button>
                     )}
-                    <span className={`selo ${d.online ? (rota === "Tailscale" ? "cor-purple" : "cor-blue") : "cor-gray"}`}>
-                      {d.online ? (rota || "online") : "offline"}
-                    </span>
+                    {comFalha ? (
+                      <span className="selo cor-red" title={d.ultimo_erro?.texto}>
+                        ⚠ atenção
+                      </span>
+                    ) : (
+                      <span className={`selo ${d.online ? (rota === "Tailscale" ? "cor-purple" : "cor-blue") : "cor-gray"}`}>
+                        {d.online ? (rota || "online") : "offline"}
+                      </span>
+                    )}
                   </div>
+                  {comFalha && d.ultimo_erro && (
+                    <div className="bs-linha rede-diag-linha atencao" title={`Última tentativa: ${dataHora(new Date(d.ultimo_erro.em * 1000).toISOString())}`}>
+                      <span>{d.ultimo_erro.texto}</span>
+                    </div>
+                  )}
+                  {erroLeve && (
+                    <div className="bs-linha rede-diag-linha">
+                      <span className="vazio">offline · {erroLeve.texto}</span>
+                    </div>
+                  )}
+                  </Fragment>
                 );
               })
             ) : (
@@ -597,8 +632,37 @@ export function IndicadorRede({ handoffAlvo }: { handoffAlvo?: { item_id?: numbe
           </div>
 
           {!pausada && !motorParado && outrosAtivos.length > 0 && paresOnline.length === 0 && (
-            <div className="bs-linha">
-              <span className="vazio">Você está online — nenhum outro dispositivo conectado agora.</span>
+            algumComAtencao ? (
+              <div className="bs-grupo rede-diag-grupo">
+                {paresComFalha.map((d) => (
+                  <div key={d.device_pub_hex} className="bs-linha rede-diag-linha atencao">
+                    <span>
+                      Não consegui conectar a {d.nome}: {d.ultimo_erro?.texto}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="bs-linha">
+                <span className="vazio">Você está online — nenhum outro dispositivo conectado agora.</span>
+              </div>
+            )
+          )}
+
+          {!pausada && !motorParado && falhasEntrada.length > 0 && (
+            <div className="bs-grupo rede-diag-grupo">
+              <div className="bs-rede-sec-cab">
+                <span>Entradas recusadas</span>
+                <span className="selo cor-yellow">{falhasEntrada.length}</span>
+              </div>
+              {falhasEntrada.map((f) => (
+                <div key={f.origem} className="bs-linha rede-diag-linha" title={`Última: ${dataHora(new Date(f.em * 1000).toISOString())}`}>
+                  <span>
+                    <code>{f.origem}</code> · {f.texto}
+                    {f.tentativas > 1 ? ` (×${f.tentativas})` : ""}
+                  </span>
+                </div>
+              ))}
             </div>
           )}
 

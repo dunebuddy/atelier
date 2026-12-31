@@ -55,6 +55,8 @@ impl IntoResponse for ErroApiRede {
             ErroRede::DispositivoRevogado(_) => (StatusCode::FORBIDDEN, "dispositivo_revogado"),
             ErroRede::AssinaturaInvalida(_) => (StatusCode::FORBIDDEN, "assinatura_invalida"),
             ErroRede::VigenciaInvalida(_) => (StatusCode::FORBIDDEN, "vigencia_invalida"),
+            ErroRede::DonoDivergente(_) => (StatusCode::FORBIDDEN, "dono_divergente"),
+            ErroRede::AutenticacaoRecusada(_) => (StatusCode::FORBIDDEN, "autenticacao_recusada"),
             ErroRede::ConflitoLog(_) => (StatusCode::CONFLICT, "conflito_log"),
             ErroRede::Invalido(_) => (StatusCode::BAD_REQUEST, "invalido"),
             ErroRede::FormatoInvalido(_) => (StatusCode::BAD_REQUEST, "formato_invalido"),
@@ -138,6 +140,7 @@ pub fn rotas(estado: Arc<Estado>) -> Router<Arc<Estado>> {
         .route("/api/rede/config", patch(atualizar_config))
         .route("/api/rede/criar", post(criar_rede))
         .route("/api/rede/pausar", post(pausar_rede))
+        .route("/api/rede/sair", post(sair_da_rede))
         .route("/api/rede/retomar", post(retomar_rede))
         .route("/api/rede/pareamento/iniciar", post(iniciar_pareamento))
         .route("/api/rede/pareamento/confirmar-sas", post(confirmar_sas))
@@ -293,6 +296,25 @@ struct ReqOcultarWorkspace {
 struct ReqRevogar {
     #[serde(default)]
     motivo: Option<String>,
+    /// Chave pública (hex, 64 chars) do dispositivo: tem precedência sobre o `{id}` do caminho e
+    /// desambigua um aparelho re-pareado que voltou com o mesmo `device_id`.
+    #[serde(default)]
+    device_pub_hex: Option<String>,
+}
+
+/// Corpo de `POST /api/rede/sair`.
+#[derive(Deserialize, Default)]
+struct ReqSair {
+    /// Precisa ser `true`: a ação é uma saída deliberada do Warp neste aparelho.
+    #[serde(default)]
+    confirmar: bool,
+    /// Padrão `true`. O catálogo da rede sempre é arquivado (nunca apagado); `false` é recusado.
+    #[serde(default = "verdadeiro")]
+    arquivar_catalogo: bool,
+}
+
+fn verdadeiro() -> bool {
+    true
 }
 
 #[derive(Deserialize)]
@@ -392,6 +414,31 @@ async fn criar_rede(
 async fn pausar_rede(State(estado): State<Arc<Estado>>) -> ResApi<Value> {
     estado.rede.pausar_rede().await?;
     Ok(Json(json!({ "ok": true, "estado": "pausada" })))
+}
+
+/// `POST /api/rede/sair`: sai do Warp neste aparelho (arquiva o catálogo, apaga só o anel no chaveiro,
+/// não toca em nenhum documento/nota/conversa/cofre). Mutante: exige `x-atelier-rede-token`.
+async fn sair_da_rede(State(estado): State<Arc<Estado>>, body: Bytes) -> ResApi<Value> {
+    let req: ReqSair = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        ReqSair::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|e| ErroRede::FormatoInvalido(format!("corpo JSON inválido: {e}")))?
+    };
+    if !req.confirmar {
+        return Err(ErroRede::Invalido(
+            "confirmação ausente: envie {\"confirmar\": true} para sair do Warp neste aparelho".into(),
+        )
+        .into());
+    }
+    if !req.arquivar_catalogo {
+        return Err(ErroRede::Invalido(
+            "o catálogo da rede sempre é arquivado ao sair do Warp (arquivar_catalogo não pode ser false)".into(),
+        )
+        .into());
+    }
+    let res = estado.rede.sair_da_rede().await?;
+    Ok(Json(json!(res)))
 }
 
 async fn retomar_rede(State(estado): State<Arc<Estado>>) -> ResApi<Value> {
@@ -506,7 +553,13 @@ async fn revogar_dispositivo(
         serde_json::from_slice(&body)
             .map_err(|e| ErroRede::FormatoInvalido(format!("corpo JSON inválido: {e}")))?
     };
-    let res = estado.rede.revogar_dispositivo(&id, req.motivo).await?;
+    let alvo = req
+        .device_pub_hex
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&id);
+    let res = estado.rede.revogar_dispositivo(alvo, req.motivo).await?;
     Ok(Json(json!(res)))
 }
 

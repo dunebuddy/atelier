@@ -889,6 +889,9 @@ export const api = {
   redeCriar: (d: ReqCriarRede) => reqRedeMutante<ResultadoCriarRede>("POST", "/rede/criar", d),
   redePausar: () => reqRedeMutante<{ ok: boolean; estado: EstadoRede }>("POST", "/rede/pausar"),
   redeRetomar: () => reqRedeMutante<{ ok: boolean; estado: EstadoRede }>("POST", "/rede/retomar"),
+  /** Sai do Warp neste aparelho: arquiva o catálogo e limpa só a identidade de rede (nenhum documento é tocado). */
+  redeSair: () =>
+    reqRedeMutante<ResultadoSairRede>("POST", "/rede/sair", { confirmar: true, arquivar_catalogo: true }),
   redePareamentoIniciar: (d?: ReqIniciarPareamento) =>
     reqRedeMutante<ResultadoIniciarPareamento>("POST", "/rede/pareamento/iniciar", d ?? {}),
   redePareamentoConfirmarSas: (sessao_id: string, aceito: boolean) =>
@@ -1269,6 +1272,47 @@ export interface ConfigRede {
   enderecos_pares?: Record<string, string[]>;
 }
 
+export type CodigoDiagnosticoPar =
+  | "sem_resposta"
+  | "porta_recusada"
+  | "recusado_pelo_par"
+  | "chave_rede_divergente"
+  | "dispositivo_revogado"
+  | "vigencia_invalida"
+  | "conflito_log"
+  | "versao_incompativel"
+  | "erro_transporte";
+
+/** Último erro real de conexão com um par (`ultimo_erro`): fim do "Online · 0 pares" silencioso. */
+export interface DiagnosticoParUi {
+  codigo: CodigoDiagnosticoPar | string;
+  texto: string;
+  /** Unix (segundos) da última ocorrência. */
+  em: number;
+  tentativas: number;
+  direcao: "saida" | "entrada" | string;
+  /** `"atencao"` acende o aviso; `"info"` é só o motivo (ex.: o outro PC está desligado). */
+  gravidade: "info" | "atencao" | string;
+}
+
+/** Recusa de entrada de quem não se identificou: só o IP de origem (máx. 16, expira em 10 min). */
+export interface DiagnosticoEntradaUi {
+  origem: string;
+  codigo: CodigoDiagnosticoPar | string;
+  texto: string;
+  em: number;
+  tentativas: number;
+}
+
+/** Resposta de `POST /api/rede/sair`. */
+export interface ResultadoSairRede {
+  ok: boolean;
+  estado: "desligada";
+  /** Caminho da cópia automática do catálogo (nunca apagada na hora). */
+  backup: string | null;
+  avisos: string[];
+}
+
 export interface DispositivoRedeUi {
   device_id: string;
   device_pub: number[];
@@ -1295,6 +1339,8 @@ export interface DispositivoRedeUi {
   bancadas_autorizadas?: string[];
   /** Só Companion ativo: restrito a somente leitura neste PC (não envia texto nem aprova permissões). */
   somente_leitura?: boolean;
+  /** Último erro real ao conectar neste par (ausente quando conectado ou sem falha registrada). */
+  ultimo_erro?: DiagnosticoParUi | null;
 }
 
 export interface PendenteAprovacaoUi {
@@ -1479,6 +1525,8 @@ export interface EstadoRedeUi {
   runtime_ativo?: boolean;
   erro_runtime?: string | null;
   ultimo_handoff?: HandoffTelaInfo | null;
+  /** Recusas de entrada de quem não se identificou (só IP; máx. 16, TTL 10 min). */
+  falhas_entrada_recentes?: DiagnosticoEntradaUi[];
 }
 
 export type RotaInterfaceRede = "lan" | "tailscale" | "cgnat";

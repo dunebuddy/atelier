@@ -481,6 +481,18 @@
   flex-wrap: wrap;
 }
 
+.rede-diag-texto.atencao {
+  color: var(--t-red);
+}
+
+.rede-diag-grupo {
+  gap: 2px;
+}
+
+.rede-diag-linha.atencao {
+  color: var(--t-red);
+}
+
 .rede-ponto {
   width: 8px;
   height: 8px;

@@ -14,3 +14,8 @@ atelier-core = { path = "../core" }
 mimalloc = { version = "0.1", default-features = false }
 serde_json = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
+# Code Mode: sandbox JavaScript (QuickJS) efêmero por execução. Só a feature padrão `std`: SEM `bindgen` (que
+# exigiria libclang no CI do Windows); o `rquickjs-sys` traz bindings pré-gerados para x86_64-pc-windows-msvc e
+# x86_64-unknown-linux-gnu e compila o C do QuickJS com o `cc` (MSVC: /std:c11 /experimental:c11atomics).
+# Sem `rust-alloc`/`allocator`: com eles o `set_memory_limit` vira no-op.
+rquickjs = { version = "0.15", default-features = false, features = ["std"] }

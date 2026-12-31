@@ -14,8 +14,9 @@ import { avisar, falhou } from "../../ui";
 import { Selo } from "../conversa/agentes";
 import { abrirLoginAgente, apiConversa, type SituacaoAgente } from "../conversa/Conversa";
 import { CONVERSA_DA_INTEGRACAO, LinhaConversa } from "../conversa/Config";
+import { Interruptor } from "../Automacao";
 import { McpsAgentes } from "../McpsAgentes";
-import { AbasConfig, BlocoConfig } from "./Estrutura";
+import { AbasConfig, BlocoConfig, LinhaConfig } from "./Estrutura";
 import type { AbaAgentes } from "./mapaConfig";
 
 const SITUACAO_MCP: Record<Agente["situacao"], { rotulo: string; cor: string }> = {
@@ -55,6 +56,8 @@ function SecaoListaAgentes() {
   const [ocupadoHook, setOcupadoHook] = useState<string | null>(null);
   const [detectando, setDetectando] = useState(false);
   const [verTodos, setVerTodos] = useState(false);
+  // Code Mode do MCP do atelier (preferência `mcp_code_mode`, padrão ligado); null = ainda carregando
+  const [codeMode, setCodeMode] = useState<boolean | null>(null);
   const [testes, setTestes] = useState<
     Record<string, { ok: boolean; versao?: string; erro?: string | null } | "testando">
   >({});
@@ -65,6 +68,7 @@ function SecaoListaAgentes() {
       api.agentes().then((r) => setClis(r.agentes)),
       api.hooks().then(setHooks).catch(() => setHooks([])),
       apiConversa.agentes().then(setConversa).catch(() => setConversa([])),
+      api.preferencias().then((p) => setCodeMode(p.mcp_code_mode ?? true)).catch(() => setCodeMode(true)),
     ]).catch(falhou);
   }, []);
 
@@ -93,6 +97,17 @@ function SecaoListaAgentes() {
       await api.mudarPreferencias({ agentes: { ...prefs.agentes, [id]: { ...prefs.agentes?.[id], ...d } } });
       setClis((await api.agentes()).agentes);
     } catch (e) {
+      falhou(e);
+    }
+  };
+
+  const mudarCodeMode = async (v: boolean) => {
+    const antes = codeMode;
+    setCodeMode(v);
+    try {
+      await api.mudarPreferencias({ mcp_code_mode: v });
+    } catch (e) {
+      setCodeMode(antes);
       falhou(e);
     }
   };
@@ -169,6 +184,23 @@ function SecaoListaAgentes() {
           <RefreshCw size={13} className={detectando ? "girando" : ""} /> Detectar todos
         </button>
       </div>
+
+      {/* Modo do servidor MCP do atelier: vale para sessões novas (env ATELIER_MCP_MODO) */}
+      <BlocoConfig alvo="Code Mode no MCP do atelier (QuickJS)">
+        <LinhaConfig
+          rotulo="Code Mode no MCP do atelier (QuickJS)"
+          descricao={
+            <>
+              Substitui as 41 ferramentas de workspace por <code>api_doc</code> + <code>executar</code> num sandbox
+              JavaScript isolado (mantendo <code>segredo</code>/<code>segredos</code> fora do sandbox). Economiza ~93% de
+              tokens de schema por turno. Desligue para voltar às 41 ferramentas clássicas em novas sessões.
+            </>
+          }
+          alvo="Code Mode no MCP do atelier (QuickJS)"
+        >
+          <Interruptor ligado={codeMode ?? true} aoMudar={mudarCodeMode} />
+        </LinhaConfig>
+      </BlocoConfig>
 
       {/* Lista unificada (acordeão): 1 linha compacta por agente */}
       <div className="cfg-ag-lista">

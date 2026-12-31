@@ -196,6 +196,18 @@ export const INDICE_CONFIG: ItemBuscaConfig[] = [
     alvo: "Agentes",
   },
   {
+    id: "agentes-code-mode",
+    secao: "agentes",
+    aba: "clis",
+    secaoNome: "Agentes & MCPs › Agentes",
+    grupoNome: "Agentes & IA",
+    escopo: "maquina",
+    titulo: "Code Mode no MCP do atelier (QuickJS)",
+    descricao: "Troca as 41 ferramentas do MCP do atelier por api_doc + executar num sandbox JavaScript isolado, economizando tokens de schema por turno. Desligue para voltar ao modo clássico em novas sessões.",
+    palavras: ["code mode", "codemode", "mcp", "quickjs", "javascript", "sandbox", "ferramentas", "tokens", "schema", "executar", "api_doc", "classico", "economia", "atelier"],
+    alvo: "Code Mode no MCP do atelier (QuickJS)",
+  },
+  {
     id: "agentes-hooks",
     secao: "agentes",
     aba: "clis",

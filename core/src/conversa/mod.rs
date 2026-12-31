@@ -2713,6 +2713,8 @@ impl Ator {
 
     // ----- abrir o agente -----
 
+    /// O `atelier-conversa` não tem Code Mode: o `ATELIER_MCP_MODO` vai só no ambiente do agente (para o `atelier-mcp`
+    /// do usuário, que o herda) e no terminal.
     fn servidores_mcp(&self) -> Value {
         // a tarefa não fala com o Paulo nem passa trabalho adiante: as ferramentas da conversa não são dela
         if self.filha() {
@@ -2737,6 +2739,11 @@ impl Ator {
 
     /// O texto que o atelier soma às instruções do agente.
     fn instrucoes(&self, agente: &str) -> String {
+        self.instrucoes_com(agente, crate::workspace::carregar().preferencias.mcp_code_mode)
+    }
+
+    /// `code_mode`: o MCP `atelier` está no Code Mode (`Preferencias::mcp_code_mode`).
+    fn instrucoes_com(&self, agente: &str, code_mode: bool) -> String {
         const GLOSSARIO: &str = "Nota de vocabulário (v0.8.0): os conceitos Workspace (contêiner/banco/pasta) e Bancada (mesa interna de abas/documento) foram invertidos em relação à v0.7.x;\n\
                                  documentos, notas e históricos anteriores podem usar os nomes antigos.\n\n";
         if self.filha() {
@@ -2805,7 +2812,13 @@ impl Ator {
                     \x20   - Chamado, a sua última mensagem vai para o canal: curta e completa. Só diante de um aviso ou agradecimento, sem pergunta nem pedido, escreva apenas [nada a dizer].\n\
                     \x20   - Travou num canal: explique o contexto e use `perguntar`, que leva a pergunta ao Paulo no próprio canal. Depois escreva apenas [nada a dizer] e aguarde.\n\
                     - O servidor MCP `atelier` (se você tiver) é o sistema inteiro: documentos, notas (`anotar`), visões, tela. Ao terminar \
-                    algo importante, registre no documento com `anotar`.\n\
+                    algo importante, registre no documento com `anotar`.\n");
+        if code_mode {
+            s.push_str("  - Esse servidor está no Code Mode: em vez das ferramentas soltas (`anotar`, `buscar`...), você tem `api_doc` (a documentação \
+                        da API) e `executar` (roda JavaScript num sandbox, chamando a API do atelier); `segredo` e `segredos` continuam diretas. \
+                        Chame `api_doc` antes de `executar`.\n");
+        }
+        s.push_str("\
                     - Ao fim de um trabalho com vários passos, feche com um resumo curto do que foi feito e do que ficou.\n");
         if let Some(i) = item {
             if let Ok(l) = banco::listar(&self.conn, Some(i), true, false) {
@@ -2888,6 +2901,8 @@ impl Ator {
         l.env.push(("ATELIER_PORTA".into(), crate::api::porta().to_string()));
         l.env.push(("ATELIER_WORKSPACE".into(), self.workspace.clone()));
         l.env.push(("ATELIER_BANCADA".into(), self.workspace.clone()));
+        // o `atelier-mcp` do usuário (config do agente) herda o ambiente do agente e lê o modo daqui
+        l.env.push(("ATELIER_MCP_MODO".into(), crate::workspace::carregar().preferencias.modo_mcp().into()));
         if self.pai.is_some() {
             l.env.push(("ATELIER_FILHA".into(), "1".into()));
         }
@@ -8191,5 +8206,37 @@ mod testes_blocos_de_anexos {
         assert_eq!(mime_imagem_por_magica(b"RIFF1234WAVE"), None);
         assert_eq!(mime_imagem_por_magica(b"<svg"), None);
         assert_eq!(TEXTO_ANEXO_SEM_LEGENDA, "[Anexo enviado]");
+    }
+}
+
+#[cfg(test)]
+mod testes_mcp_code_mode {
+    use super::testes_issue_135::ator_de_teste;
+    use super::*;
+
+    fn env(v: &Value, nome: &str) -> Option<String> {
+        v[0]["env"].as_array()?.iter().find(|e| e["name"] == nome).and_then(|e| e["value"].as_str().map(String::from))
+    }
+
+    #[test]
+    fn o_atelier_conversa_nao_recebe_o_modo_do_mcp() {
+        let (ator, _) = ator_de_teste(json!({}));
+        let v = ator.servidores_mcp();
+        assert_eq!(v[0]["name"], "atelier-conversa");
+        assert!(env(&v, "ATELIER_CONVERSA").is_some());
+        assert_eq!(env(&v, "ATELIER_MCP_MODO"), None, "o modo é do `atelier`, não do `atelier-conversa`");
+        // o padrão continua sendo o Code Mode (vai no ambiente do agente)
+        assert_eq!(crate::workspace::Preferencias::default().modo_mcp(), "code");
+    }
+
+    #[test]
+    fn instrucoes_lembram_do_code_mode_so_quando_ligado() {
+        let (ator, _) = ator_de_teste(json!({}));
+        let ligado = ator.instrucoes_com("claude", true);
+        assert!(ligado.contains("Code Mode") && ligado.contains("`api_doc`") && ligado.contains("`executar`"), "{ligado}");
+        assert!(ligado.contains("`segredo` e `segredos` continuam diretas"));
+        let desligado = ator.instrucoes_com("claude", false);
+        assert!(!desligado.contains("Code Mode") && !desligado.contains("`api_doc`"));
+        assert!(desligado.contains("registre no documento com `anotar`"), "a instrução antiga segue nos dois modos");
     }
 }

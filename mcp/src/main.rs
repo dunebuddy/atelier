@@ -18,6 +18,8 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const VERSAO_PROTOCOLO: &str = "2025-06-18";
 
+mod api_doc;
+mod code_mode;
 mod conversa;
 mod guarda;
 
@@ -96,6 +98,8 @@ fn main() {
         return;
     }
     let mut autor = String::from("Agente");
+    // Code Mode (padrão) ou clássico: lido uma vez, na partida (`ATELIER_MCP_MODO`)
+    let modo = modo_do_ambiente();
     let stdin = std::io::stdin();
     let mut out = std::io::stdout().lock();
     for linha in stdin.lock().lines() {
@@ -117,36 +121,43 @@ fn main() {
         // notificação (sem id): não responde
         let Some(id) = id else { continue };
 
-        let resultado: Result<Value, (i64, String)> = match metodo {
-            "initialize" => {
-                autor = nome_do_agente(&params);
-                let versao = params.get("protocolVersion").and_then(|v| v.as_str()).unwrap_or(VERSAO_PROTOCOLO);
-                Ok(json!({
-                    "protocolVersion": versao,
-                    "capabilities": { "tools": {} },
-                    "serverInfo": { "name": "atelier", "version": env!("CARGO_PKG_VERSION") },
-                    "instructions": INSTRUCOES,
-                }))
-            }
-            "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({ "tools": ferramentas() })),
-            "tools/call" => {
-                let nome = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                let args = params.get("arguments").cloned().unwrap_or(json!({}));
-                Ok(match chamar(nome, &args, &autor) {
-                    Ok(v) => json!({ "content": [{ "type": "text", "text": texto(&v) }] }),
-                    Err(e) => json!({ "content": [{ "type": "text", "text": format!("Erro: {e}") }], "isError": true }),
-                })
-            }
-            "resources/list" => Ok(json!({ "resources": [] })),
-            "prompts/list" => Ok(json!({ "prompts": [] })),
-            outro => Err((-32601, format!("método desconhecido: {outro}"))),
-        };
+        let resultado = processar(metodo, &params, modo, &mut autor);
         let resposta = match resultado {
             Ok(r) => json!({ "jsonrpc": "2.0", "id": id, "result": r }),
             Err((code, message)) => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } }),
         };
         responder(&mut out, resposta);
+    }
+}
+
+/// Uma requisição JSON-RPC (com id) do servidor principal: `initialize`, `tools/list`, `tools/call`...
+fn processar(metodo: &str, params: &Value, modo: Modo, autor: &mut String) -> Result<Value, (i64, String)> {
+    match metodo {
+        "initialize" => {
+            *autor = nome_do_agente(params);
+            let versao = params.get("protocolVersion").and_then(|v| v.as_str()).unwrap_or(VERSAO_PROTOCOLO);
+            Ok(json!({
+                "protocolVersion": versao,
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "atelier", "version": env!("CARGO_PKG_VERSION") },
+                "instructions": instrucoes(modo),
+            }))
+        }
+        "ping" => Ok(json!({})),
+        "tools/list" => Ok(json!({ "tools": ferramentas_do_modo(modo) })),
+        "tools/call" => {
+            let nome = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let args = params.get("arguments").cloned().unwrap_or(json!({}));
+            // nos dois modos qualquer ferramenta é aceita pelo nome (compatibilidade com clientes antigos que
+            // chamam `buscar`, `tela`... direto, mesmo em Code Mode)
+            Ok(match executar_ferramenta(nome, &args, autor) {
+                Ok(v) => json!({ "content": [{ "type": "text", "text": texto(&v) }] }),
+                Err(e) => json!({ "content": [{ "type": "text", "text": format!("Erro: {e}") }], "isError": true }),
+            })
+        }
+        "resources/list" => Ok(json!({ "resources": [] })),
+        "prompts/list" => Ok(json!({ "prompts": [] })),
+        outro => Err((-32601, format!("método desconhecido: {outro}"))),
     }
 }
 
@@ -201,6 +212,103 @@ comentarios...) traz o detalhe; consulte antes de improvisar. \
 QUANDO NÃO DER: se o usuário pedir algo que estas ferramentas não fazem, NÃO improvise por fora (arquivos, comandos, \
 banco): chame `nao_consigo` com o pedido e o que faltou, e diga a ele que ficou anotado. Antes, confira se a tela já faz (ver e copiar segredo no Cofre, por exemplo, já existe): `nao_consigo` é para o que falta mesmo. CHECKLIST: roteiro de execução com muitos passos (sessão, implantação, migração) não vira um monte de documentos nem um app HTML: é um arquivo <nome>.checklist.json na pasta do documento, que o atelier mostra como checklist e onde grava o progresso; leia o formato com `checklist` acao \"formato\" antes de criar. MAPA: quadro livre de nós e setas (personagens e cenas, módulos, fluxos, ideias ligadas) é um arquivo <nome>.map.json na pasta do documento, que o atelier mostra como mapa; leia o formato com `mapa` acao \"formato\" e mude SEMPRE por ações pontuais (adicionar_no, editar_seta...), nunca reescrevendo o arquivo, porque o usuário também mexe nele na tela. LINKS: para o usuário abrir um documento com um clique (de fora do atelier, numa mensagem), escreva atelier://doc/<código> (também atelier://visao/<nome> e atelier://workspace/<nome>; o antigo atelier://bancada/<nome> continua abrindo workspace; arquivo da pasta de um documento: atelier://doc/<código>/<caminho>). SEGREDOS: senha, secret, token ou chave que o usuário passar NUNCA fica em texto (documento, nota, checklist, arquivo): guarde no cofre com `segredo` acao \"guardar\" (ligado ao documento) e cite pelo nome; num checklist, o valor fica `cofre:<uuid>` (portável entre máquinas; `cofre:<id>` legado continua aceito). Para usar um valor, `segredo` acao \"ler\" (aceita uuid, `cofre:<uuid>`, id, nome ou chave; o usuário permite na tela); use só no comando, sem repetir na conversa. `segredos` lista sem os valores (com `uuid` e `id`). WORKSPACE E BANCADA: workspace é o contêiner de fora (banco/projeto: `workspaces`, `trocar_workspace`, `criar_workspace`); bancada é a mesa interna de abas de um documento ou do workspace (`tela` com acao \"bancada\"). Você trabalha no workspace em que nasceu (o do terminal do atelier, ou o da pasta onde está); `trocar_workspace` só pede, o usuário aceita na tela. \
 Nota de vocabulário (v0.8.0): Workspace (contêiner/banco/pasta) e Bancada (mesa interna de abas/documento) foram invertidos em relação à v0.7.x; notas, documentos e históricos anteriores podem usar os nomes antigos.";
+
+/// Como o servidor se apresenta: Code Mode (4 ferramentas: `api_doc`, `executar`, `segredo`, `segredos`) ou o
+/// clássico (todas as ferramentas direto no `tools/list`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Modo {
+    Classico,
+    Code,
+}
+
+/// `ATELIER_MCP_MODO`: "classico" (ou "clássico", "classic", "0", "false") liga o modo clássico; omitido ou qualquer
+/// outro valor é Code Mode.
+pub(crate) fn modo_de(valor: Option<&str>) -> Modo {
+    match valor.map(|v| v.trim().to_lowercase()).as_deref() {
+        Some("classico" | "clássico" | "classic" | "0" | "false") => Modo::Classico,
+        _ => Modo::Code,
+    }
+}
+
+/// Resolve o modo: a env `ATELIER_MCP_MODO` (definida e não vazia) manda; ausente, vale a preferência das
+/// Configurações (`config.toml`), lida só nesse caso — o Codex não repassa env customizada ao processo.
+pub(crate) fn resolver_modo(env: Option<&str>, da_config: impl FnOnce() -> &'static str) -> Modo {
+    match env.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(v) => modo_de(Some(v)),
+        None => modo_de(Some(da_config())),
+    }
+}
+
+fn modo_do_ambiente() -> Modo {
+    let env = std::env::var("ATELIER_MCP_MODO").ok();
+    resolver_modo(env.as_deref(), || atelier_core::workspace::carregar().preferencias.modo_mcp())
+}
+
+/// As instruções do `initialize` para o modo.
+fn instrucoes(modo: Modo) -> &'static str {
+    match modo {
+        Modo::Classico => INSTRUCOES,
+        Modo::Code => INSTRUCOES_CODE,
+    }
+}
+
+const INSTRUCOES_CODE: &str = "atelier é o sistema de gestão pessoal do usuário: tudo é um documento com tipo e \
+propriedades (pelo NOME), com código de 7 hexadecimais (#a3f9c21). CODE MODE: as operações do workspace rodam num script \
+JavaScript em `executar`, pelo objeto `atelier` (ex.: `const r = atelier.buscar({ texto: \"x\" }); return r.itens;`), \
+várias de uma vez, com try/catch; a descrição de `executar` traz as mais usadas e `api_doc` (por tópico ou nome) documenta \
+as outras (esquema, visões, checklist, mapa, arquivos, tela, workspaces). Antes de criar, busque; registre o andamento \
+com `atelier.anotar`; pasta de trabalho só pelo atelier (`criar_pasta`); arquivos e sites abrem SEMPRE no atelier \
+(`tela` abrir), nunca no navegador; o que as ferramentas não fazem vai para `nao_consigo`. Detalhes: \
+`atelier.como_funciona({ assunto })`. SEGREDOS: senha, token ou chave NUNCA ficam em texto (documento, nota, checklist, \
+arquivo, script): guarde no cofre com a ferramenta `segredo` acao \"guardar\" e cite pelo nome; para usar, `segredo` acao \
+\"ler\" (o usuário permite na tela), só no comando, sem repetir na conversa; `segredos` lista sem valores. Segredos são \
+ferramentas MCP diretas, fora do sandbox: não existem em `atelier`. WORKSPACE E BANCADA: workspace é o contêiner de fora \
+(banco/projeto: `workspaces`, `trocar_workspace`, `criar_workspace`); bancada é a mesa interna de abas de um documento ou \
+do workspace (`tela` com acao \"bancada\"). Você trabalha no workspace em que nasceu. \
+Nota de vocabulário (v0.8.0): Workspace (contêiner/banco/pasta) e Bancada (mesa interna de abas/documento) foram \
+invertidos em relação à v0.7.x; notas, documentos e históricos anteriores podem usar os nomes antigos.";
+
+/// O `tools/list` do modo. Em Code Mode, `segredo` e `segredos` saem com o schema clássico, sem mudar nada.
+pub(crate) fn ferramentas_do_modo(modo: Modo) -> Value {
+    let todas = ferramentas();
+    if modo == Modo::Classico {
+        return todas;
+    }
+    let pega = |nome: &str| todas.as_array().into_iter().flatten().find(|t| t["name"] == nome).cloned().unwrap_or(Value::Null);
+    json!([
+        {
+            "name": "api_doc",
+            "description": "Assinaturas TypeScript das operações de `atelier` usadas em `executar`. topico: documentos, esquema, visoes, checklists, mapa, arquivos, tela, workspaces, geral, tudo (padrão) ou o nome de uma função (ex.: criar_propriedade).",
+            "inputSchema": { "type": "object", "properties": { "topico": { "type": "string" } } }
+        },
+        {
+            "name": "executar",
+            "description": "Roda JavaScript (ES2023, QuickJS; sem rede nem disco) com o objeto `atelier`: `atelier.<nome>(args)` é síncrona, devolve o JSON da ferramenta ou lança Error (try/catch). Termine com `return`. Devolve {resultado, operacoes, log, ms}. Mais usadas: buscar({texto?, tipo?, filtros?, limite?}) · ler_documento({id}) · criar_documento({titulo, tipo?, corpo?, propriedades?}) · atualizar_documento({id, titulo?, corpo?, propriedades?}) · relacionar({id, para, propriedade}) · anotar({id, texto}) · consultar({sql}) · checklist({acao, id?, arquivo?}). Outras: `api_doc`. Teto: 5 s, 32 MiB, 200 operações.",
+            "inputSchema": { "type": "object", "properties": { "codigo": { "type": "string", "description": "corpo de função JS; use return" } }, "required": ["codigo"] }
+        },
+        pega("segredo"),
+        pega("segredos"),
+    ])
+}
+
+/// Executa uma ferramenta pelo nome, em qualquer modo: `api_doc` e `executar` (Code Mode) ou qualquer uma das
+/// clássicas (`chamar`).
+pub(crate) fn executar_ferramenta(nome: &str, a: &Value, autor: &str) -> Result<Value, String> {
+    match nome {
+        "api_doc" => api_doc::api_doc(s(a, "topico"), &ferramentas()),
+        "executar" => {
+            let codigo = s(a, "codigo").filter(|c| !c.trim().is_empty()).ok_or("mande codigo: o corpo do script JavaScript (termine com return)")?;
+            code_mode::executar(codigo, &api_doc::nomes(), despachante(autor), code_mode::Limites::default())
+        }
+        outro => chamar(outro, a, autor),
+    }
+}
+
+/// O dispatcher que o sandbox usa para cada `atelier.<nome>(args)`: a mesma `chamar` das ferramentas clássicas.
+pub(crate) fn despachante(autor: &str) -> code_mode::Despachar {
+    let autor = autor.to_string();
+    std::sync::Arc::new(move |nome: &str, a: &Value| chamar(nome, a, &autor))
+}
 
 fn ferramentas() -> Value {
     #[allow(non_snake_case)]
@@ -2337,5 +2445,261 @@ mod testes {
         let c = cabecalho_workspace("/home/x/meu workspace");
         assert!(c.starts_with("x-atelier-workspace: ") && c.ends_with("\r\n") && !c.contains("bancada"), "{c}");
         assert!(c.contains("%20"), "{c}");
+    }
+}
+
+#[cfg(test)]
+mod testes_code_mode {
+    use super::*;
+    use std::sync::{Mutex, MutexGuard, OnceLock};
+
+    fn nomes(v: &Value) -> Vec<String> {
+        v.as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect()
+    }
+
+    /// Tamanho do `tools/list` como vai no fio (o `result` da resposta), em caracteres.
+    fn tamanho(modo: Modo) -> usize {
+        let mut autor = String::new();
+        processar("tools/list", &json!({}), modo, &mut autor).unwrap().to_string().chars().count()
+    }
+
+    #[test]
+    fn modo_padrao_e_code_e_classico_so_quando_pedido() {
+        for v in [None, Some(""), Some("code"), Some("CODE"), Some("1"), Some("qualquer")] {
+            assert_eq!(modo_de(v), Modo::Code, "{v:?}");
+        }
+        for v in ["classico", "Clássico", "CLASSIC", " classic ", "0", "false", "FALSE"] {
+            assert_eq!(modo_de(Some(v)), Modo::Classico, "{v}");
+        }
+    }
+
+    #[test]
+    fn resolver_modo_prioriza_env_e_cai_na_config() {
+        let nunca = || -> &'static str { panic!("não deveria ler a config") };
+        assert_eq!(resolver_modo(Some("classico"), nunca), Modo::Classico);
+        assert_eq!(resolver_modo(Some("code"), nunca), Modo::Code);
+        assert_eq!(resolver_modo(None, || "classico"), Modo::Classico);
+        assert_eq!(resolver_modo(None, || "code"), Modo::Code);
+        assert_eq!(resolver_modo(Some("  "), || "classico"), Modo::Classico);
+    }
+
+    #[test]
+    fn tools_list_code_tem_4_ferramentas_e_cabe_em_3500_chars() {
+        let mut autor = String::new();
+        let r = processar("tools/list", &json!({}), Modo::Code, &mut autor).unwrap();
+        assert_eq!(nomes(&r["tools"]), ["api_doc", "executar", "segredo", "segredos"]);
+        let (code, classico) = (tamanho(Modo::Code), tamanho(Modo::Classico));
+        eprintln!("tools/list: clássico {classico} chars, code {code} chars ({:.1}% menor)", 100.0 * (1.0 - code as f64 / classico as f64));
+        assert!(code < 3_500, "Code Mode com {code} chars");
+        assert!((code as f64) < 0.1 * classico as f64, "economia abaixo de 90%: {code} vs {classico}");
+        // segredo e segredos saem exatamente como no clássico
+        let classicas = ferramentas();
+        for n in ["segredo", "segredos"] {
+            let a = r["tools"].as_array().unwrap().iter().find(|t| t["name"] == n).unwrap();
+            let b = classicas.as_array().unwrap().iter().find(|t| t["name"] == n).unwrap();
+            assert_eq!(a, b, "{n} mudou");
+        }
+        let exec = r["tools"].as_array().unwrap().iter().find(|t| t["name"] == "executar").unwrap();
+        let d = exec["description"].as_str().unwrap();
+        for op in ["buscar", "ler_documento", "criar_documento", "atualizar_documento", "relacionar", "anotar", "consultar", "checklist"] {
+            assert!(d.contains(&format!("{op}(")), "executar não cita {op}");
+        }
+    }
+
+    #[test]
+    fn tools_list_classico_preserva_as_41() {
+        let mut autor = String::new();
+        let r = processar("tools/list", &json!({}), Modo::Classico, &mut autor).unwrap();
+        assert_eq!(r["tools"], ferramentas());
+        assert_eq!(r["tools"].as_array().unwrap().len(), 41);
+    }
+
+    #[test]
+    fn instrucoes_por_modo() {
+        let mut autor = String::new();
+        let classico = processar("initialize", &json!({ "clientInfo": { "name": "claude-code" } }), Modo::Classico, &mut autor).unwrap();
+        assert_eq!(classico["instructions"], INSTRUCOES);
+        assert_eq!(autor, "Claude");
+        let code = processar("initialize", &json!({}), Modo::Code, &mut autor).unwrap();
+        let i = code["instructions"].as_str().unwrap();
+        assert!(i.len() < INSTRUCOES.len() / 2, "instruções do Code Mode deviam ser curtas: {}", i.len());
+        for trecho in ["`executar`", "`api_doc`", "`segredo`", "`segredos`", "fora do sandbox", "NUNCA ficam em texto", "bancada", "workspace",
+            "Nota de vocabulário (v0.8.0): Workspace (contêiner/banco/pasta) e Bancada (mesa interna de abas/documento) foram invertidos em relação à v0.7.x; notas, documentos e históricos anteriores podem usar os nomes antigos."] {
+            assert!(i.contains(trecho), "falta {trecho:?}");
+        }
+    }
+
+    #[test]
+    fn allowlist_e_as_ferramentas_classicas_menos_os_segredos() {
+        let mut esperadas: Vec<String> = nomes(&ferramentas()).into_iter().filter(|n| n != "segredo" && n != "segredos").collect();
+        let mut lista: Vec<String> = api_doc::nomes().into_iter().map(String::from).collect();
+        assert_eq!(lista.len(), 39);
+        esperadas.sort();
+        lista.sort();
+        assert_eq!(lista, esperadas);
+        lista.dedup();
+        assert_eq!(lista.len(), 39, "nome repetido na allowlist");
+    }
+
+    #[test]
+    fn api_doc_sem_topico_por_topico_por_funcao_e_desconhecido() {
+        let f = ferramentas();
+        let tudo = api_doc::api_doc(None, &f).unwrap();
+        assert_eq!(tudo["total"], 39);
+        let n: usize = tudo["topicos"].as_object().unwrap().values().map(|l| l.as_array().unwrap().len()).sum();
+        assert_eq!(n, 39);
+        assert!(tudo["segredos"].as_str().unwrap().contains("fora do sandbox JS"));
+        assert_eq!(api_doc::api_doc(Some("tudo"), &f).unwrap(), tudo);
+        for t in api_doc::TOPICOS {
+            let r = api_doc::api_doc(Some(t), &f).unwrap();
+            assert_eq!(r["topico"], *t);
+            assert!(r["exemplo"].as_str().unwrap().contains("atelier."), "{t}");
+            for func in r["funcoes"].as_array().unwrap() {
+                assert!(func["descricao"].is_string(), "{t}: {} sem descrição (nome fora de ferramentas()?)", func["nome"]);
+            }
+        }
+        let esq = api_doc::api_doc(Some("esquema"), &f).unwrap();
+        assert!(esq["funcoes"].as_array().unwrap().iter().any(|x| x["nome"] == "criar_propriedade"));
+        let cp = api_doc::api_doc(Some("criar_propriedade"), &f).unwrap();
+        assert_eq!(cp["topico"], "esquema");
+        assert!(cp["assinatura"].as_str().unwrap().starts_with("criar_propriedade("));
+        assert_eq!(cp["parametros"]["required"], json!(["nome", "especie"]));
+        assert!(cp["descricao"].as_str().unwrap().contains("Espécies"));
+        for nome in ["tela", "mapa", "atelier.checklist"] {
+            let r = api_doc::api_doc(Some(nome), &f).unwrap();
+            assert!(r["parametros"]["properties"]["acao"]["enum"].is_array(), "{nome}");
+        }
+        for s in ["segredo", "segredos"] {
+            let r = api_doc::api_doc(Some(s), &f).unwrap();
+            assert_eq!(r["em_atelier"], false);
+            assert!(r["nota"].as_str().unwrap().contains("fora do sandbox JS"));
+        }
+        let e = api_doc::api_doc(Some("astrologia"), &f).unwrap_err();
+        assert!(e.contains("tópico desconhecido") && e.contains("documentos") && e.contains("criar_propriedade"), "{e}");
+        // e pelo tools/call, em Code Mode
+        let mut autor = String::new();
+        let r = processar("tools/call", &json!({ "name": "api_doc", "arguments": { "topico": "xyz" } }), Modo::Code, &mut autor).unwrap();
+        assert_eq!(r["isError"], true);
+    }
+
+    /// Um workspace SQLite temporário, só deste processo de teste (as variáveis de ambiente são globais: os testes que
+    /// usam o banco rodam um por vez). `ATELIER_PORTA=1`: nenhuma chamada chega a um app atelier de verdade.
+    fn workspace_temporario() -> MutexGuard<'static, ()> {
+        static TRAVA: Mutex<()> = Mutex::new(());
+        static PRONTO: OnceLock<()> = OnceLock::new();
+        let g = TRAVA.lock().unwrap_or_else(|e| e.into_inner());
+        PRONTO.get_or_init(|| {
+            let base = std::env::temp_dir().join(format!("atelier-teste-code-mode-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            let pasta = base.join("ws");
+            // SAFETY: feito uma vez, sob a trava; nenhum teste deste binário lê estas variáveis sem passar por aqui
+            // (os demais só chegam a elas em caminhos que falham antes de abrir o banco)
+            unsafe {
+                std::env::set_var("ATELIER_HOME", base.join("home"));
+                std::env::set_var("ATELIER_PORTA", "1");
+                std::env::set_var("ATELIER_WORKSPACE", &pasta);
+                std::env::remove_var("ATELIER_BANCADA");
+            }
+            let mut cfg = ws::Config::default();
+            let w = cfg.acrescentar("teste", pasta.to_str().unwrap()).unwrap();
+            cfg.ativa = Some(w.caminho.clone());
+            ws::salvar(&cfg).unwrap();
+            db::abrir(&ws::banco_da(&w.caminho)).unwrap();
+        });
+        g
+    }
+
+    fn executar_script(codigo: &str) -> Result<Value, String> {
+        // tempo folgado: no Windows cada aviso ao app fechado (porta 1) leva ~2 s de connect recusado (e não conta,
+        // mas o teste não deve depender disso)
+        let lim = code_mode::Limites { tempo: std::time::Duration::from_secs(60), ..Default::default() };
+        code_mode::executar(codigo, &api_doc::nomes(), despachante("Teste"), lim)
+    }
+
+    #[test]
+    fn executar_contra_workspace_sqlite_real() {
+        let _g = workspace_temporario();
+        let r = executar_script(r#"
+            atelier.criar_tipo({ nome: "Capacidade", icone: "🧭" });
+            atelier.criar_tipo({ nome: "Fatia", icone: "🍰" });
+            atelier.criar_propriedade({ nome: "Pertence a", especie: "relacao", inverso: "Fatias", tipos: ["Fatia"] });
+            const cap = atelier.criar_documento({ titulo: "Code Mode no MCP", tipo: "Capacidade", modelo: "" });
+            const fatias = [];
+            for (const t of ["Sandbox QuickJS", "api_doc", "Bateria de testes"]) {
+                const f = atelier.criar_documento({ titulo: t, tipo: "Fatia", modelo: "" });
+                atelier.relacionar({ id: f.codigo, para: cap.codigo, propriedade: "Pertence a" });
+                fatias.push(f.codigo);
+            }
+            atelier.anotar({ id: cap.codigo, texto: "3 fatias criadas pelo executar" });
+            const achadas = atelier.buscar({ tipo: "Fatia" });
+            let erroLer = null, erroAtualizar = null;
+            try { atelier.ler_documento({ id: "fffffff" }); } catch (e) { erroLer = e.message; }
+            try { atelier.atualizar_documento({ id: "fffffff", titulo: "x" }); } catch (e) { erroAtualizar = e.message; }
+            const lido = atelier.ler_documento({ id: cap.codigo });
+            const fatia = atelier.ler_documento({ id: fatias[0] });
+            return {
+                capacidade: cap.codigo,
+                fatias,
+                achadas: achadas.encontrados,
+                titulos: achadas.itens.map(d => d.titulo).sort(),
+                erroLer, erroAtualizar,
+                notas: (lido.linha_do_tempo || []).map(n => n.texto),
+                aponta: fatia.itens_apontados,
+                pertence: fatia.propriedades["Pertence a"],
+            };
+        "#)
+        .unwrap();
+        let res = &r["resultado"];
+        let cap = res["capacidade"].as_str().unwrap();
+        assert_eq!(cap.len(), 7, "{r}");
+        assert_eq!(res["fatias"].as_array().unwrap().len(), 3);
+        assert_eq!(res["achadas"], 3);
+        assert_eq!(res["titulos"], json!(["Bateria de testes", "Sandbox QuickJS", "api_doc"]));
+        assert!(res["erroLer"].is_string() && res["erroAtualizar"].is_string(), "{r}");
+        assert!(res["notas"].as_array().unwrap().iter().any(|n| n == "3 fatias criadas pelo executar"), "{r}");
+        assert!(res["aponta"].as_array().unwrap().iter().any(|a| a.as_str().unwrap().contains(cap)), "{r}");
+        assert!(res["pertence"].to_string().contains(cap), "{r}");
+        // 3 esquema + 4 criar_documento + 3 relacionar + anotar + buscar + 2 com erro + 2 ler
+        assert_eq!(r["operacoes"], 16);
+        let log: Vec<&str> = r["log"].as_array().unwrap().iter().map(|l| l.as_str().unwrap()).collect();
+        assert_eq!(log.len(), 16);
+        assert_eq!(log[3], format!("criar_documento → {cap}"));
+        assert!(log.contains(&"buscar → 3 docs"), "{log:?}");
+        assert!(log.iter().any(|l| l.starts_with("ler_documento(fffffff) → erro:")), "{log:?}");
+        assert!(log.iter().any(|l| l.starts_with("atualizar_documento(fffffff) → erro:")), "{log:?}");
+        assert!(log.contains(&format!("anotar({cap}) → ok").as_str()), "{log:?}");
+        // o que o script gravou está no banco de verdade (a ferramenta clássica vê)
+        let b = chamar("buscar", &json!({ "tipo": "Capacidade" }), "Teste").unwrap();
+        assert_eq!(b["encontrados"], 1, "{b}");
+        assert_eq!(b["itens"][0]["codigo"], cap);
+        // e a nota saiu assinada pelo autor do servidor
+        let lido = chamar("ler_documento", &json!({ "id": cap, "so_notas": true }), "Teste").unwrap();
+        assert!(lido["linha_do_tempo"].to_string().contains("Teste"), "{lido}");
+    }
+
+    #[test]
+    fn tools_call_classico_continua_valendo_em_code_mode() {
+        let _g = workspace_temporario();
+        let mut autor = String::from("Teste");
+        for (nome, args) in [("esquema", json!({})), ("buscar", json!({ "texto": "nada-assim" }))] {
+            let r = processar("tools/call", &json!({ "name": nome, "arguments": args }), Modo::Code, &mut autor).unwrap();
+            assert!(r.get("isError").is_none(), "{nome}: {r}");
+            let v: Value = serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert!(v.is_object(), "{nome}: {v}");
+        }
+        // executar pelo tools/call, com o envelope MCP
+        let r = processar("tools/call", &json!({ "name": "executar", "arguments": { "codigo": "return atelier.buscar({ texto: 'nada-assim' }).encontrados;" } }), Modo::Code, &mut autor).unwrap();
+        assert!(r.get("isError").is_none(), "{r}");
+        let v: Value = serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(v["resultado"], 0);
+        assert_eq!(v["log"], json!(["buscar → 0 docs"]));
+        // erro no script vira isError, com o que já foi feito
+        let r = processar("tools/call", &json!({ "name": "executar", "arguments": { "codigo": "atelier.esquema(); throw new Error('parei');" } }), Modo::Code, &mut autor).unwrap();
+        assert_eq!(r["isError"], true);
+        let t = r["content"][0]["text"].as_str().unwrap();
+        assert!(t.contains("parei") && t.contains("esquema → ok"), "{t}");
+        // sem código
+        let r = processar("tools/call", &json!({ "name": "executar", "arguments": {} }), Modo::Code, &mut autor).unwrap();
+        assert_eq!(r["isError"], true);
     }
 }

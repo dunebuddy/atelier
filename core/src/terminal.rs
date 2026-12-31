@@ -478,6 +478,8 @@ fn comando_shell(
         cmd.env("ATELIER_WORKSPACE", b);
         cmd.env("ATELIER_BANCADA", b);
     }
+    // o `atelier-mcp` que o agente do terminal abre lê o modo daqui (Configurações → Agentes → Code Mode)
+    cmd.env("ATELIER_MCP_MODO", crate::workspace::carregar().preferencias.modo_mcp());
     cmd.env("COLORTERM", "truecolor");
     (cmd, nome_sh)
 }

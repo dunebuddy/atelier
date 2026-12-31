@@ -127,6 +127,10 @@ pub struct Preferencias {
     pub janela: Janela,
     #[serde(default)]
     pub orquestrador: Orquestrador,
+    /// Code Mode no MCP `atelier` (Configurações → Agentes): `api_doc` + `executar` (sandbox QuickJS) no lugar das 41
+    /// ferramentas; `false` volta ao modo clássico em sessões novas. Vira a env `ATELIER_MCP_MODO` ("code"/"classico")
+    #[serde(default = "verdadeiro")]
+    pub mcp_code_mode: bool,
     /// quanto demora cada etapa e quanta memória e CPU o app usa, só neste computador (Configurações → Desempenho)
     #[serde(default)]
     pub telemetria: Telemetria,
@@ -384,11 +388,19 @@ impl Default for Preferencias {
             janela: Janela::default(),
             telemetria: Default::default(),
             orquestrador: Orquestrador::default(),
+            mcp_code_mode: true,
             atalhos: Default::default(),
             agentes: Default::default(),
             graficos: Default::default(),
             rede: ConfigRede::default(),
         }
+    }
+}
+
+impl Preferencias {
+    /// O valor da env `ATELIER_MCP_MODO` que o `atelier-mcp` lê: "code" (padrão) ou "classico".
+    pub fn modo_mcp(&self) -> &'static str {
+        if self.mcp_code_mode { "code" } else { "classico" }
     }
 }
 
@@ -932,6 +944,27 @@ mod testes {
             assert_eq!(p.juntas_global, None);
             assert_eq!(p.juntas_global(), 6);
         }
+    }
+
+    #[test]
+    fn mcp_code_mode_padrao_retrocompativel_e_round_trip() {
+        // padrão: ligado, e o modo que o `atelier-mcp` lê é "code"
+        assert!(Preferencias::default().mcp_code_mode);
+        assert_eq!(Preferencias::default().modo_mcp(), "code");
+
+        // config antigo, sem o campo, carrega com `true` (JSON e TOML)
+        let antigo: Config = toml::from_str("[preferencias]\ntema = \"nord\"\n").unwrap();
+        assert!(antigo.preferencias.mcp_code_mode);
+        let json: Preferencias = serde_json::from_str(r#"{"tema":"nord"}"#).unwrap();
+        assert!(json.mcp_code_mode);
+        assert_eq!(json.modo_mcp(), "code");
+
+        // `false` sobrevive à gravação e vira "classico"
+        let mut cfg = Config::default();
+        cfg.preferencias.mcp_code_mode = false;
+        let volta: Config = toml::from_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
+        assert!(!volta.preferencias.mcp_code_mode);
+        assert_eq!(volta.preferencias.modo_mcp(), "classico");
     }
 
     #[test]

@@ -137,4 +137,13 @@ teste("busca por qualidade/evals/custo/tokens acha o Orquestrador e o Desempenho
   assert.equal(item.alvo, "Qualidade e roteamento");
 });
 
+teste("busca por code mode/quickjs/mcp/ferramentas/tokens acha o toggle do Code Mode", () => {
+  for (const termo of ["code mode", "quickjs", "mcp", "ferramentas", "tokens", "sandbox", "executar"]) {
+    assert.ok(buscarConfig(termo).some((x) => x.id === "agentes-code-mode" && x.secao === "agentes"), `'${termo}' deveria achar o Code Mode`);
+  }
+  const item = buscarConfig("quickjs").find((x) => x.id === "agentes-code-mode");
+  assert.equal(item.alvo, "Code Mode no MCP do atelier (QuickJS)");
+  assert.equal(item.aba, "clis");
+});
+
 console.log(`${passou} testes passaram.`);

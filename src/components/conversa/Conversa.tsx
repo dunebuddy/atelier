@@ -67,6 +67,7 @@ import { desmarcarNaoLida, ehNaoLida, estadoDaSessao, marcarNaoLida, marcarPende
 import { SeletorModelo, SeletorOpcao, type EstadoOpcoes, type OpcaoModo } from "./Seletores";
 import { CartaoChamado, type Chamado, Publicada, SemMensagem, calado } from "../chat/CartaoChamado";
 import { tampaoAposPergunta, tevePerguntaAntes } from "./tampaoAposPergunta";
+import { ehExecutarDoAtelier, resumoDoExecutar } from "./resumoExecutar";
 import { CartaoAjuda } from "../chat/CartaoAjuda";
 import { normalizarOpcoesPergunta } from "./normalizarPergunta";
 import { irAoCanal, useAgenteDaConversa } from "../chat/estado";
@@ -1666,9 +1667,11 @@ function nomeDaFerramenta(t: string) {
 }
 
 /** Título curto da ferramenta: sem os "../../" do Antigravity e com o caminho relativo à pasta da conversa. */
-function tituloCurto(t: string, cwd: string | null) {
+function tituloCurto(t: string, cwd: string | null, nomeFerramenta?: string) {
   const nome = nomeDaFerramenta(t);
   if (nome) return nome;
+  // o título pode vir livre (ex.: a descrição do código); o nome da ferramenta também identifica o `executar`
+  if (ehExecutarDoAtelier(t, nomeFerramenta)) return "Executou código no atelier";
   let s = t.replace(/(\.\.\/)+/g, "…/");
   if (cwd) s = s.split(cwd.replace(/\/$/, "") + "/").join("");
   return s;
@@ -1717,7 +1720,9 @@ const ItemFerramenta = memo(function ItemFerramenta({ e, i, cwd }: { e: Ev; i: n
   const estado = e.status === "failed" ? "erro" : e.status === "completed" ? "ok" : "rodando";
   const Icone = iconeDa(e);
   const temCorpo = !!(listaDiffs.length || e.saida || e.entrada);
-  const titulo = tituloCurto(e.titulo || e.nome || "ferramenta", cwd);
+  const titulo = tituloCurto(e.titulo || e.nome || "ferramenta", cwd, e.nome);
+  // `executar` do MCP atelier (Code Mode): "3 operações · 12 ms" na linha, em vez de só o JSON cru ao abrir
+  const resumoExecutar = ehExecutarDoAtelier(e.titulo, e.nome) ? resumoDoExecutar(e.saida) : null;
   const conversa = useContext(IdDaConversa);
   const trecho = (campo: "entrada" | "saida") => e[campo] && (
     <div className="cv-trecho">
@@ -1734,6 +1739,7 @@ const ItemFerramenta = memo(function ItemFerramenta({ e, i, cwd }: { e: Ev; i: n
       <button className="cv-ferr-linha" onClick={() => temCorpo && setAberto(!aberto)} title={titulo}>
         <span className="cv-ferr-icone">{estado === "rodando" ? <Pontinhos /> : <Icone size={13} />}</span>
         <span className="cv-ferr-titulo">{titulo}</span>
+        {resumoExecutar && <span className="cv-ferr-resumo">{resumoExecutar}</span>}
         {listaDiffs.length > 0 && (e.desfeitos?.length && e.desfeitos.length >= listaDiffs.length ? <span className="cv-tag-desfeito">desfeito</span> : <Stat {...total} />)}
         {temCorpo && (aberto ? <ChevronDown size={13} /> : <ChevronRight size={13} />)}
       </button>

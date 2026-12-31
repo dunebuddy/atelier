@@ -1244,6 +1244,8 @@ export interface Preferencias {
   telemetria: { ativa: boolean; dias: number; max_mb: number };
   /** de onde o modo Orquestrar escolhe os modelos; `liberados` ausente = os marcados de fábrica */
   orquestrador: { escolhe: string; ligado: boolean; liberados?: string[]; vetados: string[]; diretivas: Record<string, string>; juntas?: number; juntas_global?: number; guarda_comandos?: boolean; paralelizacao?: string };
+  /** Code Mode no MCP `atelier` (`api_doc` + `executar` em vez das 41 ferramentas); ausente = ligado. Vale em sessões novas */
+  mcp_code_mode?: boolean;
   /** por id da integração: Terminal, Executor e Prompt (tudo desligado até ligar) */
   agentes: Record<string, UsoAgente>;
   /** Warp (Configurações → Warp): nasce sempre desligada */

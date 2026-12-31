@@ -3007,7 +3007,7 @@ fn gravar_preferencias(b: &Banco, d: &Value) -> db::Res<workspace::Preferencias>
     }
     // Mescla apenas os campos enviados, inclusive os dois limites independentes de orquestrador.
     let mut atual = serde_json::to_value(&cfg.preferencias).map_err(|e| Erro::Invalido(e.to_string()))?;
-    for chave in ["zoom", "painel_padrao", "conversa_agente", "backup", "captura", "lixeira", "editor", "agentes", "atualizacao", "atalhos", "janela", "orquestrador", "telemetria", "graficos"] {
+    for chave in ["zoom", "painel_padrao", "conversa_agente", "backup", "captura", "lixeira", "editor", "agentes", "atualizacao", "atalhos", "janela", "orquestrador", "telemetria", "graficos", "mcp_code_mode"] {
         match (d.get(chave), atual.get_mut(chave)) {
             (Some(Value::Object(novo)), Some(Value::Object(velho))) => velho.extend(novo.clone()),
             (Some(v), Some(velho)) if !v.is_object() => *velho = v.clone(),
